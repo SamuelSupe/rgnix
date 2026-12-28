@@ -51,6 +51,40 @@ rgnix gateway --gateway edge/edge --publish-service edge/edge \
 
 Gateway 管理员必须通过 `--allowed-artifact-registry` 或 `--allowed-artifact-host`（Helm `artifacts.allowedRegistries` 或 `artifacts.allowedHosts`）允许相应产物来源。产物策略可通过 `pullSecretRef` 和 `signature.publicKeyRef` 引用同命名空间的拉取 Secret（`kubernetes.io/dockerconfigjson`、`token` 或 `username`/`password`）及可选的签名公钥。OCI 数据块跳转至外部 HTTPS 存储时最多跟随 3 次重定向，且不转发仓库凭据。用 `--plugin-cache-dir` 和 `--plugin-cache-max-bytes`（Helm `artifacts.cache.*`）配置有容量上限、按内容寻址的磁盘 LRU 缓存。用 `--artifact-ca-file`（Helm `artifacts.caConfigMap`）指定私有仓库 CA。
 
+### 平台受控插件来源与信任策略（`--plugin-trust-policy-file`）
+
+Wasm 运行时沙箱（fuel 限额、内存上限与宿主能力检查）保障执行期隔离，但当租户可自行创建同命名空间 ConfigMap 或 `signature.publicKeyRef` 公钥时，沙箱本身并不能证明插件的**发布者来源与供应链授权**。通过 `--plugin-trust-policy-file`（`RGNIX_PLUGIN_TRUST_POLICY_FILE`，或 Helm `tenancy.pluginTrustConfigMap.name` / `key`）挂载独立于租户路由配置的平台信任策略：
+
+```json
+{
+  "require_signed_artifacts": true,
+  "allow_configmap_wasm": false,
+  "allow_configmap_rgl": true,
+  "configmap_rgl_allowed_namespaces": ["experiments"],
+  "publishers": {
+    "platform-ci": {
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
+      "allowed_namespaces": ["orders", "experiments"],
+      "max_capabilities": {
+        "allow_proxy": false,
+        "allow_mirror": true,
+        "allow_reply": false,
+        "allow_path_rewrite": false,
+        "allow_security_write": false,
+        "max_mirrors_per_request": 2
+      }
+    }
+  },
+  "revoked_artifact_sha256": [],
+  "revoked_publishers": []
+}
+```
+
+- **独立热加载控制域（`plugin_trust`）**：每秒独立于 `auth`、`tenancy` 与 `metrics` 自动热更新，状态暴露于 `/v1/config.controls.plugin_trust`。
+- **平台发布者签名校验**：配置平台 `publishers` 后，由受信任平台密钥签名的产物只需提供 `signature.value`（`signature.publicKeyRef` 可省略）；租户自签公钥无法满足 `require_signed_artifacts: true`。每个发布者均可绑定 `allowed_namespaces` 与 `max_capabilities` 能力上限。
+- **ConfigMap 来源门禁**：可独立开关 ConfigMap Wasm 或 ConfigMap RGL，并通过 `configmap_wasm_allowed_namespaces` / `configmap_rgl_allowed_namespaces` 限定允许使用 ConfigMap 插件的命名空间。
+- **立即吊销覆盖检查点与保留脚本**：将产物摘要写入 `revoked_artifact_sha256` 或将发布者写入 `revoked_publishers` 后，受影响路由立即按 `PluginRevoked` 拒绝，同时驱逐内存保留脚本并阻断检查点 ConfigMap 恢复。
+
 Wasm v2 策略支持在 `spec.script.config` 中提供内联 JSON，用 `configRef` 覆盖标量值，在 `metrics` 中声明指标名，并通过 `fuel` 设置每个钩子的执行预算。滚动升级时先应用新版 CRD，等所有副本支持 v2 后再更换插件。详见 [Rust Wasm SDK](../sdk/rust/README.md#wasm-abi-v2)。
 
 ## 标准 Envoy RateLimitService（gRPC v3） { #standard-envoy-ratelimitservice-grpc-v3 }

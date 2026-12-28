@@ -195,6 +195,9 @@ pub(super) fn read_asset_bytes(
     path: &Path,
 ) -> Result<Vec<u8>> {
     if let Some(map) = assets {
+        if path.is_absolute() {
+            return crate::controls::read_bounded(path, 16 * 1024 * 1024);
+        }
         let key = path
             .to_str()
             .with_context(|| format!("invalid UTF-8 asset name {}", path.display()))?;

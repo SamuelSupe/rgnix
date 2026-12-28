@@ -237,7 +237,8 @@ rgnix defense taint clear --admin-url http://127.0.0.1:9090 --token-file token -
 ## 可观测性、告警与 Grafana 看板
 
 - **Prometheus 指标：** 新增 10 项低基数 `rgnix_defense_*` 指标，详见[运维指标](metrics.md)（评估计数、规则命中、评估耗时直方图、污点条目数与驱逐数、Tarpit 并发与溢出、蜜罐降级、XDP 封禁、取证丢弃、Gossip 收发包及响应反馈触发）。
-- **Helm `PrometheusRule`：** 通过 `--set metrics.defensePrometheusRule.enabled=true` 一键启用内建 WAF/蜜罐告警规则（`RgnixDefenseBlockSpike`、`RgnixDefenseHoneypotFallbackActive`、`RgnixDefenseXdpBanStorm`、`RgnixDefenseGossipInvalidPackets` 等）。
+- **Helm `PrometheusRule`：** 通过 `--set metrics.defensePrometheusRule.enabled=true` 一键启用内建 WAF/蜜罐、新鲜度与 Gossip 告警规则（`RgnixDefenseBlockSpike`、`RgnixDefenseHoneypotFallbackActive`、`RgnixDefenseXdpBanStorm`、`RgnixDefenseGossipInvalidPackets`、`RgnixRateLimitGossipDegraded`、`RgnixFleetNotConverged`、`RgnixSecurityPolicyWatchStale`）。
+- **按需启用配置新鲜度 Fail-Closed（`spec.freshness`）：** 在 `SecurityPolicy` 中配置 `freshness: { maxStaleSeconds: 60, onStale: failClosed }`（Gateway 锁定基线强制单调继承），当 `SecurityPolicy` watch 连续失联超过 `maxStaleSeconds` 时对命中路由返回 HTTP `503`（递增 `rgnix_stale_policy_rejections_total`），详见[多副本配置发布状态](publication.md)。
 - **Grafana 看板：** 直接导入仓库内置看板 [`charts/rgnix/dashboards/defense-waf-honeypot.json`](../charts/rgnix/dashboards/defense-waf-honeypot.json)。
 - **取证 OTLP 日志与内存环形缓冲区：** `forensic.maxBodyPreviewBytes` 默认为 **`0`（按需显式开启）**，避免请求体凭据意外落盘或上送。在非显式开启 `captureCredentials: true` 时，自动脱敏敏感请求头（`authorization`、`cookie`、`token`、`secret`、`api-key`、`password` 等）、经两轮百分号解码校验的敏感查询参数键（`access_token`、`api_key`、`password`、`secret`、`jwt`）、JSON/Form/Multipart/Raw 请求体预览以及命中规则的敏感样本。
 - **XDP 内核态联动封禁与解禁：** 配合 [XDP 报文策略](xdp.md) 与 `--ebpf-ban-socket`，将 `Gateway` 作用域 L3 封禁下推至 eBPF XDP 内核层，并在 `rgnix defense taint clear` 时同步解禁。

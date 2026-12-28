@@ -243,6 +243,7 @@ pub(crate) fn k8s_options(namespace: &str, name: &str, http_port: u16) -> Option
         cache_zone: None,
         upload_temp_dir: None,
         artifact_policy: Default::default(),
+        secret_label_selector: None,
     }
 }
 

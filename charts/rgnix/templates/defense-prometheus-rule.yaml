@@ -90,4 +90,31 @@ spec:
           annotations:
             summary: "Invalid/unauthenticated taint gossip UDP packets detected"
             description: "Check `--defense-gossip-secret-file` consistency across Gateway replicas or inspect cluster network for spoofed UDP traffic."
+        - alert: RgnixRateLimitGossipDegraded
+          expr: rgnix_ratelimit_gossip_degraded == 1
+          for: 2m
+          labels:
+            severity: warning
+            component: rgnix-ratelimit
+          annotations:
+            summary: "Distributed rate-limit gossip mesh degraded to local enforcement"
+            description: "Configured gossip peers are unreachable (rgnix_gossip_peers_healthy == 0); shared rate limits are operating locally until peer reachability recovers."
+        - alert: RgnixFleetNotConverged
+          expr: rgnix_fleet_converged == 0
+          for: 2m
+          labels:
+            severity: warning
+            component: rgnix-control
+          annotations:
+            summary: "Gateway replica fleet has not converged on the target configuration digest"
+            description: "One or more serving replicas have not acknowledged the target configuration generation/digest within 2 minutes."
+        - alert: RgnixSecurityPolicyWatchStale
+          expr: rgnix_config_fresh == 0 or max(rgnix_control_watch_unhealthy_seconds{kind=~"SecurityPolicy|Secret|Gateway"}) > 30
+          for: 1m
+          labels:
+            severity: critical
+            component: rgnix-control
+          annotations:
+            summary: "SecurityPolicy / Secret watch stream is stale or disconnected"
+            description: "Kubernetes API watch freshness is degraded; routes using freshness.onStale=failClosed will reject requests with HTTP 503 once maxStaleSeconds is exceeded."
 {{- end }}

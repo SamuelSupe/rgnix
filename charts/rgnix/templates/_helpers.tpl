@@ -63,6 +63,22 @@ Shared namespace-scoped Gateway data-plane RBAC rules (no Ingresses, no Deployme
 {{- end -}}
 
 {{/*
+Namespace-scoped Gateway data-plane RBAC rules excluding Secrets (when Secrets are
+split into a dedicated named-resource Role via rbac.allowedSecretNames).
+*/}}
+{{- define "rgnix.gatewayDataRbacRulesNoSecrets" -}}
+- apiGroups: [""]
+  resources: [services, configmaps]
+  verbs: [get, list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [get, list, watch]
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create]
+{{- end -}}
+
+{{/*
 Shared namespace-scoped data-plane RBAC rules for Ingress mode (used in ClusterRole and watchNamespaces Role).
 */}}
 {{- define "rgnix.namespaceDataRbacRules" -}}
@@ -70,6 +86,13 @@ Shared namespace-scoped data-plane RBAC rules for Ingress mode (used in ClusterR
   resources: [ingresses, ingresses/status]
   verbs: [get, list, watch, patch]
 {{ include "rgnix.gatewayDataRbacRules" . }}
+{{- end -}}
+
+{{- define "rgnix.namespaceDataRbacRulesNoSecrets" -}}
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses, ingresses/status]
+  verbs: [get, list, watch, patch]
+{{ include "rgnix.gatewayDataRbacRulesNoSecrets" . }}
 {{- end -}}
 
 {{/*

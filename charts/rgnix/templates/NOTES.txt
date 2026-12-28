@@ -1,0 +1,11 @@
+rgnix ({{ .Values.mode }} mode) has been deployed in namespace {{ .Release.Namespace }}.
+
+{{- if eq (len (default (list) .Values.watchNamespaces)) 0 }}
+
+SECURITY WARNING: `watchNamespaces` is empty — this release grants cluster-wide
+list/watch access (including Secrets for data-plane pods). For least-privilege
+multi-tenant deployments, restrict scope explicitly:
+  --set watchNamespaces="{team-a,team-b}" \
+  --set rbac.allowClusterWideWatch=false \
+  --set rbac.secretLabelSelector="rgnix.io/secret-usage=gateway"
+{{- end }}

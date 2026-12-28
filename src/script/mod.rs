@@ -18,6 +18,7 @@ pub(crate) mod syntax;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+pub mod trust;
 pub(crate) mod v2;
 
 pub use codegen::{

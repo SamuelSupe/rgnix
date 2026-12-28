@@ -23,7 +23,41 @@ When `domains` is present, every hostname requires an explicit grant. An empty o
 
 Omitting `domains` keeps first-come, first-served ownership. The first accepted namespace owns the domain, and another namespace cannot claim it with a longer path. This permits an unintended first registration. Configure explicit grants for multi-tenant production deployments. Revoking a grant withdraws the affected routes even if the same Ingress also contains an invalid plugin update.
 
-Helm `watchNamespaces: [payments, shop]` generates scoped Roles and RoleBindings and repeats the `--watch-namespace` argument. An empty list watches the entire cluster. The publish Service and checkpoint namespaces need additional Service and ConfigMap watches. IngressClass is cluster-scoped. Create the namespaces first and roll out the deployment after changing the watch scope.
+### Strict multi-tenant isolation profile (`profile: "strict"`)
+
+For multi-tenant clusters where tenants do not trust one another, set `"profile": "strict"` inside `--tenant-policy-file`:
+
+```json
+{
+  "profile": "strict",
+  "domains": {
+    "checkout.example.test": ["payments"],
+    "catalog.example.test": ["shop"]
+  },
+  "namespaces": {
+    "payments": { "max_routes": 32, "max_inflight": 64 },
+    "shop": { "max_routes": 32, "allow_scripts": true }
+  }
+}
+```
+
+In `strict` mode, rgnix enforces three hard multi-tenant guardrails at load time and reconciliation:
+
+1. **No catch-all `default` quota:** every authorized namespace must be explicitly registered in `namespaces`.
+2. **Mandatory explicit `domains` grants:** first-come, first-served hostname claiming is disabled; routes outside an explicit domain grant are rejected.
+3. **Scripts denied by default:** any namespace entry that omits `allow_scripts` defaults to `allow_scripts: false` rather than `true` (explicit opt-in required).
+
+`/v1/config` reports `tenancy_profile` (`"shared"` or `"strict"`) and `trust_model` so audits can verify whether a deployment runs under explicit multi-tenant enrollment or shared-trust first-claim semantics.
+
+### Least-privilege RBAC and Secret scoping
+
+Helm `watchNamespaces: [payments, shop]` generates scoped Roles and RoleBindings and repeats the `--watch-namespace` argument. An empty list watches the entire cluster and prints a security warning in Helm `NOTES.txt`. To further restrict blast radius and Secret exposure in production:
+
+- **`rbac.allowClusterWideWatch: false`:** fails `helm template` / `helm install` fast if `watchNamespaces` is empty, preventing accidental cluster-wide `ClusterRole` Secret grants.
+- **`rbac.secretLabelSelector` / `--secret-label-selector` (`RGNIX_SECRET_LABEL_SELECTOR`):** restricts Kubernetes `Secret` watches (and Operator-propagated data-plane pods) to Secrets carrying a matching label selector (for example `rgnix.io/secret-usage=gateway`).
+- **`rbac.allowedSecretNames: [tls-edge, jwt-jwks]`:** when paired with non-empty `watchNamespaces`, removes broad `secrets` rules from the namespace watch/data-plane `Role` and isolates Secret reads into a dedicated `*-secrets` `Role` granting only `verbs: ["get"]` on the listed `resourceNames`.
+
+The publish Service and checkpoint namespaces need additional Service and ConfigMap watches. IngressClass is cluster-scoped. Create the namespaces first and roll out the deployment after changing the watch scope.
 
 Request rates, aggregate namespace rates and concurrency quotas apply independently in each controller process. CPU, memory and global budgets are shared within a process. For hard isolation use separate Deployments, IngressClasses, namespace watch lists and Kubernetes requests/limits.
 
@@ -42,9 +76,9 @@ Generate a random bearer token of at least 32 bytes. Store only its SHA-256 dige
 
 Readers can inspect routes, backends and certificates in their namespaces, explain and simulate requests, and run Ingress preflight checks. Writers can also control canary releases in those namespaces. Standalone file preflight and history rollback require a global writer. Listing history requires global scope. The legacy `--admin-token-file` and `--admin-read-token-file` retain global writer and reader access respectively and can coexist with named identities.
 
-rgnix checks token/identity, tenant policy and metric provider files once a second as **independent control domains** (`auth`, `tenancy`, `metrics`). Each domain validates and swaps atomically on its own lifecycle, so an invalid rollout metric provider or tenant policy never blocks an urgent credential or identity revocation. Removing a file does not silently revoke access; to revoke identities or tokens immediately, remove users from `users`, submit `{"users":[]}`, add SHA-256 digests to `revoked_tokens_sha256` (which also overrides `--admin-token-file` and `--admin-read-token-file`), or set `"disabled": true` for an immediate administrative lockout (HTTP 503). For strict deployments requiring bounded credential staleness, configure `--admin-auth-max-stale-seconds` (`RGNIX_ADMIN_AUTH_MAX_STALE_SECONDS` or Helm `admin.authMaxStaleSeconds`; default `0` retains last-known-good for availability): if credential reloads fail continuously past that bound, `/v1/*` fails closed with HTTP 503 until the files recover. Projected Secrets and ConfigMaps take effect once Kubernetes updates the mounted files, with no restart required. In-flight requests retain the permissions accepted at admission. Subsequent requests use the updated permissions.
+rgnix checks token/identity, tenant policy, metric provider, and platform plugin trust files once a second as **four independent control domains** (`auth`, `tenancy`, `metrics`, `plugin_trust`). Each domain validates and swaps atomically on its own lifecycle, so an invalid rollout metric provider, plugin trust policy, or tenant policy never blocks an urgent credential or identity revocation. Removing a file does not silently revoke access; to revoke identities or tokens immediately, remove users from `users`, submit `{"users":[]}`, add SHA-256 digests to `revoked_tokens_sha256` (which also overrides `--admin-token-file` and `--admin-read-token-file`), or set `"disabled": true` for an immediate administrative lockout (HTTP 503). For strict deployments requiring bounded credential staleness, configure `--admin-auth-max-stale-seconds` (`RGNIX_ADMIN_AUTH_MAX_STALE_SECONDS` or Helm `admin.authMaxStaleSeconds`; default `0` retains last-known-good for availability): if credential reloads fail continuously past that bound, `/v1/*` fails closed with HTTP 503 until the files recover. Projected Secrets and ConfigMaps take effect once Kubernetes updates the mounted files, with no restart required. In-flight requests retain the permissions accepted at admission. Subsequent requests use the updated permissions.
 
-`/v1/config` returns the current `controls_sha256`, per-domain `controls` metadata (`auth`, `tenancy`, `metrics` digests, generations, health, staleness, and fail-closed status), caller identity and the pass status and check age of `metric_gates` for visible rollouts. It omits provider URLs and credentials. `rgnix_control_reloads_total`, `rgnix_control_reload_errors_total`, `rgnix_control_domain_reloads_total{domain}`, `rgnix_control_domain_reload_errors_total{domain}`, `rgnix_control_auth_generation`, `rgnix_control_auth_healthy`, and `rgnix_control_auth_fail_closed` record reload and auth-state outcomes. Audits include the named actor, operation, version and result, excluding tokens, request bodies and provider credentials. An audit write failure prevents the administrative change from starting. `/healthz`, `/readyz` and `/metrics` rely on admin port network isolation and do not filter by user.
+`/v1/config` returns the current `controls_sha256`, per-domain `controls` metadata (`auth`, `tenancy`, `metrics`, `plugin_trust` digests, generations, health, staleness, and fail-closed status), caller identity and the pass status and check age of `metric_gates` for visible rollouts. It omits provider URLs and credentials. `rgnix_control_reloads_total`, `rgnix_control_reload_errors_total`, `rgnix_control_domain_reloads_total{domain}`, `rgnix_control_domain_reload_errors_total{domain}`, `rgnix_control_auth_generation`, `rgnix_control_auth_healthy`, and `rgnix_control_auth_fail_closed` record reload and auth-state outcomes. Audits include the named actor, operation, version and result, excluding tokens, request bodies and provider credentials. An audit write failure prevents the administrative change from starting. `/healthz`, `/readyz` and `/metrics` rely on admin port network isolation and do not filter by user.
 
 ## Staged canaries and stable cohorts
 

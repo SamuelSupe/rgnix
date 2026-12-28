@@ -73,6 +73,9 @@ pub struct Limits {
     /// Administrator-owned HTTP metric providers for release gates (JSON).
     #[arg(long)]
     pub rollout_metrics_file: Option<PathBuf>,
+    /// Administrator-controlled plugin provenance, publisher keys, capability ceilings, and revocations (JSON); automatically reloaded.
+    #[arg(long, env = "RGNIX_PLUGIN_TRUST_POLICY_FILE")]
+    pub plugin_trust_policy_file: Option<PathBuf>,
     #[arg(long, default_value_t = 2)]
     pub threads: usize,
     /// Idle upstream pool budget per worker; each listener/protocol pool shares threads times this size.
@@ -154,6 +157,7 @@ impl Limits {
             report_replicas: false,
             tenant_policy_file: None,
             rollout_metrics_file: None,
+            plugin_trust_policy_file: None,
             threads: 1,
             upstream_keepalive_pool_size: 16,
             max_inflight: 64,

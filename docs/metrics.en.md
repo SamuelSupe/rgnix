@@ -221,3 +221,18 @@ All builds register these metrics. When built without the `io-uring` feature, on
 | `rgnix_io_uring_send_bytes_total` | Counter | Total bytes transmitted via `io_uring` network `send`/`send_zc` |
 | `rgnix_io_uring_send_zc_total` | Counter | Total zero-copy `send_zc` operations submitted on `io_uring` sockets |
 | `rgnix_io_uring_buf_ring_enobufs_total` | Counter | Total times the `io_uring` provided buffer ring was temporarily exhausted (`ENOBUFS`) |
+
+## Gossip Rate-Limit & Configuration Freshness Metrics (v2.3.1)
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `rgnix_ratelimit_gossip_packets_total{direction,result}` | Counter | Authenticated `RGL1` rate-limit gossip packets sent/received (`ok`, `error`, `invalid`, `replay`), separated from WAF taint `rgnix_defense_gossip_packets_total` |
+| `rgnix_gossip_peers_configured` | Gauge | Total remote gossip peers currently configured or discovered via Kubernetes EndpointSlice |
+| `rgnix_gossip_peers_healthy` | Gauge | Configured gossip peers with authenticated packets received within the liveness TTL (default 15s) |
+| `rgnix_gossip_last_rx_timestamp_seconds` | Gauge | Unix timestamp of the latest authenticated gossip packet received from any peer |
+| `rgnix_ratelimit_gossip_degraded` | Gauge | `1` when gossip rate limiting is active with configured peers but `0` peers are healthy (degraded to local enforcement) |
+| `rgnix_gateway_target_generation` | Gauge | Latest Kubernetes `Gateway` `metadata.generation` observed by this controller replica |
+| `rgnix_gateway_acknowledged_generation` | Gauge | Latest Kubernetes `Gateway` generation compiled and published into this replica's active snapshot |
+| `rgnix_control_watch_unhealthy_seconds{kind}` | Gauge | Continuous seconds each Kubernetes resource watch stream (e.g. `SecurityPolicy`, `Gateway`, `HTTPRoute`, `Secret`) has been unhealthy |
+| `rgnix_config_fresh` | Gauge | `1` when all critical Kubernetes watches are synchronized and healthy, `0` when any critical watch is unsynced or unhealthy |
+| `rgnix_stale_policy_rejections_total` | Counter | Requests rejected with HTTP `503` by opt-in `SecurityPolicy.spec.freshness` (`onStale: failClosed`) after exceeding `maxStaleSeconds` |

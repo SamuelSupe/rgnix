@@ -443,6 +443,19 @@ spec:
                           type: integer
                           minimum: 1
                           maximum: 65535
+                freshness:
+                  type: object
+                  description: Optional bounded stale-configuration contract when SecurityPolicy/Secret watches are unhealthy.
+                  properties:
+                    maxStaleSeconds:
+                      type: integer
+                      minimum: 0
+                      maximum: 86400
+                      default: 0
+                    onStale:
+                      type: string
+                      enum: [retain, failClosed]
+                      default: retain
                 accessBaseline:
                   type: object
                   description: Non-weakenable platform authentication and upstream TLS/mTLS/PQC baseline (Gateway-targeted SecurityPolicy only).

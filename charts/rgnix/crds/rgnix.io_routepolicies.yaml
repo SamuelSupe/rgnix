@@ -324,7 +324,6 @@ spec:
                         pullSecretRef: { type: string }
                         signature:
                           type: object
-                          required: [publicKeyRef]
                           properties:
                             publicKeyRef: { type: string }
                             value: { type: string }
@@ -709,7 +708,6 @@ spec:
                         pullSecretRef: { type: string }
                         signature:
                           type: object
-                          required: [publicKeyRef]
                           properties:
                             publicKeyRef: { type: string }
                             value: { type: string }

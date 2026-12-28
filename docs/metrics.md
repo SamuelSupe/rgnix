@@ -221,3 +221,18 @@ curl -fsS http://127.0.0.1:9090/metrics | promtool check metrics
 | `rgnix_io_uring_send_bytes_total` | Counter | 通过 `io_uring` 网络 `send`/`send_zc` 发送的字节总数 |
 | `rgnix_io_uring_send_zc_total` | Counter | 在 `io_uring` 套接字上提交的零拷贝 `send_zc` 操作总数 |
 | `rgnix_io_uring_buf_ring_enobufs_total` | Counter | `io_uring` provided buffer ring 暂时耗尽（`ENOBUFS`）的次数 |
+
+## Gossip 限流与配置新鲜度指标（v2.3.1）
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `rgnix_ratelimit_gossip_packets_total{direction,result}` | Counter | 认证 `RGL1` 分布式限流 Gossip 收发包计数（`ok`/`error`/`invalid`/`replay`），与 WAF 污点 `rgnix_defense_gossip_packets_total` 独立计数 |
+| `rgnix_gossip_peers_configured` | Gauge | 当前配置或通过 Kubernetes EndpointSlice 发现的远端 Gossip 对端总数 |
+| `rgnix_gossip_peers_healthy` | Gauge | 在存活 TTL（默认 15s）内收到认证报文的健康对端数量 |
+| `rgnix_gossip_last_rx_timestamp_seconds` | Gauge | 最近一次收到任意对端认证 Gossip 报文的 Unix 时间戳 |
+| `rgnix_ratelimit_gossip_degraded` | Gauge | Gossip 限流已启用且存在配置对端，但健康对端为 `0`（已降级为本地执行）时为 `1` |
+| `rgnix_gateway_target_generation` | Gauge | 本副本观测到的最新 Kubernetes `Gateway` `metadata.generation` |
+| `rgnix_gateway_acknowledged_generation` | Gauge | 本副本已编译并发布到活动快照的最新 Kubernetes `Gateway` 代次 |
+| `rgnix_control_watch_unhealthy_seconds{kind}` | Gauge | 各类 Kubernetes 资源 watch（如 `SecurityPolicy`、`Gateway`、`HTTPRoute`、`Secret`）连续不健康的持续秒数 |
+| `rgnix_config_fresh` | Gauge | 所有关键 Kubernetes watch 均同步且健康时为 `1`，任一关键 watch 失步或不健康时为 `0` |
+| `rgnix_stale_policy_rejections_total` | Counter | 启用 `SecurityPolicy.spec.freshness`（`onStale: failClosed`）后因超过 `maxStaleSeconds` 被拒绝（HTTP `503`）的请求总数 |

@@ -563,6 +563,7 @@ fn base_gw_resources(addr: SocketAddr, namespaces: &[&str]) -> (GwResources, gat
         cache_zone: None,
         upload_temp_dir: None,
         artifact_policy: Default::default(),
+        secret_label_selector: None,
     };
     (resources, opts)
 }
@@ -618,6 +619,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
     {
         let shared = Shared::for_test(empty_snap());
         let mut policy = TenantPolicy {
+            profile: Default::default(),
             default: Some(Quota::default()),
             namespaces: BTreeMap::new(),
             domains: Some(Domains(BTreeMap::from([
@@ -751,6 +753,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
             .store(Arc::new(crate::controls::State {
                 credentials: Default::default(),
                 tenant_policy: Some(TenantPolicy {
+                    profile: Default::default(),
                     default: Some(tight),
                     namespaces: BTreeMap::new(),
                     domains: None, // first-come domain ownership mode
@@ -865,6 +868,7 @@ fn r3_d1_d2_d3_gateway_filter_no_panic_revoked_domain_no_takeover_and_quota_boun
             .store(Arc::new(crate::controls::State {
                 credentials: Default::default(),
                 tenant_policy: Some(TenantPolicy {
+                    profile: Default::default(),
                     default: Some(Quota::default()),
                     namespaces: BTreeMap::new(),
                     domains: None,
@@ -1093,6 +1097,7 @@ fn r3_d4_d8_rls_ssrf_and_ingress_namespace_isolation_without_tenant_policy() {
         identity_policy: Default::default(),
         cache_zone: None,
         upload_temp_dir: None,
+        secret_label_selector: None,
     };
     let (snap, diagnostics) = ingress::preview_build_for_test(&shared, &opts, res).unwrap();
     assert!(

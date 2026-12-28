@@ -51,6 +51,40 @@ Use `spec.script.configMapRef` and `spec.script.key` to reference same-namespace
 
 The Gateway operator must allow artifact origins with `--allowed-artifact-registry` or `--allowed-artifact-host` (or Helm `artifacts.allowedRegistries` / `artifacts.allowedHosts`). Artifact policies may reference a same-namespace pull Secret (`kubernetes.io/dockerconfigjson`, `token`, or `username`/`password`) and an optional signing public key through `pullSecretRef` and `signature.publicKeyRef`. OCI blob redirects to external HTTPS storage follow up to three hops without forwarding registry credentials. Use `--plugin-cache-dir` / `--plugin-cache-max-bytes` (Helm `artifacts.cache.*`) for a bounded LRU content-addressed disk cache and `--artifact-ca-file` (Helm `artifacts.caConfigMap`) for private registry CAs.
 
+### Platform-controlled plugin provenance & trust policy
+
+Wasm runtime sandboxing (fuel limits, memory caps, and host-call capability checks) isolates execution safety, but does not by itself establish **who authored or approved** a plugin when tenants can create their own ConfigMaps or `signature.publicKeyRef` keys. To enforce platform-controlled supply-chain trust independently of tenant route objects, mount a platform policy via `--plugin-trust-policy-file` (`RGNIX_PLUGIN_TRUST_POLICY_FILE`, or Helm `tenancy.pluginTrustConfigMap.name` / `key`):
+
+```json
+{
+  "require_signed_artifacts": true,
+  "allow_configmap_wasm": false,
+  "allow_configmap_rgl": true,
+  "configmap_rgl_allowed_namespaces": ["experiments"],
+  "publishers": {
+    "platform-ci": {
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
+      "allowed_namespaces": ["orders", "experiments"],
+      "max_capabilities": {
+        "allow_proxy": false,
+        "allow_mirror": true,
+        "allow_reply": false,
+        "allow_path_rewrite": false,
+        "allow_security_write": false,
+        "max_mirrors_per_request": 2
+      }
+    }
+  },
+  "revoked_artifact_sha256": [],
+  "revoked_publishers": []
+}
+```
+
+- **Independent hot-reload domain (`plugin_trust`):** Reloads every second independently of `auth`, `tenancy`, and `metrics`; surfaced in `/v1/config.controls.plugin_trust`.
+- **Platform publisher verification:** When platform `publishers` are configured, artifacts signed with a trusted platform key need only supply `signature.value` (`signature.publicKeyRef` is optional). Tenant self-signed keys cannot satisfy `require_signed_artifacts: true`. Each publisher may be scoped to `allowed_namespaces` and bounded by `max_capabilities`.
+- **ConfigMap gating:** Independently enable/disable ConfigMap Wasm or ConfigMap RGL and restrict them to explicit allowlisted namespaces (`configmap_wasm_allowed_namespaces`, `configmap_rgl_allowed_namespaces`).
+- **Immediate revocation overriding checkpoints:** Adding a plugin digest to `revoked_artifact_sha256` or a publisher name to `revoked_publishers` rejects affected routes (`PluginRevoked`), evicts retained in-memory scripts, and prevents checkpoint ConfigMap restoration.
+
 Wasm v2 policies accept inline JSON in `spec.script.config`, scalar lookup overrides via `configRef`, metric names in `metrics`, and a per-hook `fuel` budget. During a rolling upgrade, apply the updated CRD and wait for all replicas to support v2 before changing plugins. See the [Rust Wasm SDK](../sdk/rust/README.md#wasm-abi-v2).
 
 ## Standard Envoy RateLimitService (gRPC v3)

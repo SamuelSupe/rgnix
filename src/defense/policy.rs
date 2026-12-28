@@ -204,6 +204,38 @@ impl Default for WafPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StaleAction {
+    #[default]
+    Retain,
+    FailClosed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct FreshnessPolicy {
+    pub max_stale_seconds: u64,
+    pub on_stale: StaleAction,
+}
+
+impl FreshnessPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.on_stale == StaleAction::FailClosed {
+            ensure!(
+                (10..=86_400).contains(&self.max_stale_seconds),
+                "freshness.maxStaleSeconds must be 10..=86400 when onStale is failClosed"
+            );
+        } else {
+            ensure!(
+                self.max_stale_seconds <= 86_400,
+                "freshness.maxStaleSeconds must be <= 86400"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DefensePolicy {
@@ -216,6 +248,7 @@ pub struct DefensePolicy {
     pub waf: WafPolicy,
     pub deception: deception::DeceptionPolicy,
     pub forensic: forensic::ForensicPolicy,
+    pub freshness: FreshnessPolicy,
 }
 impl Default for DefensePolicy {
     fn default() -> Self {
@@ -229,6 +262,7 @@ impl Default for DefensePolicy {
             waf: Default::default(),
             deception: Default::default(),
             forensic: Default::default(),
+            freshness: Default::default(),
         }
     }
 }
@@ -418,7 +452,8 @@ impl DefensePolicy {
             ex.validate()?;
         }
         self.deception.validate()?;
-        self.forensic.validate()
+        self.forensic.validate()?;
+        self.freshness.validate()
     }
 
     /// Merges Gateway baseline with Route override, enforcing full monotonicity when `gw.locked` (BUG-2).
@@ -679,6 +714,26 @@ impl DefensePolicy {
                 &rt.forensic.mirror_backend_ref,
                 "forensic.mirrorBackend",
             )?;
+            if gw.freshness.on_stale == StaleAction::FailClosed {
+                if rt.freshness.on_stale == StaleAction::Retain
+                    && rt.freshness.max_stale_seconds == 0
+                {
+                    m.freshness = gw.freshness.clone();
+                } else {
+                    lock(
+                        rt.freshness.on_stale == StaleAction::FailClosed,
+                        "route cannot weaken locked freshness.onStale from failClosed to retain",
+                    )?;
+                    lock(
+                        rt.freshness.max_stale_seconds <= gw.freshness.max_stale_seconds,
+                        "route cannot extend locked freshness.maxStaleSeconds",
+                    )?;
+                    m.freshness.max_stale_seconds = gw
+                        .freshness
+                        .max_stale_seconds
+                        .min(rt.freshness.max_stale_seconds);
+                }
+            }
         } else {
             m.bypass_cidrs = gw.bypass_cidrs.clone();
             extend_unique_strings(&mut m.bypass_cidrs, &rt.bypass_cidrs, false);
@@ -697,6 +752,9 @@ impl DefensePolicy {
                 m.taint.key_mode = gw.taint.key_mode;
                 m.taint.key_header = gw.taint.key_header.clone();
                 m.taint.key_cookie = gw.taint.key_cookie.clone();
+            }
+            if m.freshness.on_stale == StaleAction::Retain && m.freshness.max_stale_seconds == 0 {
+                m.freshness = gw.freshness.clone();
             }
             if m.waf.rulesets.is_empty() {
                 m.waf.rulesets = gw.waf.rulesets.clone();
@@ -967,6 +1025,7 @@ impl CompiledDefense {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.policy.mode != DefenseMode::Off
+            || self.policy.freshness.on_stale == StaleAction::FailClosed
     }
     #[cold]
     #[inline(never)]

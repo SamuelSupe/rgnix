@@ -568,10 +568,14 @@ impl PeerSet {
     }
 }
 
+pub const DEFAULT_PEER_LIVENESS_TTL: Duration = Duration::from_secs(15);
+
 pub struct GossipPeers {
     port: u16,
     self_addrs: BTreeSet<SocketAddr>,
     inner: RwLock<PeerSet>,
+    peer_last_seen: RwLock<HashMap<IpAddr, Instant>>,
+    last_rx_unix: std::sync::atomic::AtomicI64,
 }
 impl GossipPeers {
     pub fn new(port: u16, static_peers: Vec<SocketAddr>, self_addr: Option<SocketAddr>) -> Self {
@@ -596,6 +600,8 @@ impl GossipPeers {
             port,
             self_addrs,
             inner: RwLock::new(set),
+            peer_last_seen: RwLock::new(HashMap::new()),
+            last_rx_unix: std::sync::atomic::AtomicI64::new(0),
         }
     }
     pub fn update_k8s_ips(&self, ips: &[IpAddr]) {
@@ -631,6 +637,46 @@ impl GossipPeers {
             .merged
             .iter()
             .any(|a| crate::identity::canonical_ip(a.ip()) == target)
+    }
+    pub fn record_peer_seen(&self, ip: IpAddr, now: Instant, now_unix: u64) {
+        let canon = crate::identity::canonical_ip(ip);
+        let mut seen = self
+            .peer_last_seen
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MAX_REPLAY_ORIGINS
+            && !seen.contains_key(&canon)
+            && let Some((&oldest, _)) = seen.iter().min_by_key(|(_, t)| **t)
+        {
+            seen.remove(&oldest);
+        }
+        seen.insert(canon, now);
+        self.last_rx_unix
+            .store(now_unix as i64, std::sync::atomic::Ordering::Release);
+    }
+    pub fn healthy_peer_count(&self, now: Instant, ttl: Duration) -> usize {
+        let configured: BTreeSet<IpAddr> = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .merged
+            .iter()
+            .map(|a| crate::identity::canonical_ip(a.ip()))
+            .collect();
+        let seen = self
+            .peer_last_seen
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        configured
+            .iter()
+            .filter(|ip| {
+                seen.get(*ip)
+                    .is_some_and(|t| now.saturating_duration_since(*t) <= ttl)
+            })
+            .count()
+    }
+    pub fn last_rx_unix(&self) -> i64 {
+        self.last_rx_unix.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -896,9 +942,58 @@ pub async fn run_gossip_loop_with_rate_limiter(
     taint: Arc<TaintTable>,
     limiter: Option<Arc<crate::traffic::Limiter>>,
     peers: Arc<GossipPeers>,
+    rx: mpsc::Receiver<GossipEvent>,
+    telemetry: Option<Arc<crate::telemetry::Telemetry>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let flush_ms = std::env::var("RGNIX_RATELIMIT_GOSSIP_FLUSH_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(20, 2000))
+        .unwrap_or(100);
+    let heartbeat_ms = std::env::var("RGNIX_GOSSIP_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(50, 60_000))
+        .unwrap_or(5_000);
+    let peer_ttl_ms = std::env::var("RGNIX_GOSSIP_PEER_TTL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(150, 300_000))
+        .unwrap_or(DEFAULT_PEER_LIVENESS_TTL.as_millis() as u64);
+    run_gossip_loop_with_intervals(
+        socket,
+        secret,
+        rate_secret,
+        origin_id,
+        taint,
+        limiter,
+        peers,
+        rx,
+        telemetry,
+        shutdown,
+        Duration::from_millis(flush_ms),
+        Duration::from_millis(heartbeat_ms),
+        Duration::from_millis(peer_ttl_ms),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_gossip_loop_with_intervals(
+    socket: UdpSocket,
+    secret: [u8; 32],
+    rate_secret: [u8; 32],
+    origin_id: u64,
+    taint: Arc<TaintTable>,
+    limiter: Option<Arc<crate::traffic::Limiter>>,
+    peers: Arc<GossipPeers>,
     mut rx: mpsc::Receiver<GossipEvent>,
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    flush_interval: Duration,
+    heartbeat_interval: Duration,
+    peer_ttl: Duration,
 ) {
     if *shutdown.borrow() {
         return;
@@ -912,13 +1007,10 @@ pub async fn run_gossip_loop_with_rate_limiter(
     let mut legacy_v1_peers: HashMap<IpAddr, Instant> = HashMap::new();
     let mut next_seq: u64 = 1;
     let mut next_rate_seq: u64 = 1;
-    let flush_ms = std::env::var("RGNIX_RATELIMIT_GOSSIP_FLUSH_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|v| v.clamp(20, 2000))
-        .unwrap_or(100);
-    let mut rate_tick = tokio::time::interval(Duration::from_millis(flush_ms));
+    let mut rate_tick = tokio::time::interval(flush_interval);
     rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut invalid_window_start = Instant::now();
     let mut invalid_total = 0u32;
     let mut invalid_by_src: HashMap<IpAddr, u32> = HashMap::new();
@@ -927,6 +1019,25 @@ pub async fn run_gossip_loop_with_rate_limiter(
             tel.defense_gossip_packets
                 .with_label_values(&[dir, res])
                 .inc();
+        }
+    };
+    let inc_rate = |dir: &'static str, res: &'static str| {
+        if let Some(tel) = &telemetry {
+            tel.ratelimit_gossip_packets
+                .with_label_values(&[dir, res])
+                .inc();
+        }
+    };
+    let sync_peer_health = |now_inst: Instant| {
+        if let Some(tel) = &telemetry {
+            let configured = peers.len();
+            let healthy = peers.healthy_peer_count(now_inst, peer_ttl);
+            tel.gossip_peers_configured.set(configured as i64);
+            tel.gossip_peers_healthy.set(healthy as i64);
+            tel.gossip_last_rx_timestamp.set(peers.last_rx_unix());
+            tel.ratelimit_gossip_degraded.set(i64::from(
+                limiter.is_some() && configured > 0 && healthy == 0,
+            ));
         }
     };
     let sync_gauges = || {
@@ -944,6 +1055,25 @@ pub async fn run_gossip_loop_with_rate_limiter(
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
+            _ = heartbeat_tick.tick() => {
+                let now_inst = Instant::now();
+                let targets = peers.snapshot();
+                if limiter.is_some() && !targets.is_empty() {
+                    let seq = next_rate_seq;
+                    next_rate_seq = next_rate_seq.wrapping_add(1).max(1);
+                    let pkt = crate::traffic::gossip::encode_rate_keepalive(
+                        &rate_secret,
+                        origin_id,
+                        seq,
+                        now_unix_secs(),
+                    );
+                    for &addr in targets.iter().filter(|_| !pkt.is_empty()) {
+                        let Some(dest) = local_addr.map_or(Some(addr), |la| adapt_peer_for_socket(la, v6_only, addr)) else { continue };
+                        inc_rate("sent", if socket.send_to(&pkt, dest).await.is_ok() { "ok" } else { "error" });
+                    }
+                }
+                sync_peer_health(now_inst);
+            }
             _ = rate_tick.tick(), if limiter.is_some() => {
                 let batches = limiter.as_ref().map_or_else(Vec::new, |l| l.drain_gossip_batches());
                 let targets = if batches.is_empty() { Vec::new() } else { peers.snapshot() };
@@ -954,7 +1084,7 @@ pub async fn run_gossip_loop_with_rate_limiter(
                     let pkt = crate::traffic::gossip::encode_rate_packet(&rate_secret, origin_id, seq, now_u, &batch);
                     for &addr in targets.iter().filter(|_| !pkt.is_empty()) {
                         let Some(dest) = local_addr.map_or(Some(addr), |la| adapt_peer_for_socket(la, v6_only, addr)) else { continue };
-                        inc("sent", if socket.send_to(&pkt, dest).await.is_ok() { "ok" } else { "error" });
+                        inc_rate("sent", if socket.send_to(&pkt, dest).await.is_ok() { "ok" } else { "error" });
                     }
                 }
             }
@@ -1026,15 +1156,18 @@ pub async fn run_gossip_loop_with_rate_limiter(
                 if n >= 4 && recv_buf[0..4] == crate::traffic::gossip::RATE_GOSSIP_MAGIC {
                     if let Some(ref lim) = limiter {
                         use crate::traffic::gossip::{RateDecodeError::SelfOrigin, decode_rate_packet};
-                        match decode_rate_packet(&rate_secret, origin_id, now_unix_secs(), &recv_buf[..n]) {
+                        let now_u = now_unix_secs();
+                        match decode_rate_packet(&rate_secret, origin_id, now_u, &recv_buf[..n]) {
                             Ok(d) if !rate_replay_cache.check_and_insert_seq(d.origin_id, d.seq, now_inst) => {
-                                inc("received", "replay");
+                                inc_rate("received", "replay");
                             }
                             Ok(d) => {
                                 for e in d.entries {
                                     lim.apply_remote_hits(e.key, e.hits, e.per_second, e.burst);
                                 }
-                                inc("received", "ok");
+                                peers.record_peer_seen(src_ip, now_inst, now_u);
+                                sync_peer_health(now_inst);
+                                inc_rate("received", "ok");
                             }
                             Err(SelfOrigin) => {}
                             Err(_) => {
@@ -1044,18 +1177,21 @@ pub async fn run_gossip_loop_with_rate_limiter(
                                 } else if invalid_by_src.len() < MAX_TRACKED_INVALID_SRCS {
                                     invalid_by_src.insert(src_ip, 1);
                                 }
-                                inc("received", "invalid");
+                                inc_rate("received", "invalid");
                             }
                         }
                     }
                     continue;
                 }
-                match decode_packet_with_meta(&secret, origin_id, now_unix_secs(), &recv_buf[..n]) {
+                let now_u = now_unix_secs();
+                match decode_packet_with_meta(&secret, origin_id, now_u, &recv_buf[..n]) {
                     Ok(decoded) => {
                         if !replay_cache.check_and_insert_decoded(&decoded, now_inst) {
                             inc("received", "replay");
                             continue;
                         }
+                        peers.record_peer_seen(src_ip, now_inst, now_u);
+                        sync_peer_health(now_inst);
                         if decoded.is_legacy_v1() {
                             if legacy_v1_peers.len() >= MAX_REPLAY_ORIGINS
                                 && !legacy_v1_peers.contains_key(&src_ip)
@@ -1437,5 +1573,263 @@ mod tests {
         let ws = dir.path().join("ws.key");
         std::fs::write(&ws, " ".repeat(64)).unwrap();
         assert!(load_cluster_secret(&ws).is_err());
+    }
+
+    #[tokio::test]
+    async fn rate_gossip_packet_loss_partition_and_restart_rejoin_observability() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let secret = [0x77u8; 32];
+        let rate_secret = crate::traffic::gossip::derive_rate_limit_gossip_key(&secret);
+        let gossip_key: [u8; 16] = rate_secret[..16].try_into().unwrap();
+
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let relay_a_addr = relay_a.local_addr().unwrap();
+        let relay_b_addr = relay_b.local_addr().unwrap();
+
+        let partitioned = Arc::new(AtomicBool::new(false));
+        let drop_counter = Arc::new(AtomicU64::new(0));
+        let target_a = Arc::new(std::sync::RwLock::new(addr_a));
+        let (stop_tx, stop_rx_relay) = tokio::sync::watch::channel(false);
+
+        // Controlled fault-injection UDP relay: drops every 4th packet (25% loss) and drops 100% while partitioned.
+        let relay_task = {
+            let relay_a = relay_a.clone();
+            let relay_b = relay_b.clone();
+            let partitioned = partitioned.clone();
+            let drop_counter = drop_counter.clone();
+            let target_a = target_a.clone();
+            let mut stop = stop_rx_relay;
+            tokio::spawn(async move {
+                let mut buf_a = [0u8; 1500];
+                let mut buf_b = [0u8; 1500];
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        res = relay_a.recv_from(&mut buf_a) => {
+                            if let Ok((n, _)) = res {
+                                let seq = drop_counter.fetch_add(1, Ordering::Relaxed);
+                                if !partitioned.load(Ordering::Acquire) && !seq.is_multiple_of(4) {
+                                    let _ = relay_b.send_to(&buf_a[..n], addr_b).await;
+                                }
+                            }
+                        }
+                        res = relay_b.recv_from(&mut buf_b) => {
+                            if let Ok((n, _)) = res {
+                                let seq = drop_counter.fetch_add(1, Ordering::Relaxed);
+                                if !partitioned.load(Ordering::Acquire) && !seq.is_multiple_of(4) {
+                                    let dst = *target_a.read().unwrap();
+                                    let _ = relay_a.send_to(&buf_b[..n], dst).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let taint_a = Arc::new(TaintTable::with_cluster_key(64, secret));
+        let taint_b = Arc::new(TaintTable::with_cluster_key(64, secret));
+        let lim_a = Arc::new(crate::traffic::Limiter::default());
+        let lim_b = Arc::new(crate::traffic::Limiter::default());
+        lim_a.set_capacity(1024);
+        lim_b.set_capacity(1024);
+        lim_a.set_gossip_key(gossip_key);
+        lim_b.set_gossip_key(gossip_key);
+
+        let otlp = || crate::otlp::Options {
+            otlp_logs_endpoint: None,
+            otlp_traces_endpoint: None,
+            trace_sample_ratio: 0.0,
+        };
+        let tel_a = crate::telemetry::Telemetry::with_workers(otlp(), 1).unwrap();
+        let tel_b = crate::telemetry::Telemetry::with_workers(otlp(), 1).unwrap();
+
+        let (gossip_a, rx_a) =
+            TaintGossip::prepare(addr_a, addr_a.port(), vec![relay_a_addr], &taint_a);
+        let (gossip_b, rx_b) =
+            TaintGossip::prepare(addr_b, addr_b.port(), vec![relay_b_addr], &taint_b);
+
+        let (stop_a_tx, stop_a_rx) = tokio::sync::watch::channel(false);
+        let stop_b_rx = stop_tx.subscribe();
+        let flush = Duration::from_millis(25);
+        let heartbeat = Duration::from_millis(45);
+        let peer_ttl = Duration::from_millis(220);
+
+        let task_a = tokio::spawn(run_gossip_loop_with_intervals(
+            sock_a,
+            secret,
+            rate_secret,
+            101,
+            taint_a.clone(),
+            Some(lim_a.clone()),
+            gossip_a.peers.clone(),
+            rx_a,
+            Some(tel_a.clone()),
+            stop_a_rx,
+            flush,
+            heartbeat,
+            peer_ttl,
+        ));
+        let task_b = tokio::spawn(run_gossip_loop_with_intervals(
+            sock_b,
+            secret,
+            rate_secret,
+            202,
+            taint_b.clone(),
+            Some(lim_b.clone()),
+            gossip_b.peers.clone(),
+            rx_b,
+            Some(tel_b.clone()),
+            stop_b_rx,
+            flush,
+            heartbeat,
+            peer_ttl,
+        ));
+
+        let policy = crate::traffic::Policy {
+            rate: Some(crate::traffic::Rate {
+                per_second: 1,
+                burst: 4,
+                key: crate::traffic::Key::Ip,
+                scope: crate::traffic::RateScope::Gossip,
+            }),
+            concurrency: None,
+            external_rate: None,
+        };
+        let mk_req = |ip: &str| crate::script::RequestData {
+            claims: Default::default(),
+            method: "GET".into(),
+            path: "/api".into(),
+            query: String::new(),
+            host: "app.test".into(),
+            remote_addr: ip.into(),
+            scheme: "http".into(),
+            now_ms: 0,
+            headers: Default::default(),
+            body: None,
+            backend_health: Default::default(),
+            defense: Default::default(),
+        };
+        let req = mk_req("198.51.100.5");
+        let claims = std::collections::BTreeMap::new();
+
+        // Phase 1: Under 25% packet loss, peers detect liveness and gossip rate deltas converge.
+        for _ in 0..4 {
+            assert!(lim_a.acquire("rt-gossip", &policy, &req, &claims).is_ok());
+        }
+        let mut converged = false;
+        for _ in 0..60 {
+            if tel_b.gossip_peers_healthy.get() == 1
+                && tel_b.ratelimit_gossip_degraded.get() == 0
+                && tel_b
+                    .ratelimit_gossip_packets
+                    .with_label_values(&["received", "ok"])
+                    .get()
+                    > 0
+                && tel_b.gossip_last_rx_timestamp.get() > 0
+                && lim_b.acquire("rt-gossip", &policy, &req, &claims).is_err()
+            {
+                converged = true;
+                break;
+            }
+            // Re-emit if the first delta hit the deterministic 25% drop slot.
+            let _ = lim_a.acquire("rt-gossip", &policy, &req, &claims);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            converged,
+            "peer B must observe healthy peer and enforce gossiped hits under 25% loss"
+        );
+        assert_eq!(tel_b.gossip_peers_configured.get(), 1);
+        assert_eq!(tel_b.gossip_peers_healthy.get(), 1);
+        assert_eq!(tel_b.ratelimit_gossip_degraded.get(), 0);
+
+        // Phase 2: Full partition transitions peer B to degraded local enforcement after peer_ttl.
+        partitioned.store(true, Ordering::Release);
+        let mut degraded = false;
+        for _ in 0..50 {
+            if tel_b.gossip_peers_healthy.get() == 0 && tel_b.ratelimit_gossip_degraded.get() == 1 {
+                degraded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            degraded,
+            "partitioned peer must report healthy=0 and ratelimit_gossip_degraded=1"
+        );
+        // Local limiter remains functional (degrades softly to local counting) during partition.
+        let local_req = mk_req("198.51.100.6");
+        for _ in 0..4 {
+            assert!(
+                lim_b
+                    .acquire("rt-gossip", &policy, &local_req, &claims)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            lim_b
+                .acquire("rt-gossip", &policy, &local_req, &claims)
+                .err(),
+            Some(429)
+        );
+
+        // Phase 3: Peer A restarts with a new origin_id & reset seq=1, partition heals -> peer B recovers!
+        let _ = stop_a_tx.send(true);
+        let _ = task_a.await;
+        let sock_a2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a2 = sock_a2.local_addr().unwrap();
+        *target_a.write().unwrap() = addr_a2;
+        let taint_a2 = Arc::new(TaintTable::with_cluster_key(64, secret));
+        let lim_a2 = Arc::new(crate::traffic::Limiter::default());
+        lim_a2.set_capacity(1024);
+        lim_a2.set_gossip_key(gossip_key);
+        let (gossip_a2, rx_a2) =
+            TaintGossip::prepare(addr_a2, addr_a2.port(), vec![relay_a_addr], &taint_a2);
+        let task_a2 = tokio::spawn(run_gossip_loop_with_intervals(
+            sock_a2,
+            secret,
+            rate_secret,
+            303,
+            taint_a2,
+            Some(lim_a2.clone()),
+            gossip_a2.peers.clone(),
+            rx_a2,
+            None,
+            stop_tx.subscribe(),
+            flush,
+            heartbeat,
+            peer_ttl,
+        ));
+        partitioned.store(false, Ordering::Release);
+
+        let rejoined_req = mk_req("198.51.100.7");
+        let mut recovered = false;
+        for _ in 0..60 {
+            let _ = lim_a2.acquire("rt-gossip", &policy, &rejoined_req, &claims);
+            if tel_b.gossip_peers_healthy.get() == 1
+                && tel_b.ratelimit_gossip_degraded.get() == 0
+                && lim_b
+                    .acquire("rt-gossip", &policy, &rejoined_req, &claims)
+                    .is_err()
+            {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            recovered,
+            "peer B must clear degraded state and accept deltas from restarted peer A"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::join!(task_b, task_a2, relay_task);
     }
 }

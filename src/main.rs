@@ -64,6 +64,9 @@ struct ControllerArgs {
     /// Optional PEM CA bundle for HTTPS/OCI Wasm artifact registries (added to system roots).
     #[arg(long)]
     artifact_ca_file: Option<PathBuf>,
+    /// Optional Kubernetes label selector restricting Secret list/watch inventory (e.g. `rgnix.io/secret-usage=gateway`).
+    #[arg(long, env = "RGNIX_SECRET_LABEL_SELECTOR")]
+    secret_label_selector: Option<String>,
     #[command(flatten)]
     forwarding: rgnix::identity::Forwarding,
     #[command(flatten)]
@@ -133,6 +136,11 @@ enum Command {
         #[command(subcommand)]
         command: rgnix::migration::Command,
     },
+    /// Manage standalone --history-dir journals (purge archived private keys and secrets).
+    History {
+        #[command(subcommand)]
+        command: HistoryCommand,
+    },
     /// Run the multi-Gateway auto-provisioning Operator (provisions Deployment & Service per Gateway).
     Operator {
         /// Restrict Gateway watches to these namespaces; omit to watch all namespaces.
@@ -169,6 +177,9 @@ enum Command {
         /// Scope each provisioned Gateway data-plane Deployment to watch only its own namespace.
         #[arg(long, default_value_t = false)]
         isolate_data_plane_namespace: bool,
+        /// Optional Kubernetes label selector restricting Secret list/watch inventory in provisioned data-plane Pods.
+        #[arg(long, env = "RGNIX_SECRET_LABEL_SELECTOR")]
+        secret_label_selector: Option<String>,
     },
     /// Run a pre-provisioned Gateway API data plane bound to namespace/name.
     Gateway {
@@ -313,6 +324,17 @@ enum Command {
         common: ControllerArgs,
     },
 }
+#[derive(Subcommand)]
+enum HistoryCommand {
+    /// Remove inline TLS certificates, private keys, CAs, and local JWKS from retained history revisions.
+    PurgeSecrets {
+        #[arg(long)]
+        history_dir: PathBuf,
+        #[arg(long, env = "RGNIX_HISTORY_KEY_FILE")]
+        history_key_file: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand)]
 enum RglCommand {
     /// Inspect a Kubernetes Gateway route contract (allowed backends, Service version tags, RGL API, guardrails, live status).
@@ -633,6 +655,15 @@ fn main() -> Result<()> {
         Command::Wait(options) => options.run(),
         Command::Xdp { command } => rgnix::xdp::run(command),
         Command::Migrate { command } => rgnix::migration::run(command),
+        Command::History { command } => match command {
+            HistoryCommand::PurgeSecrets {
+                history_dir,
+                history_key_file,
+            } => print_json(&rgnix::history::purge_secrets(
+                &history_dir,
+                history_key_file.as_deref(),
+            )?),
+        },
         Command::Operator {
             watch_namespaces,
             data_plane_image,
@@ -644,7 +675,11 @@ fn main() -> Result<()> {
             lease_name,
             identity,
             isolate_data_plane_namespace,
+            secret_label_selector,
         } => {
+            if let Some(sel) = secret_label_selector.as_deref() {
+                rgnix::gateway::validate_secret_label_selector(sel)?;
+            }
             let mut opts = rgnix::gateway::operator::OperatorOptions {
                 watch_namespaces,
                 service_account,
@@ -655,6 +690,7 @@ fn main() -> Result<()> {
                 lease_name,
                 identity,
                 isolate_data_plane_namespace,
+                secret_label_selector,
                 ..Default::default()
             };
             if let Some(img) = data_plane_image {
@@ -714,6 +750,9 @@ fn main() -> Result<()> {
                 build_gateway_listeners(&common, http_port, https_port, &extra_ports)?;
             let identity = common.identity();
             let cache_zone = common.cache_zone()?;
+            if let Some(sel) = common.secret_label_selector.as_deref() {
+                rgnix::gateway::validate_secret_label_selector(sel)?;
+            }
             let options = rgnix::gateway::Options {
                 namespace: namespace.into(),
                 name: name.into(),
@@ -734,6 +773,7 @@ fn main() -> Result<()> {
                     max_disk_bytes: common.plugin_cache_max_bytes,
                     ..rgnix::script::artifact::ArtifactPolicy::default()
                 },
+                secret_label_selector: common.secret_label_selector,
             };
             let mut initial = RuntimeSnapshot::empty(listeners);
             initial.gateway_ports = gateway_ports;
@@ -1065,10 +1105,16 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(std::path::absolute)
                 .transpose()?;
-            let snapshot = rgnix::history::initial_with_migration(
+            let hist_opts = rgnix::history::HistoryOptions {
+                migrate_from,
+                secret_mode: diagnostics.history_secret_mode,
+                key_file: diagnostics.history_key_file.clone(),
+                max_secret_revisions: diagnostics.history_max_secret_revisions,
+            };
+            let snapshot = rgnix::history::initial_with_options(
                 &path,
                 diagnostics.history_dir.as_deref(),
-                migrate_from.as_deref(),
+                &hist_opts,
                 &compiler,
             )?;
             runtime::serve(
@@ -1103,6 +1149,9 @@ fn main() -> Result<()> {
             let listeners = common.listeners(false);
             let identity = common.identity();
             let cache_zone = common.cache_zone()?;
+            if let Some(sel) = common.secret_label_selector.as_deref() {
+                rgnix::gateway::validate_secret_label_selector(sel)?;
+            }
             let options = ingress::Options {
                 namespaces: common.watch_namespaces,
                 class: ingress_class,
@@ -1112,6 +1161,7 @@ fn main() -> Result<()> {
                 identity_policy: common.forwarding.policy()?,
                 cache_zone,
                 upload_temp_dir: common.upload_temp_dir,
+                secret_label_selector: common.secret_label_selector,
             };
             runtime::serve(
                 RuntimeSnapshot::empty(listeners),

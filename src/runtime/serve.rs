@@ -41,7 +41,12 @@ pub(super) async fn reload_bundle(
         {
             return Ok(false);
         }
-        let candidate = config::bundle::Bundle::load(&p, &c, 0)?;
+        let candidate = config::bundle::Bundle::load_with_secret_mode(
+            &p,
+            &c,
+            0,
+            st.controls.options().history_secret_mode,
+        )?;
         let mut publication = st.publication.lock().unwrap_or_else(|e| e.into_inner());
         // A rollback while compiling invalidates this watch event.
         if let Some(current) = watch
@@ -392,8 +397,13 @@ pub fn serve(
             .as_deref()
             .map(std::path::absolute)
             .transpose()?;
-        let mut durable =
-            crate::history::History::open_with_migration(directory, path, migrate_from.as_deref())?;
+        let hist_opts = crate::history::HistoryOptions {
+            migrate_from,
+            secret_mode: diagnostics.history_secret_mode,
+            key_file: diagnostics.history_key_file.clone(),
+            max_secret_revisions: diagnostics.history_max_secret_revisions,
+        };
+        let mut durable = crate::history::History::open_with_options(directory, path, &hist_opts)?;
         durable.record(&snapshot)?;
         publication.durable = Some(durable);
     }

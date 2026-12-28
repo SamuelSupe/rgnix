@@ -322,7 +322,7 @@ pub(super) fn process_routes(
                 Some(ps) => load_plugin_cfg(ctx.resources, &ns, ps)?,
                 None => (None, None),
             };
-            let (spec, script, retained) = resolve_script(
+            let (spec, script, retained) = match resolve_script(
                 ctx.resources,
                 object,
                 spec,
@@ -330,7 +330,16 @@ pub(super) fn process_routes(
                 history,
                 quota,
                 (ctx.options, kind, ps_spec),
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("PluginRevoked:") || msg.contains("PluginProvenanceDenied:") {
+                        evict = true;
+                    }
+                    return Err(e);
+                }
+            };
             stale = retained;
             if retained && let Err(e) = check_dom(&spec) {
                 evict = true;
@@ -929,6 +938,22 @@ pub(super) fn process_routes(
                     false,
                     "CompilationFailed",
                     "Previous valid plugin retained",
+                ));
+            }
+            if let Ok((_, _, _, (settings, _, _, _), _)) = &prepared
+                && settings
+                    .traffic
+                    .rate
+                    .as_ref()
+                    .is_some_and(|r| r.scope == crate::traffic::RateScope::Gossip)
+                && !ctx.shared.taint_gossip.enabled
+            {
+                cs.push(condition(
+                    object,
+                    "rgnix.io/RateLimitDegraded",
+                    true,
+                    "GossipDisabled",
+                    "rate limit scope=gossip is degraded to local because gossip is not enabled on this replica",
                 ));
             }
             p_sts

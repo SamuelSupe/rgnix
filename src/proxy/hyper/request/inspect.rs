@@ -24,7 +24,33 @@ pub(super) async fn run_defense(
     allow_body: bool,
     shared_body: &mut Option<Option<crate::body::BodyView>>,
 ) -> crate::error::Result<DefenseStep> {
-    use crate::defense::{DefenseAction as DA, DefenseMode as DM, deception::*, taint::TaintLevel};
+    use crate::defense::{
+        DefenseAction as DA, DefenseMode as DM, StaleAction, deception::*, taint::TaintLevel,
+    };
+    if defense.policy.freshness.on_stale == StaleAction::FailClosed {
+        let now_unix = crate::defense::gossip::now_unix_secs() as i64;
+        let stale_secs = listener
+            .shared
+            .telemetry
+            .controller
+            .security_stale_seconds(now_unix);
+        if stale_secs >= defense.policy.freshness.max_stale_seconds {
+            listener
+                .shared
+                .telemetry
+                .controller
+                .stale_policy_rejections
+                .inc();
+            return Ok(DefenseStep::Respond(Box::new(reply(
+                503,
+                "security policy freshness contract exceeded (fail-closed)\n".to_owned(),
+                None,
+            ))));
+        }
+    }
+    if defense.policy.mode == DM::Off {
+        return Ok(DefenseStep::Continue);
+    }
     let ctx = &mut guard.ctx;
     let defense_policy = defense.inspection_for(&ctx.request);
     if allow_body && defense_policy != crate::body::Inspection::Off {

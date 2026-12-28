@@ -306,6 +306,76 @@ def main() -> None:
         role = find_one(ns_docs, "Role", "edge-rel-watch", "app-ns")
         assert any("secrets" in r.get("resources", []) for r in role["rules"])
 
+        # 5. Issue #4 Phase 2 & #11: allowClusterWideWatch=false fail-fast, named Secrets Role split,
+        # secretLabelSelector & pluginTrustConfigMap propagation.
+        expect_render_failure(
+            "rel",
+            "edge",
+            "allowClusterWideWatch=false",
+            f"mode={mode}",
+            "rbac.allowClusterWideWatch=false",
+        )
+        expect_render_failure(
+            "rel",
+            "edge",
+            "allowedSecretNames",
+            f"mode={mode}",
+            "rbac.allowedSecretNames={tls-edge}",
+        )
+        scoped_docs = render(
+            "rel",
+            "edge",
+            f"mode={mode}",
+            "watchNamespaces={app-ns}",
+            "rbac.allowClusterWideWatch=false",
+            "rbac.secretLabelSelector=rgnix.io/secret-usage=gateway",
+            "rbac.allowedSecretNames={tls-edge,jwt-jwks}",
+            "tenancy.pluginTrustConfigMap.name=platform-plugin-trust",
+        )
+        scoped_watch_role = find_one(scoped_docs, "Role", "edge-rel-watch", "app-ns")
+        for rule in scoped_watch_role["rules"]:
+            assert "secrets" not in rule.get("resources", []), (
+                f"{mode} watch Role must omit broad secrets when allowedSecretNames is set: {rule}"
+            )
+        scoped_sec_role = find_one(scoped_docs, "Role", "edge-rel-secrets", "app-ns")
+        assert scoped_sec_role["rules"] == [
+            {
+                "apiGroups": [""],
+                "resources": ["secrets"],
+                "resourceNames": ["tls-edge", "jwt-jwks"],
+                "verbs": ["get"],
+            }
+        ]
+        scoped_args = find_one(scoped_docs, "Deployment", "rel")["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert "--secret-label-selector=rgnix.io/secret-usage=gateway" in scoped_args
+        assert "--plugin-trust-policy-file=/etc/rgnix/plugin-trust/plugin-trust.json" in scoped_args
+
+    # Operator mode also enforces allowClusterWideWatch=false, named Secret split, and secretLabelSelector.
+    expect_render_failure(
+        "op",
+        "rgnix-system",
+        "allowClusterWideWatch=false",
+        "mode=operator",
+        "rbac.allowClusterWideWatch=false",
+    )
+    op_scoped = render(
+        "op",
+        "rgnix-system",
+        "mode=operator",
+        "watchNamespaces={team-a}",
+        "rbac.allowClusterWideWatch=false",
+        "rbac.secretLabelSelector=rgnix.io/secret-usage=gateway",
+        "rbac.allowedSecretNames={edge-cert}",
+    )
+    op_scoped_args = find_one(op_scoped, "Deployment", "op")["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--secret-label-selector=rgnix.io/secret-usage=gateway" in op_scoped_args
+    dp_leader_role = find_one(op_scoped, "Role", "op-dataplane-leader", "team-a")
+    for rule in dp_leader_role["rules"]:
+        assert "secrets" not in rule.get("resources", [])
+    dp_sec_role = find_one(op_scoped, "Role", "op-dataplane-secrets", "team-a")
+    assert dp_sec_role["rules"][0]["resourceNames"] == ["edge-cert"]
+    assert dp_sec_role["rules"][0]["verbs"] == ["get"]
+
     print("PASS: Helm mode/TLS/admission/RBAC matrix tests passed")
 
 

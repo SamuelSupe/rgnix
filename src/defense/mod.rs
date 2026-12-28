@@ -16,8 +16,8 @@ pub(crate) use inspect::extract_taint_discriminator;
 pub use inspect::{evaluate, evaluate_at};
 pub(crate) use policy::DefenseTemplates;
 pub use policy::{
-    AnomalyThresholds, CompiledDefense, DefensePolicy, DefenseTemplate, ResponseFeedbackPolicy,
-    TaintPolicy, WafBodyInspect, WafPolicy, XdpBanPolicy,
+    AnomalyThresholds, CompiledDefense, DefensePolicy, DefenseTemplate, FreshnessPolicy,
+    ResponseFeedbackPolicy, StaleAction, TaintPolicy, WafBodyInspect, WafPolicy, XdpBanPolicy,
 };
 
 use crate::body::Inspection;

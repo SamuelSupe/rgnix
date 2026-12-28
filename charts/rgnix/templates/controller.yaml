@@ -47,6 +47,20 @@
 {{- end }}
 {{- $dpServiceAccount := printf "%s-dataplane" .Release.Name }}
 {{- $watchNamespaces := default (list) .Values.watchNamespaces | uniq }}
+{{- $allowClusterWideWatch := true }}
+{{- if hasKey (default dict .Values.rbac) "allowClusterWideWatch" }}
+{{- $allowClusterWideWatch = .Values.rbac.allowClusterWideWatch }}
+{{- end }}
+{{- $secretLabelSelector := dig "secretLabelSelector" "" (default dict .Values.rbac) }}
+{{- $allowedSecretNames := dig "allowedSecretNames" (list) (default dict .Values.rbac) | uniq }}
+{{- if and (not $allowClusterWideWatch) (eq (len $watchNamespaces) 0) }}
+{{- fail "rbac.allowClusterWideWatch=false requires non-empty watchNamespaces to prevent cluster-wide Secret access" }}
+{{- end }}
+{{- if and (gt (len $allowedSecretNames) 0) (eq (len $watchNamespaces) 0) }}
+{{- fail "rbac.allowedSecretNames requires non-empty watchNamespaces (named Secret RBAC is namespace-scoped)" }}
+{{- end }}
+{{- $splitNamedSecrets := gt (len $allowedSecretNames) 0 }}
+{{- $pluginTrustCm := dig "pluginTrustConfigMap" (dict "name" "" "key" "plugin-trust.json") (default dict .Values.tenancy) }}
 {{- $dpNamespaces := ternary $watchNamespaces (list .Release.Namespace) (gt (len $watchNamespaces) 0) }}
 {{- $operatorCrossNs := dig "operatorCrossNamespaceWatch" false (default dict .Values.rbac) }}
 {{- $isolateDpNs := and (eq .Values.mode "operator") (gt (len $watchNamespaces) 0) (not $operatorCrossNs) }}
@@ -120,9 +134,17 @@ rules:
   {{- include "rgnix.operatorRbacRules" $ | nindent 2 }}
   {{- else if eq $.Values.mode "gateway" }}
   {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  {{- if $splitNamedSecrets }}
+  {{- include "rgnix.gatewayDataRbacRulesNoSecrets" $ | nindent 2 }}
+  {{- else }}
   {{- include "rgnix.gatewayDataRbacRules" $ | nindent 2 }}
+  {{- end }}
+  {{- else }}
+  {{- if $splitNamedSecrets }}
+  {{- include "rgnix.namespaceDataRbacRulesNoSecrets" $ | nindent 2 }}
   {{- else }}
   {{- include "rgnix.namespaceDataRbacRules" $ | nindent 2 }}
+  {{- end }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -138,6 +160,36 @@ subjects:
   - kind: ServiceAccount
     name: {{ $.Release.Name }}
     namespace: {{ $.Release.Namespace }}
+{{- if and $splitNamedSecrets (ne $.Values.mode "operator") }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-secrets
+  namespace: {{ . | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames:
+      {{- range $allowedSecretNames }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-secrets
+  namespace: {{ . | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Release.Name }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}
 {{- if eq .Values.mode "operator" }}
 ---
@@ -187,9 +239,11 @@ metadata:
   namespace: {{ . | quote }}
 rules:
   {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  {{- if not $splitNamedSecrets }}
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, watch]
+  {{- end }}
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
     verbs: [get, list, watch]
@@ -227,6 +281,36 @@ subjects:
   - kind: ServiceAccount
     name: {{ $dpServiceAccount }}
     namespace: {{ . | quote }}
+{{- if $splitNamedSecrets }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Name }}-dataplane-secrets
+  namespace: {{ . | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames:
+      {{- range $allowedSecretNames }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-dataplane-secrets
+  namespace: {{ . | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Name }}-dataplane-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ $dpServiceAccount }}
+    namespace: {{ . | quote }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -272,7 +356,11 @@ metadata:
   namespace: {{ . | quote }}
 rules:
   {{- include "rgnix.gatewayRbacRules" $ | nindent 2 }}
+  {{- if $splitNamedSecrets }}
+  {{- include "rgnix.gatewayDataRbacRulesNoSecrets" $ | nindent 2 }}
+  {{- else }}
   {{- include "rgnix.gatewayDataRbacRules" $ | nindent 2 }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -300,9 +388,11 @@ metadata:
 rules:
   {{- if eq .Values.mode "gateway" }}
   {{- include "rgnix.gatewayRbacRules" . | nindent 2 }}
+  {{- if not $splitNamedSecrets }}
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, watch]
+  {{- end }}
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
     verbs: [get, list, watch]
@@ -529,6 +619,9 @@ spec:
             {{- if $isolateDpNs }}
             - --isolate-data-plane-namespace
             {{- end }}
+            {{- if ne $secretLabelSelector "" }}
+            - --secret-label-selector={{ $secretLabelSelector }}
+            {{- end }}
             {{- range $watchNamespaces }}
             - --watch-namespace={{ . }}
             {{- end }}
@@ -550,6 +643,9 @@ spec:
             - --admin={{ $adminListen }}
             {{- range .Values.watchNamespaces }}
             - --watch-namespace={{ . }}
+            {{- end }}
+            {{- if ne $secretLabelSelector "" }}
+            - --secret-label-selector={{ $secretLabelSelector }}
             {{- end }}
             - --publish-service={{ .Release.Namespace }}/{{ .Release.Name }}
             {{- if .Values.rolloutMetrics.secret.name }}
@@ -649,6 +745,9 @@ spec:
             {{- end }}
             {{- if .Values.tenancy.policyConfigMap.name }}
             - --tenant-policy-file=/etc/rgnix/tenancy/policy.json
+            {{- end }}
+            {{- if $pluginTrustCm.name }}
+            - --plugin-trust-policy-file=/etc/rgnix/plugin-trust/plugin-trust.json
             {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
@@ -816,6 +915,11 @@ spec:
               mountPath: /etc/rgnix/tenancy
               readOnly: true
             {{- end }}
+            {{- if $pluginTrustCm.name }}
+            - name: plugin-trust
+              mountPath: /etc/rgnix/plugin-trust
+              readOnly: true
+            {{- end }}
             {{- if and .Values.otlpLogs.endpoint .Values.otlpLogs.caConfigMap.name }}
             - name: otlp-ca
               mountPath: /etc/rgnix/otlp-ca
@@ -870,6 +974,14 @@ spec:
             items:
               - key: {{ .Values.tenancy.policyConfigMap.key | quote }}
                 path: policy.json
+        {{- end }}
+        {{- if $pluginTrustCm.name }}
+        - name: plugin-trust
+          configMap:
+            name: {{ $pluginTrustCm.name | quote }}
+            items:
+              - key: {{ default "plugin-trust.json" $pluginTrustCm.key | quote }}
+                path: plugin-trust.json
         {{- end }}
         {{- if and .Values.otlpLogs.endpoint .Values.otlpLogs.caConfigMap.name }}
         - name: otlp-ca

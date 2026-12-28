@@ -98,6 +98,13 @@ rgnix serve -c /etc/rgnix/nginx.conf \
   --admin-audit-file /var/log/rgnix/audit.jsonl
 ```
 
-历史包含展开后的配置、插件、本地 JWKS、证书和私钥；目录权限为 0700，文件为 0600，原子替换后 fsync。静态网站内容和远程 JWKS 不归档。单个版本最多 4 MiB 配置和 16 MiB 本地依赖；历史集合最多 8 MiB 配置和 32 MiB 解码后依赖，超过预算会淘汰较早版本。该目录应作为密钥材料保护和备份。
+默认情况下（`--history-secret-mode=inline`），历史包含展开后的配置、插件、本地 JWKS、证书和私钥；目录权限为 0700，文件为 0600，原子替换后 fsync。静态网站内容和远程 JWKS 不归档。单个版本最多 4 MiB 配置和 16 MiB 本地依赖；历史集合最多 8 MiB 配置和 32 MiB 解码后依赖，超过预算会淘汰较早版本。
+
+如需将私钥、证书与本地 JWKS 的轮换/销毁生命周期与持久化配置历史解耦：
+
+- **`--history-secret-mode=reference`（`RGNIX_HISTORY_SECRET_MODE=reference`，推荐用于证书/私钥定期轮换环境）**：仅归档配置结构与非敏感插件，TLS 证书、私钥、CA 与本地 JWKS 仅保留磁盘路径引用而不复制密文字节进 `history.json`。配置回滚至旧版本时直接加载磁盘上最新轮换后的证书与私钥，不会复活已撤销或过期私钥。
+- **`--history-key-file <PATH>`（`RGNIX_HISTORY_KEY_FILE`）**：使用 AES-256-GCM 认证信封（`rgnix-history-enc-v1`）对 `history.json` 落盘加密。支持 32 字节原始密钥、64 位 hex / base64 字符串，或支持无停机轮换的多密钥 JSON 密钥环（`{"active_key_id":"k2","keys":{"k1":"...","k2":"..."}}`，旧记录用 `k1` 解密、新写入使用 `active_key_id` 重新加密）。缺失密钥或密文遭篡改时 fail-closed 拒绝打开。
+- **`--history-max-secret-revisions <N>`（`RGNIX_HISTORY_MAX_SECRET_REVISIONS`）**：在 `inline` 模式下仅保留最近 `N` 个版本的内联密钥资产，自动清理更早版本中的内联密钥字节并改用实时磁盘路径支持回滚。
+- **离线存量清理（`rgnix history purge-secrets`）**：执行 `rgnix history purge-secrets --history-dir /var/lib/rgnix/history [--history-key-file /run/secrets/history.keys.json]`，原地清除存量历史中的内联证书/私钥/JWKS 字节，同时完整保留历史版本回滚能力。
 
 重启恢复最后提交的版本；SIGHUP 显式重新导入源文件。`POST /v1/rollback/VERSION` 校验并发布一个新的递增版本，不改写管理员源文件。Ingress 继续通过修改 Kubernetes 源资源回退，保留 Service、端点和 Secret 撤销语义。

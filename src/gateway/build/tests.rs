@@ -2138,3 +2138,432 @@ fn gateway_platform_mirror_policy_governs_request_mirror_and_rejects_disallowed_
         .unwrap();
     assert_eq!(sp.status["mirrorBaselineEnforced"], true);
 }
+
+#[test]
+fn gateway_strict_tenancy_profile_and_gossip_degraded_condition() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let tp = crate::tenancy::Policy::parse_bytes(
+        br#"{
+            "profile": "strict",
+            "domains": {
+                "app.example.test": ["app"],
+                "script.example.test": ["script-app"]
+            },
+            "namespaces": {
+                "app": {},
+                "script-app": { "allow_scripts": true }
+            }
+        }"#,
+    )
+    .unwrap();
+    shared
+        .controls
+        .active
+        .store(Arc::new(crate::controls::State {
+            credentials: Default::default(),
+            tenant_policy: Some(tp),
+            digest: "strict-v1".into(),
+            metrics: Default::default(),
+        }));
+
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    r.insert(
+        "Service".into(),
+        vec![
+            service("app", "api", 8080),
+            service("rogue", "api", 8080),
+            service("script-app", "api", 8080),
+        ],
+    );
+    r.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("app", "api", "10.0.0.10", 8080),
+            endpoint_slice("rogue", "api", "10.0.0.11", 8080),
+            endpoint_slice("script-app", "api", "10.0.0.12", 8080),
+        ],
+    );
+    let rgl_cm = |ns: &str| {
+        obj(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "rgl-cm", "namespace": ns, "uid": format!("cm-{ns}")},
+            "data": {"route.rgl": "function on_request()\n  return route.pass()\nend\n"}
+        }))
+    };
+    r.insert(
+        "ConfigMap".into(),
+        vec![rgl_cm("app"), rgl_cm("script-app")],
+    );
+
+    let route_with_host = |ns: &str, name: &str, host: &str, ann: Option<Value>| {
+        let mut meta = json!({"name": name, "namespace": ns, "uid": format!("uid-{ns}-{name}")});
+        if let Some(a) = ann {
+            meta["annotations"] = a;
+        }
+        obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": meta,
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                "hostnames": [host],
+                "rules": [{"backendRefs": [{"name": "api", "port": 8080}]}]
+            }
+        }))
+    };
+
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            route_with_host("rogue", "unregistered", "rogue.example.test", None),
+            route_with_host("app", "wrong-domain", "evil.example.test", None),
+            route_with_host(
+                "app",
+                "script-denied",
+                "app.example.test",
+                Some(json!({"rgnix.io/script": "rgl-cm/route.rgl"})),
+            ),
+            route_with_host(
+                "app",
+                "gossip-ok",
+                "app.example.test",
+                Some(json!({"rgnix.io/limit-rate": "10 burst=20 scope=gossip"})),
+            ),
+            route_with_host(
+                "script-app",
+                "script-ok",
+                "script.example.test",
+                Some(json!({"rgnix.io/script": "rgl-cm/route.rgl"})),
+            ),
+        ],
+    );
+
+    let (b, _) = build(
+        &r,
+        &opts,
+        &shared,
+        History {
+            strict: BTreeSet::from(["uid-script-app-script-ok".into()]),
+            ..Default::default()
+        },
+    );
+    let find_route_status = |ns: &str, name: &str| {
+        &b.updates
+            .iter()
+            .find(|u| {
+                u.kind == "HTTPRoute"
+                    && u.object.namespace().as_deref() == Some(ns)
+                    && u.object.name_any() == name
+            })
+            .unwrap()
+            .status
+    };
+
+    // Unregistered namespace, wrong domain, and omitted allow_scripts in strict profile are rejected.
+    assert_eq!(
+        find_route_status("rogue", "unregistered")["parents"][0]["conditions"][0]["status"],
+        "False"
+    );
+    assert_eq!(
+        find_route_status("app", "wrong-domain")["parents"][0]["conditions"][0]["status"],
+        "False"
+    );
+    assert_eq!(
+        find_route_status("app", "script-denied")["parents"][0]["conditions"][0]["status"],
+        "False"
+    );
+
+    // Authorized route with gossip rate limit is accepted AND surfaces RateLimitDegraded condition.
+    let gossip_st = find_route_status("app", "gossip-ok");
+    let conds = gossip_st["parents"][0]["conditions"].as_array().unwrap();
+    assert_eq!(conds[0]["status"], "True");
+    assert!(
+        conds.iter().any(|c| {
+            c["type"] == "rgnix.io/RateLimitDegraded"
+                && c["status"] == "True"
+                && c["reason"] == "GossipDisabled"
+        }),
+        "expected RateLimitDegraded condition in {gossip_st}"
+    );
+
+    // Explicitly opted-in script-app route is accepted.
+    assert_eq!(
+        find_route_status("script-app", "script-ok")["parents"][0]["conditions"][0]["status"],
+        "True"
+    );
+}
+
+#[test]
+fn gateway_security_policy_freshness_lock_prevents_child_weakening() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let mut r = basic_gateway_resources("app", "api", "10.0.0.10");
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            http_route(
+                "app",
+                "weaken-fresh",
+                "uid-f-bad",
+                None,
+                json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+            http_route(
+                "app",
+                "tighten-fresh",
+                "uid-f-ok",
+                None,
+                json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+        ],
+    );
+    r.insert(
+        "SecurityPolicy".into(),
+        vec![
+            obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "gw-fresh", "namespace": "edge"},
+                "spec": {
+                    "targetRefs": [{"group": GROUP, "kind": "Gateway", "name": "edge"}],
+                    "locked": true,
+                    "mode": "enforce",
+                    "freshness": { "maxStaleSeconds": 30, "onStale": "failClosed" }
+                }
+            })),
+            obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "rt-weaken", "namespace": "app"},
+                "spec": {
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "weaken-fresh"}],
+                    "mode": "enforce",
+                    "freshness": { "maxStaleSeconds": 60, "onStale": "retain" }
+                }
+            })),
+            obj(json!({
+                "apiVersion": "rgnix.io/v1beta1",
+                "kind": "SecurityPolicy",
+                "metadata": {"name": "rt-tighten", "namespace": "app"},
+                "spec": {
+                    "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "tighten-fresh"}],
+                    "mode": "enforce",
+                    "freshness": { "maxStaleSeconds": 15, "onStale": "failClosed" }
+                }
+            })),
+        ],
+    );
+
+    let (b, _) = build(&r, &opts, &shared, History::default());
+    let bad_sp = b
+        .updates
+        .iter()
+        .find(|u| u.kind == "SecurityPolicy" && u.object.name_any() == "rt-weaken")
+        .unwrap();
+    assert_eq!(
+        bad_sp.status["ancestors"][0]["conditions"][0]["status"],
+        "False"
+    );
+    assert_eq!(
+        bad_sp.status["ancestors"][0]["conditions"][0]["reason"],
+        "PolicyLocked"
+    );
+    assert!(
+        bad_sp.status["ancestors"][0]["conditions"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("freshness"),
+        "{}",
+        bad_sp.status
+    );
+
+    let ok_sp = b
+        .updates
+        .iter()
+        .find(|u| u.kind == "SecurityPolicy" && u.object.name_any() == "rt-tighten")
+        .unwrap();
+    assert_eq!(
+        ok_sp.status["ancestors"][0]["conditions"][0]["status"],
+        "True"
+    );
+    let entry = b.snapshot.gateway.as_ref().unwrap().listeners[0]
+        .entries
+        .iter()
+        .find(|e| e.route_id.starts_with("app/tighten-fresh:"))
+        .unwrap();
+    let fresh = &entry
+        .route
+        .settings
+        .defense
+        .as_ref()
+        .unwrap()
+        .policy
+        .freshness;
+    assert_eq!(fresh.max_stale_seconds, 15);
+    assert_eq!(fresh.on_stale, crate::defense::StaleAction::FailClosed);
+}
+
+#[test]
+fn gateway_plugin_trust_policy_gates_configmap_and_evicts_revoked_checkpoints() {
+    let shared = shared_listener("127.0.0.1:18080", false);
+    let opts = test_opts(Default::default());
+    let rgl_src = "function on_request()\n  return route.pass()\nend\n";
+    let rgl_sha = format!("{:x}", Sha256::digest(rgl_src.as_bytes()));
+
+    let mut policy = crate::script::trust::PluginTrustPolicy {
+        allow_configmap_rgl: true,
+        configmap_rgl_allowed_namespaces: vec!["app".into()],
+        ..Default::default()
+    };
+    shared
+        .controls
+        .plugin_trust
+        .store(Arc::new(Some(policy.clone())));
+
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    r.insert(
+        "Service".into(),
+        vec![service("app", "api", 8080), service("other", "api", 8080)],
+    );
+    r.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("app", "api", "10.0.0.10", 8080),
+            endpoint_slice("other", "api", "10.0.0.11", 8080),
+        ],
+    );
+    r.insert(
+        "ConfigMap".into(),
+        vec![
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "rgl-cm", "namespace": "app", "uid": "cm-app"},
+                "data": {"route.rgl": rgl_src}
+            })),
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "rgl-cm", "namespace": "other", "uid": "cm-other"},
+                "data": {"route.rgl": rgl_src}
+            })),
+        ],
+    );
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            http_route(
+                "app",
+                "ok-rgl",
+                "uid-ok",
+                Some(json!({"rgnix.io/script": "rgl-cm/route.rgl"})),
+                json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+            http_route(
+                "other",
+                "denied-rgl",
+                "uid-denied",
+                Some(json!({"rgnix.io/script": "rgl-cm/route.rgl"})),
+                json!([{"backendRefs": [{"name": "api", "port": 8080}]}]),
+            ),
+        ],
+    );
+
+    let (b1, mut history1) = build(
+        &r,
+        &opts,
+        &shared,
+        History {
+            strict: BTreeSet::from(["uid-ok".into()]),
+            ..Default::default()
+        },
+    );
+    let st_ok1 = b1
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "ok-rgl")
+        .unwrap();
+    assert_eq!(
+        st_ok1.status["parents"][0]["conditions"][0]["status"], "True",
+        "{}",
+        st_ok1.status
+    );
+    let st_denied = b1
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "denied-rgl")
+        .unwrap();
+    assert_eq!(
+        st_denied.status["parents"][0]["conditions"][0]["status"], "False",
+        "{}",
+        st_denied.status
+    );
+    assert!(
+        st_denied.status["parents"][0]["conditions"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PluginProvenanceDenied"),
+        "{}",
+        st_denied.status
+    );
+    assert!(
+        !history1.scripts.is_empty(),
+        "first build must retain compiled script in history"
+    );
+
+    // Revoke the plugin SHA-256 via platform trust policy with non-strict history (retention enabled):
+    // revocation must STILL fail closed and evict history.scripts!
+    history1.strict.clear();
+    policy.revoked_artifact_sha256.push(rgl_sha);
+    shared.controls.plugin_trust.store(Arc::new(Some(policy)));
+    let (b2, history2) = build(&r, &opts, &shared, history1);
+    let st_revoked = b2
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "ok-rgl")
+        .unwrap();
+    assert_eq!(
+        st_revoked.status["parents"][0]["conditions"][0]["status"],
+        "False"
+    );
+    assert!(
+        st_revoked.status["parents"][0]["conditions"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PluginRevoked"),
+        "{}",
+        st_revoked.status
+    );
+    assert!(
+        history2.scripts.is_empty(),
+        "revoked plugin must be evicted from retained history.scripts"
+    );
+}

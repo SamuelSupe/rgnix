@@ -627,6 +627,92 @@ async fn expired_gateway_deadline_wins_over_ready_upstream_headers() {
 }
 
 #[tokio::test]
+async fn security_policy_freshness_fail_closed_and_recovery_respects_mode_off_and_retain() {
+    use crate::defense::{DefenseMode, DefensePolicy, FreshnessPolicy, StaleAction};
+
+    let (_dir, mut snapshot) = load_inline_config(
+        "freshness.conf",
+        "http { server { listen 127.0.0.1:18279; \
+         location /strict { return 200 \"strict-ok\"; } \
+         location /retain { return 200 \"retain-ok\"; } \
+         } }",
+    );
+    let config = snapshot.listeners[0].clone();
+    for route in &mut snapshot.hosts[0].routes {
+        let r = Arc::make_mut(route);
+        if r.matcher.path() == "/strict" {
+            let pol = DefensePolicy {
+                mode: DefenseMode::Off,
+                freshness: FreshnessPolicy {
+                    max_stale_seconds: 30,
+                    on_stale: StaleAction::FailClosed,
+                },
+                ..Default::default()
+            };
+            r.settings.defense = Some(pol.compile(None, None).unwrap());
+        } else {
+            let pol = DefensePolicy {
+                mode: DefenseMode::Enforce,
+                freshness: FreshnessPolicy {
+                    max_stale_seconds: 30,
+                    on_stale: StaleAction::Retain,
+                },
+                ..Default::default()
+            };
+            r.settings.defense = Some(pol.compile(None, None).unwrap());
+        }
+    }
+    let shared = crate::runtime::Shared::for_test(snapshot);
+    let listener = Listener::for_test(shared.clone(), config);
+    let peer = addr("127.0.0.1:41234");
+    let send = |path: &str| {
+        let req = Request::builder()
+            .header("host", "app.test")
+            .uri(path)
+            .body(Payload::Full(Full::new(Bytes::new())))
+            .unwrap();
+        serve(&listener, req, peer, Arc::new(Connection::default()))
+    };
+
+    // Healthy control-plane watch: both /strict (mode=Off + failClosed) and /retain succeed.
+    assert_eq!(shared.telemetry.controller.config_fresh.get(), 1);
+    assert_eq!(send("/strict").await.unwrap().status(), 200);
+    assert_eq!(send("/retain").await.unwrap().status(), 200);
+
+    // Control-plane SecurityPolicy watch stale for 45s (> 30s contract): /strict fails closed (503)
+    // even though WAF mode == Off, while /retain keeps serving last-known-good (200).
+    let now = crate::defense::gossip::now_unix_secs() as i64;
+    shared
+        .telemetry
+        .controller
+        .mark_security_unhealthy_at(now - 45);
+    shared.telemetry.controller.refresh_freshness();
+    assert_eq!(shared.telemetry.controller.config_fresh.get(), 0);
+    assert!(shared.telemetry.controller.security_stale_seconds(now) >= 45);
+
+    let strict_resp = send("/strict").await.unwrap();
+    assert_eq!(strict_resp.status(), 503);
+    let strict_body = String::from_utf8(
+        strict_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(strict_body.contains("freshness"));
+    assert_eq!(shared.telemetry.controller.stale_policy_rejections.get(), 1);
+    assert_eq!(send("/retain").await.unwrap().status(), 200);
+
+    // Watch recovers: config_fresh returns to 1 and /strict immediately resumes serving 200.
+    shared.telemetry.controller.mark_security_healthy();
+    assert_eq!(shared.telemetry.controller.config_fresh.get(), 1);
+    assert_eq!(send("/strict").await.unwrap().status(), 200);
+}
+
+#[tokio::test]
 async fn only_native_gateway_status_retries_can_reuse_a_single_endpoint() {
     for native in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));

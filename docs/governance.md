@@ -23,7 +23,41 @@
 
 省略 `domains` 保留先到先得模式：最早接纳的 namespace 拥有域名，其他 namespace 无法用更长路径抢占；此模式不能防止域名首次被抢先登记。生产多租户部署应配置管理员域名授权。撤销授权会撤销相应路由，即使该 Ingress 同时存在无效插件更新。
 
-Helm `watchNamespaces: [payments, shop]` 同时生成限定范围的 Role/RoleBinding 并设置重复的 `--watch-namespace` 参数。列表为空时保持集群范围。发布 Service 和检查点所在 namespace 额外需要 Service/ConfigMap watch；IngressClass 是集群资源。namespace 必须先存在，变更 watch 范围需要滚动更新。
+### 严格多租户隔离配置（`profile: "strict"`）
+
+在不互信的多租户集群中，可在 `--tenant-policy-file` 中启用 `"profile": "strict"`：
+
+```json
+{
+  "profile": "strict",
+  "domains": {
+    "checkout.example.test": ["payments"],
+    "catalog.example.test": ["shop"]
+  },
+  "namespaces": {
+    "payments": { "max_routes": 32, "max_inflight": 64 },
+    "shop": { "max_routes": 32, "allow_scripts": true }
+  }
+}
+```
+
+在 `strict` 模式下，rgnix 在加载与协调阶段强制执行三条多租户护栏：
+
+1. **禁止兜底 `default` 配额**：所有允许接入的命名空间必须在 `namespaces` 中显式注册。
+2. **强制显式 `domains` 授权**：关闭先到先得域名抢占，未获显式域名授权的路由一律拒绝。
+3. **脚本默认关闭**：未显式声明 `allow_scripts` 的命名空间默认 `allow_scripts: false`（需逐命名空间显式开启）。
+
+`/v1/config` 输出 `tenancy_profile`（`"shared"` 或 `"strict"`）与 `trust_model`，便于审计部署运行在显式多租户注册模式还是共享信任模式。
+
+### 最小权限 RBAC 与 Secret 范围收窄
+
+Helm `watchNamespaces: [payments, shop]` 同时生成限定范围的 Role/RoleBinding 并设置重复的 `--watch-namespace` 参数。列表为空时保持集群范围，并在安装后的 `NOTES.txt` 输出明确的安全警告。生产环境可叠加三项最小权限护栏：
+
+- **`rbac.allowClusterWideWatch: false`**：当 `watchNamespaces` 为空时直接让 `helm template` / `helm install` fail-fast，防止意外授予集群级 `ClusterRole` Secret 读取权限。
+- **`rbac.secretLabelSelector` / `--secret-label-selector`（`RGNIX_SECRET_LABEL_SELECTOR`）**：将控制器（以及 Operator 派生的数据面 Pod）对 `Secret` 的 watch 限定为匹配指定标签选择器的对象（例如 `rgnix.io/secret-usage=gateway`）。
+- **`rbac.allowedSecretNames: [tls-edge, jwt-jwks]`**：配合非空 `watchNamespaces` 使用时，从命名空间 watch/数据面 `Role` 中移除宽泛的 `secrets` 权限，仅通过独立 `*-secrets` `Role` 对列出的 `resourceNames` 授予 `verbs: ["get"]`。
+
+发布 Service 和检查点所在 namespace 额外需要 Service/ConfigMap watch；IngressClass 是集群资源。namespace 必须先存在，变更 watch 范围需要滚动更新。
 
 请求速率、命名空间总速率与并发等资源配额均按控制器进程计数，各副本独立维护限额。CPU、内存和全局预算属于进程共享资源；需要硬隔离时，使用独立 Deployment、IngressClass、namespace watch 列表与 Kubernetes requests/limits。
 
@@ -42,9 +76,9 @@ Helm `watchNamespaces: [payments, shop]` 同时生成限定范围的 Role/RoleBi
 
 reader 可查看本 namespace 的路由、后端、证书，进行解释、模拟及 Ingress 预检。writer 额外可控制其 namespace 内的灰度发布。独立模式文件预检与历史回退要求全局 writer；历史列表要求全局权限。旧的 `--admin-token-file` 和 `--admin-read-token-file` 保留全局 writer/reader 语义，可与具名身份并用。
 
-令牌/身份、租户策略和指标 provider 文件每秒作为**三个独立控制域**（`auth`、`tenancy`、`metrics`）分别检查、校验并原子切换，因此无关的指标或租户配置错误绝不会阻塞紧急凭据与身份吊销。缺失文件不代表静默撤销；如需立即撤销身份或令牌，可从 `users` 移除用户、提交合法的 `{"users":[]}`、将令牌摘要加入 `revoked_tokens_sha256`（同时覆盖 `--admin-token-file` 与 `--admin-read-token-file`），或设置 `"disabled": true` 立即触发全局管理认证锁定（HTTP 503）。对于需要有界凭据陈旧度的严格部署，可配置 `--admin-auth-max-stale-seconds`（`RGNIX_ADMIN_AUTH_MAX_STALE_SECONDS` 或 Helm `admin.authMaxStaleSeconds`，默认 `0` 保留上次有效凭据以优先保障可用性）：认证文件连续重载失败超过该时长后，`/v1/*` 自动 fail-closed 返回 HTTP 503 直至恢复。投影 Secret/ConfigMap 等待 Kubernetes 更新挂载文件后无需重启即可生效。正在执行的请求保留已接纳权限，后续请求使用新权限。
+令牌/身份、租户策略、指标 provider 与平台插件信任策略文件每秒作为**四个独立控制域**（`auth`、`tenancy`、`metrics`、`plugin_trust`）分别检查、校验并原子切换，因此无关的指标、插件策略或租户配置错误绝不会阻塞紧急凭据与身份吊销。缺失文件不代表静默撤销；如需立即撤销身份或令牌，可从 `users` 移除用户、提交合法的 `{"users":[]}`、将令牌摘要加入 `revoked_tokens_sha256`（同时覆盖 `--admin-token-file` 与 `--admin-read-token-file`），或设置 `"disabled": true` 立即触发全局管理认证锁定（HTTP 503）。对于需要有界凭据陈旧度的严格部署，可配置 `--admin-auth-max-stale-seconds`（`RGNIX_ADMIN_AUTH_MAX_STALE_SECONDS` 或 Helm `admin.authMaxStaleSeconds`，默认 `0` 保留上次有效凭据以优先保障可用性）：认证文件连续重载失败超过该时长后，`/v1/*` 自动 fail-closed 返回 HTTP 503 直至恢复。投影 Secret/ConfigMap 等待 Kubernetes 更新挂载文件后无需重启即可生效。正在执行的请求保留已接纳权限，后续请求使用新权限。
 
-`/v1/config` 返回当前 `controls_sha256`、按域拆分的 `controls` 元数据（`auth`/`tenancy`/`metrics` 摘要、代数、健康状态、陈旧秒数与 fail-closed 状态）、调用身份，以及本身份可见发布所用 `metric_gates` 的通过状态和检查年龄；不暴露 provider URL 或凭证。`rgnix_control_reloads_total`、`rgnix_control_reload_errors_total`、`rgnix_control_domain_reloads_total{domain}`、`rgnix_control_domain_reload_errors_total{domain}`、`rgnix_control_auth_generation`、`rgnix_control_auth_healthy` 与 `rgnix_control_auth_fail_closed` 记录重载与认证状态。操作审计包含具名 actor、操作、版本及结果，不记录 token、请求体或 provider 凭证。审计写入失败时不开始管理变更。`/healthz`、`/readyz`、`/metrics` 仍依赖管理端口的网络隔离，不按用户过滤。
+`/v1/config` 返回当前 `controls_sha256`、按域拆分的 `controls` 元数据（`auth`/`tenancy`/`metrics`/`plugin_trust` 摘要、代数、健康状态、陈旧秒数与 fail-closed 状态）、调用身份，以及本身份可见发布所用 `metric_gates` 的通过状态和检查年龄；不暴露 provider URL 或凭证。`rgnix_control_reloads_total`、`rgnix_control_reload_errors_total`、`rgnix_control_domain_reloads_total{domain}`、`rgnix_control_domain_reload_errors_total{domain}`、`rgnix_control_auth_generation`、`rgnix_control_auth_healthy` 与 `rgnix_control_auth_fail_closed` 记录重载与认证状态。操作审计包含具名 actor、操作、版本及结果，不记录 token、请求体或 provider 凭证。审计写入失败时不开始管理变更。`/healthz`、`/readyz`、`/metrics` 仍依赖管理端口的网络隔离，不按用户过滤。
 
 ## 分阶段灰度与稳定分组
 

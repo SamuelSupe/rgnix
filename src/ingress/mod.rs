@@ -42,6 +42,7 @@ pub struct Options {
     pub identity_policy: crate::identity::IdentityPolicy,
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
+    pub secret_label_selector: Option<String>,
 }
 
 #[cfg(test)]
@@ -56,6 +57,7 @@ impl Options {
             identity_policy: Default::default(),
             cache_zone: None,
             upload_temp_dir: None,
+            secret_label_selector: None,
         }
     }
 }
@@ -108,6 +110,7 @@ fn observe<K>(
     changed: watch::Sender<()>,
     mut shutdown: crate::runtime::ShutdownWatch,
     telemetry: Arc<crate::telemetry::Telemetry>,
+    label_selector: Option<String>,
 ) -> Store<K>
 where
     K: Clone + Debug + DeserializeOwned + Resource<DynamicType = ()> + Send + Sync + 'static,
@@ -120,7 +123,11 @@ where
             .controller
             .watch_errors
             .with_label_values(&[&kind]);
-        let events = watcher(api, watcher::Config::default());
+        let mut cfg = watcher::Config::default();
+        if let Some(sel) = label_selector.as_deref() {
+            cfg = cfg.labels(sel);
+        }
+        let events = watcher(api, cfg);
         let events = reflector::reflector(writer, events);
         tokio::pin!(events);
         loop {
@@ -166,11 +173,18 @@ impl WatchScope {
     where
         K: Clone + Debug + DeserializeOwned + Resource<DynamicType = ()> + Send + Sync + 'static,
     {
+        self.watch_all_with_selector(None)
+    }
+    fn watch_all_with_selector<K>(&self, label_selector: Option<&str>) -> Store<K>
+    where
+        K: Clone + Debug + DeserializeOwned + Resource<DynamicType = ()> + Send + Sync + 'static,
+    {
         observe(
             Api::all(self.client.clone()),
             self.changed.clone(),
             self.shutdown.clone(),
             self.telemetry.clone(),
+            label_selector.map(str::to_owned),
         )
     }
     fn watch_ns<K>(&self, namespaces: &[String]) -> Vec<Store<K>>
@@ -183,8 +197,24 @@ impl WatchScope {
             + Sync
             + 'static,
     {
+        self.watch_ns_with_selector(namespaces, None)
+    }
+    fn watch_ns_with_selector<K>(
+        &self,
+        namespaces: &[String],
+        label_selector: Option<&str>,
+    ) -> Vec<Store<K>>
+    where
+        K: Clone
+            + Debug
+            + DeserializeOwned
+            + Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope>
+            + Send
+            + Sync
+            + 'static,
+    {
         if namespaces.is_empty() {
-            return vec![self.watch_all()];
+            return vec![self.watch_all_with_selector(label_selector)];
         }
         namespaces
             .iter()
@@ -194,6 +224,7 @@ impl WatchScope {
                     self.changed.clone(),
                     self.shutdown.clone(),
                     self.telemetry.clone(),
+                    label_selector.map(str::to_owned),
                 )
             })
             .collect()
@@ -255,7 +286,10 @@ pub async fn run(
         classes: scope.watch_all(),
         services: scope.watch_ns(&with_controller),
         slices: scope.watch_ns(&options.namespaces),
-        secrets: scope.watch_ns(&options.namespaces),
+        secrets: scope.watch_ns_with_selector(
+            &options.namespaces,
+            options.secret_label_selector.as_deref(),
+        ),
         maps: scope.watch_ns(&with_controller),
     };
     tokio::select! {_=shutdown.changed()=>return Ok(()),ready=stores.ready()=>ready?}

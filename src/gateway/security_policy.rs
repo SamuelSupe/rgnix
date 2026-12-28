@@ -8,8 +8,8 @@ use super::{
     status::{Update, condition},
 };
 use crate::defense::{
-    CompiledDefense, DefenseMode, DefensePolicy, DefenseTemplate, DefenseTemplates, TaintPolicy,
-    WafPolicy,
+    CompiledDefense, DefenseMode, DefensePolicy, DefenseTemplate, DefenseTemplates,
+    FreshnessPolicy, TaintPolicy, WafPolicy,
     deception::{BackendObjectRef, DeceptionPolicy, MAX_DECOY_BODY_BYTES},
     forensic::ForensicPolicy,
 };
@@ -42,6 +42,7 @@ pub struct Spec {
     pub waf: WafPolicy,
     pub deception: DeceptionPolicy,
     pub forensic: ForensicPolicy,
+    pub freshness: FreshnessPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_baseline: Option<AccessBaselineSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +65,7 @@ impl Spec {
             waf: self.waf.clone(),
             deception: self.deception.clone(),
             forensic: self.forensic.clone(),
+            freshness: self.freshness.clone(),
         }
     }
     pub fn from_defense_policy(target_refs: Vec<super::spec::Reference>, p: DefensePolicy) -> Self {
@@ -78,6 +80,7 @@ impl Spec {
             waf: p.waf,
             deception: p.deception,
             forensic: p.forensic,
+            freshness: p.freshness,
             access_baseline: None,
             mirror_baseline: None,
         }

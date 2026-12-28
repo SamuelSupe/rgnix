@@ -147,6 +147,7 @@ fn prop_bug1_ingress_tls_policy_propagation_and_conflict_fail_closed() {
         identity_policy: Default::default(),
         cache_zone: None,
         upload_temp_dir: None,
+        secret_label_selector: None,
     };
     let class = Arc::new(IngressClass {
         metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {

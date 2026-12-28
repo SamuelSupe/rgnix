@@ -239,6 +239,12 @@ pub(super) fn resolve_script(
     let gateway_uid = find(resources, "Gateway", &owner.0.namespace, &owner.0.name)
         .and_then(|g| g.uid())
         .unwrap_or_default();
+    let plugin_trust_guard = shared.controls.plugin_trust.load();
+    let plugin_trust = plugin_trust_guard.as_ref().as_ref();
+    let requested_caps = owner
+        .2
+        .and_then(|s| s.capabilities.clone())
+        .unwrap_or_default();
     if let Some(policy_script) = owner.2
         && let Some(artifact) = &policy_script.artifact
     {
@@ -247,6 +253,12 @@ pub(super) fn resolve_script(
             "namespace scripts are disabled"
         );
         let (sha_bytes, sha_hex) = crate::script::artifact::parse_sha256_hex(&artifact.sha256)?;
+        if let Some(trust) = plugin_trust
+            && trust.is_revoked_sha256(&sha_hex)
+        {
+            history.scripts.remove(&uid);
+            anyhow::bail!("PluginRevoked: artifact {sha_hex} is revoked by platform trust policy");
+        }
         let max_bytes = quota.map_or(crate::script::artifact::MAX_ARTIFACT_BYTES, |q| {
             q.max_wasm_bytes
         });
@@ -258,6 +270,7 @@ pub(super) fn resolve_script(
         let public_key_pem = artifact
             .signature
             .as_ref()
+            .filter(|sig| !sig.public_key_ref.is_empty())
             .map(|sig| extract_public_key_pem(resources, &ns, &sig.public_key_ref))
             .transpose()?;
         let inline_signature_b64 = artifact
@@ -272,7 +285,7 @@ pub(super) fn resolve_script(
             max_bytes,
             pull_auth,
             public_key_pem,
-            inline_signature_b64,
+            inline_signature_b64: inline_signature_b64.clone(),
         };
         let reference = format!("artifact:{sha_hex}");
         if !history.strict.contains(&uid)
@@ -285,6 +298,17 @@ pub(super) fn resolve_script(
                 &owner.0.artifact_policy,
                 Some(&shared.compiler),
             )
+            && plugin_trust.is_none_or(|trust| {
+                trust
+                    .verify_artifact(
+                        &ns,
+                        &sha_hex,
+                        &cached_bytes,
+                        inline_signature_b64.as_deref(),
+                        &requested_caps,
+                    )
+                    .is_ok()
+            })
         {
             restore_checkpoint_script(
                 shared,
@@ -299,6 +323,15 @@ pub(super) fn resolve_script(
             .artifacts
             .fetch_or_get(req, &owner.0.artifact_policy, Some(&shared.compiler))
             .and_then(|bytes| {
+                if let Some(trust) = plugin_trust {
+                    trust.verify_artifact(
+                        &ns,
+                        &sha_hex,
+                        &bytes,
+                        inline_signature_b64.as_deref(),
+                        &requested_caps,
+                    )?;
+                }
                 let compiled = shared.compiler.for_tenant(
                     &ns,
                     &bytes,
@@ -342,15 +375,20 @@ pub(super) fn resolve_script(
                 Ok((spec, Some(script), false))
             }
             Err(error) => {
+                let msg = format!("{error:#}");
+                if msg.starts_with("PluginRevoked:") || msg.starts_with("PluginProvenanceDenied:") {
+                    history.scripts.remove(&uid);
+                    anyhow::bail!("{msg}");
+                }
                 ensure!(
                     !history.strict.contains(&uid),
-                    "plugin artifact resolution failed: {error:#}"
+                    "plugin artifact resolution failed: {msg}"
                 );
                 let previous = history
                     .scripts
                     .get(&uid)
                     .filter(|s| s.artifact_url == artifact.url && s.artifact_sha256 == sha_hex)
-                    .with_context(|| format!("plugin artifact resolution failed: {error:#}"))?;
+                    .with_context(|| format!("plugin artifact resolution failed: {msg}"))?;
                 ensure!(
                     quota.is_none_or(|q| previous.source_bytes <= q.max_wasm_bytes),
                     "retained script exceeds the current namespace quota"
@@ -381,6 +419,12 @@ pub(super) fn resolve_script(
         .context("script must be configmap/key")?;
     let map = find(resources, "ConfigMap", &ns, name).context("plugin ConfigMap missing")?;
     let (source_bytes, format) = read_configmap_plugin(map, key)?;
+    if let Some(trust) = plugin_trust
+        && let Err(e) = trust.check_configmap(&ns, format, &source_bytes)
+    {
+        history.scripts.remove(&uid);
+        return Err(e);
+    }
     let max_bytes = if format.is_wasm() {
         quota.map_or(1024 * 1024, |q| q.max_wasm_bytes)
     } else {
@@ -398,6 +442,11 @@ pub(super) fn resolve_script(
         && accepted.configmap_uid == map_uid
         && let Ok(accepted_bytes) = accepted.decode_bytes()
         && accepted_bytes.len() <= max_bytes
+        && plugin_trust.is_none_or(|trust| {
+            trust
+                .check_configmap(&ns, accepted.format, &accepted_bytes)
+                .is_ok()
+        })
     {
         let accepted_format = accepted.format;
         restore_checkpoint_script(

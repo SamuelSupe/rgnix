@@ -4,6 +4,17 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretMode {
+    /// Archive referenced TLS certificates, private keys, and local JWKS inline inside the bundle.
+    #[default]
+    Inline,
+    /// Retain canonical filesystem references to TLS certificates, private keys, and local JWKS
+    /// so rollback never resurrects rotated or revoked credentials and history stores no key bytes.
+    Reference,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
@@ -15,6 +26,10 @@ pub struct Bundle {
     // Logical source paths are watched, but compilation always uses archived bytes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     defense_files: BTreeMap<PathBuf, String>,
+    // Maps inline secret asset names (`asset-N.pem`) back to their canonical filesystem path
+    // so `purge_secret_assets` can convert retained revisions to live disk references.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    secret_asset_paths: BTreeMap<String, PathBuf>,
 }
 
 fn split_source_location(source: &str) -> (&str, Option<&str>) {
@@ -78,9 +93,20 @@ fn expand_sources(nodes: &mut [Directive], sources: &[String]) {
 
 impl Bundle {
     pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
-        Arc::new(Self::capture(path)?).compile(compiler, version)
+        Self::load_with_secret_mode(path, compiler, version, SecretMode::Inline)
+    }
+    pub fn load_with_secret_mode(
+        path: &Path,
+        compiler: &Compiler,
+        version: u64,
+        secret_mode: SecretMode,
+    ) -> Result<RuntimeSnapshot> {
+        Arc::new(Self::capture_with_secret_mode(path, secret_mode)?).compile(compiler, version)
     }
     pub fn capture(path: &Path) -> Result<Self> {
+        Self::capture_with_secret_mode(path, SecretMode::Inline)
+    }
+    pub fn capture_with_secret_mode(path: &Path, secret_mode: SecretMode) -> Result<Self> {
         let path = path.canonicalize()?;
         let base = path.parent().unwrap();
         let mut nodes = syntax::load(&path)?;
@@ -89,16 +115,28 @@ impl Bundle {
             assets: BTreeMap::new(),
             sources: Vec::new(),
             defense_files: BTreeMap::new(),
+            secret_asset_paths: BTreeMap::new(),
         };
         let mut asset_bytes = 0usize;
         let mut seen: BTreeMap<(PathBuf, String), String> = BTreeMap::new();
         fn capture_asset(
             original: &Path,
             ext: &str,
+            is_secret: bool,
+            secret_mode: SecretMode,
             bundle: &mut Bundle,
             asset_bytes: &mut usize,
             seen: &mut BTreeMap<(PathBuf, String), String>,
         ) -> Result<String> {
+            let key_path = original
+                .canonicalize()
+                .unwrap_or_else(|_| original.to_path_buf());
+            if is_secret && secret_mode == SecretMode::Reference {
+                // Validate readability at capture time without copying secret bytes into history.
+                let _ = crate::controls::read_bounded(&key_path, 16 * 1024 * 1024)
+                    .with_context(|| key_path.display().to_string())?;
+                return Ok(key_path.to_string_lossy().into_owned());
+            }
             let ext = if !ext.is_empty()
                 && ext.len() <= 16
                 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -107,11 +145,14 @@ impl Bundle {
             } else {
                 "bin"
             };
-            let key_path = original
-                .canonicalize()
-                .unwrap_or_else(|_| original.to_path_buf());
-            let key = (key_path, ext.to_owned());
+            let key = (key_path.clone(), ext.to_owned());
             if let Some(existing) = seen.get(&key) {
+                if is_secret {
+                    bundle
+                        .secret_asset_paths
+                        .entry(existing.clone())
+                        .or_insert(key_path);
+                }
                 return Ok(existing.clone());
             }
             let name = format!("asset-{}.{}", bundle.assets.len(), ext);
@@ -124,21 +165,25 @@ impl Bundle {
                 "configuration assets exceed 16 MiB"
             );
             bundle.assets.insert(name.clone(), bytes);
+            if is_secret {
+                bundle.secret_asset_paths.insert(name.clone(), key_path);
+            }
             seen.insert(key, name.clone());
             Ok(name)
         }
         fn visit(
             nodes: &mut [Directive],
             base: &Path,
+            secret_mode: SecretMode,
             bundle: &mut Bundle,
             asset_bytes: &mut usize,
             seen: &mut BTreeMap<(PathBuf, String), String>,
         ) -> Result<()> {
             for node in nodes {
                 if let Some(children) = &mut node.children {
-                    visit(children, base, bundle, asset_bytes, seen)?;
+                    visit(children, base, secret_mode, bundle, asset_bytes, seen)?;
                 }
-                let asset = matches!(
+                let is_secret_directive = matches!(
                     node.name.as_str(),
                     "ssl_certificate"
                         | "ssl_certificate_key"
@@ -146,15 +191,23 @@ impl Bundle {
                         | "proxy_ssl_certificate"
                         | "proxy_ssl_certificate_key"
                         | "proxy_ssl_trusted_certificate"
-                        | "rgnix_script"
                 );
+                let asset = is_secret_directive || node.name == "rgnix_script";
                 if asset && node.args.len() == 1 && node.args[0] != "off" {
                     let original = base.join(&node.args[0]);
                     let ext = original
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("bin");
-                    node.args[0] = capture_asset(&original, ext, bundle, asset_bytes, seen)?;
+                    node.args[0] = capture_asset(
+                        &original,
+                        ext,
+                        is_secret_directive,
+                        secret_mode,
+                        bundle,
+                        asset_bytes,
+                        seen,
+                    )?;
                 }
                 if node.name == "rgnix_defense_policy"
                     && node.args.len() == 1
@@ -184,7 +237,15 @@ impl Bundle {
                     && !node.args[0].starts_with('[')
                 {
                     let original = base.join(&node.args[0]);
-                    node.args[0] = capture_asset(&original, "json", bundle, asset_bytes, seen)?;
+                    node.args[0] = capture_asset(
+                        &original,
+                        "json",
+                        false,
+                        secret_mode,
+                        bundle,
+                        asset_bytes,
+                        seen,
+                    )?;
                 }
                 if node.name == "rgnix_jwt" {
                     for arg in &mut node.args {
@@ -192,7 +253,15 @@ impl Bundle {
                             && !path.starts_with("https://")
                         {
                             let original = base.join(path);
-                            let name = capture_asset(&original, "json", bundle, asset_bytes, seen)?;
+                            let name = capture_asset(
+                                &original,
+                                "json",
+                                true,
+                                secret_mode,
+                                bundle,
+                                asset_bytes,
+                                seen,
+                            )?;
                             *arg = format!("jwks={name}");
                         }
                     }
@@ -201,7 +270,15 @@ impl Bundle {
                     for arg in &mut node.args {
                         if let Some(path) = arg.strip_prefix("ca_file=") {
                             let original = base.join(path);
-                            let name = capture_asset(&original, "pem", bundle, asset_bytes, seen)?;
+                            let name = capture_asset(
+                                &original,
+                                "pem",
+                                false,
+                                secret_mode,
+                                bundle,
+                                asset_bytes,
+                                seen,
+                            )?;
                             *arg = format!("ca_file={name}");
                         }
                     }
@@ -228,7 +305,14 @@ impl Bundle {
             }
             Ok(())
         }
-        visit(&mut nodes, base, &mut bundle, &mut asset_bytes, &mut seen)?;
+        visit(
+            &mut nodes,
+            base,
+            secret_mode,
+            &mut bundle,
+            &mut asset_bytes,
+            &mut seen,
+        )?;
         if let Some(http) = nodes.iter_mut().find(|n| n.name == "http")
             && let Some(children) = &mut http.children
         {
@@ -247,6 +331,85 @@ impl Bundle {
         bundle.nodes = nodes;
         Ok(bundle)
     }
+
+    /// Removes inline TLS certificate, private key, CA, and local JWKS bytes from this bundle,
+    /// replacing directive arguments with their recorded live disk paths when available.
+    pub fn purge_secret_assets(&mut self) -> usize {
+        fn rewrite_nodes(nodes: &mut [Directive], map: &BTreeMap<String, PathBuf>) {
+            for node in nodes {
+                if let Some(children) = &mut node.children {
+                    rewrite_nodes(children, map);
+                }
+                if matches!(
+                    node.name.as_str(),
+                    "ssl_certificate"
+                        | "ssl_certificate_key"
+                        | "ssl_client_certificate"
+                        | "proxy_ssl_certificate"
+                        | "proxy_ssl_certificate_key"
+                        | "proxy_ssl_trusted_certificate"
+                ) && node.args.len() == 1
+                    && let Some(path) = map.get(&node.args[0])
+                {
+                    node.args[0] = path.to_string_lossy().into_owned();
+                }
+                if node.name == "rgnix_jwt" {
+                    for arg in &mut node.args {
+                        if let Some(asset) = arg.strip_prefix("jwks=")
+                            && let Some(path) = map.get(asset)
+                        {
+                            *arg = format!("jwks={}", path.to_string_lossy());
+                        }
+                    }
+                }
+            }
+        }
+        fn collect_secret_asset_keys(
+            nodes: &[Directive],
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            for node in nodes {
+                if let Some(children) = &node.children {
+                    collect_secret_asset_keys(children, out);
+                }
+                if matches!(
+                    node.name.as_str(),
+                    "ssl_certificate"
+                        | "ssl_certificate_key"
+                        | "ssl_client_certificate"
+                        | "proxy_ssl_certificate"
+                        | "proxy_ssl_certificate_key"
+                        | "proxy_ssl_trusted_certificate"
+                ) && node.args.len() == 1
+                    && node.args[0].starts_with("asset-")
+                {
+                    out.insert(node.args[0].clone());
+                }
+                if node.name == "rgnix_jwt" {
+                    for arg in &node.args {
+                        if let Some(asset) = arg.strip_prefix("jwks=")
+                            && asset.starts_with("asset-")
+                        {
+                            out.insert(asset.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut keys: std::collections::BTreeSet<String> =
+            self.secret_asset_paths.keys().cloned().collect();
+        collect_secret_asset_keys(&self.nodes, &mut keys);
+        rewrite_nodes(&mut self.nodes, &self.secret_asset_paths);
+        let mut removed = 0usize;
+        for k in keys {
+            if self.assets.remove(&k).is_some() {
+                removed += 1;
+            }
+            self.secret_asset_paths.remove(&k);
+        }
+        removed
+    }
+
     pub fn config_bytes(&self) -> usize {
         let nodes = serde_json::to_vec(&self.nodes).unwrap().len();
         if self.defense_files.is_empty() {

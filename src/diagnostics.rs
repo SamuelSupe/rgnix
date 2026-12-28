@@ -46,6 +46,15 @@ pub struct Options {
     /// Previous configuration source path to verifiably migrate a legacy --history-dir journal.
     #[arg(long)]
     pub history_migrate_from: Option<PathBuf>,
+    /// Standalone history secret storage mode: `inline` (default) or `reference` (retain live disk paths, never archive private keys).
+    #[arg(long, value_enum, env = "RGNIX_HISTORY_SECRET_MODE", default_value_t = crate::config::bundle::SecretMode::Inline)]
+    pub history_secret_mode: crate::config::bundle::SecretMode,
+    /// Optional externally-managed 32-byte key or JSON keyring file enabling AES-256-GCM encryption at rest for --history-dir.
+    #[arg(long, env = "RGNIX_HISTORY_KEY_FILE")]
+    pub history_key_file: Option<PathBuf>,
+    /// Optional cap on how many recent standalone history revisions may retain inline secret assets (older revisions are purged to disk references).
+    #[arg(long, env = "RGNIX_HISTORY_MAX_SECRET_REVISIONS")]
+    pub history_max_secret_revisions: Option<usize>,
     /// TLS AdmissionReview listener; requires certificate and key in Ingress/Gateway mode.
     #[arg(long, env = "RGNIX_ADMISSION_LISTEN")]
     pub admission_listen: Option<SocketAddr>,
@@ -574,8 +583,19 @@ pub(crate) fn config_payload(
     principal: &auth::Principal,
 ) -> Value {
     let mut value = describe(snapshot);
-    value["controls_sha256"] = json!(shared.controls.active.load().digest);
+    let active_controls = shared.controls.active.load();
+    value["controls_sha256"] = json!(active_controls.digest);
     value["controls"] = shared.controls.diagnostic();
+    let (tenancy_profile, trust_model) = match active_controls.tenant_policy.as_ref() {
+        Some(p) => (
+            if p.is_strict() { "strict" } else { "shared" },
+            p.trust_model(),
+        ),
+        None => ("shared", "shared-process-trusted-teams"),
+    };
+    value["tenancy_profile"] = json!(tenancy_profile);
+    value["trust_model"] = json!(trust_model);
+    value["freshness"] = shared.telemetry.controller.freshness_diagnostic();
     let has_gossip_route = snapshot.hosts.iter().flat_map(|h| &h.routes).any(|r| {
         r.settings
             .traffic
@@ -583,10 +603,31 @@ pub(crate) fn config_payload(
             .as_ref()
             .is_some_and(|rl| rl.scope == crate::traffic::RateScope::Gossip)
     });
+    let configured_peers = shared.taint_gossip.peers.len();
+    let healthy_peers = shared.taint_gossip.peers.healthy_peer_count(
+        std::time::Instant::now(),
+        crate::defense::gossip::DEFAULT_PEER_LIVENESS_TTL,
+    );
+    let gossip_degraded = has_gossip_route
+        && (!shared.taint_gossip.enabled || (configured_peers > 0 && healthy_peers == 0));
     value["rate_limit_scope"] = json!(if shared.taint_gossip.enabled && has_gossip_route {
         "gossip"
     } else {
         "process"
+    });
+    value["effective_rate_limit_mode"] = json!(if !has_gossip_route {
+        "local"
+    } else if gossip_degraded {
+        "local_degraded"
+    } else {
+        "gossip"
+    });
+    value["gossip"] = json!({
+        "enabled": shared.taint_gossip.enabled,
+        "configured_peers": configured_peers,
+        "healthy_peers": healthy_peers,
+        "last_rx_timestamp_seconds": shared.taint_gossip.peers.last_rx_unix(),
+        "degraded": gossip_degraded,
     });
     value["principal"] =
         json!({"name":principal.name,"role":principal.role,"namespaces":principal.namespaces});

@@ -35,6 +35,16 @@ pub struct Options {
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
     pub artifact_policy: crate::script::artifact::ArtifactPolicy,
+    pub secret_label_selector: Option<String>,
+}
+
+pub fn validate_secret_label_selector(selector: &str) -> Result<()> {
+    let trimmed = selector.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control),
+        "secret-label-selector must be 1..=256 non-control characters"
+    );
+    Ok(())
 }
 
 impl Options {
@@ -53,6 +63,7 @@ impl Options {
             cache_zone: None,
             upload_temp_dir: None,
             artifact_policy: Default::default(),
+            secret_label_selector: None,
         }
     }
 
@@ -263,6 +274,7 @@ fn observe(
     kind: &str,
     version: &str,
     namespace: Option<&str>,
+    label_selector: Option<&str>,
 ) -> Arc<Mutex<Cache>> {
     let resource = resource_with_version(kind, version);
     let api = namespace.map_or_else(
@@ -276,14 +288,22 @@ fn observe(
     let generation = ctx.generation.clone();
     let mut shutdown = ctx.shutdown.clone();
     let shared = ctx.shared.clone();
+    let selector = label_selector.map(str::to_owned);
     tokio::spawn(async move {
-        let events = watcher(api, watcher::Config::default()).default_backoff();
+        let mut cfg = watcher::Config::default();
+        if let Some(sel) = selector.as_deref() {
+            cfg = cfg.labels(sel);
+        }
+        let events = watcher(api, cfg).default_backoff();
         tokio::pin!(events);
         let mut staging = BTreeMap::new();
         let mut status = shared.telemetry.controller.watch(&kind);
+        let mut age_tick = tokio::time::interval(Duration::from_secs(5));
+        age_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _=shutdown.changed()=>break,
+                _=age_tick.tick()=>{ status.tick_unhealthy_age(); },
                 event=events.next()=>match event {
                     Some(Ok(event)) => {
                         status.healthy(true);
@@ -470,8 +490,11 @@ fn attach_kind_watches(
     version: &'static str,
     stores: &mut Vec<(&'static str, Arc<Mutex<Cache>>)>,
 ) {
+    let sel = (kind == "Secret")
+        .then_some(options.secret_label_selector.as_deref())
+        .flatten();
     if options.namespaces.is_empty() {
-        stores.push((kind, observe(watch_ctx, kind, version, None)));
+        stores.push((kind, observe(watch_ctx, kind, version, None, sel)));
     } else {
         let mut namespaces = options.namespaces.clone();
         namespaces.push(options.namespace.clone());
@@ -479,7 +502,7 @@ fn attach_kind_watches(
         namespaces.sort();
         namespaces.dedup();
         for ns in namespaces {
-            stores.push((kind, observe(watch_ctx, kind, version, Some(&ns))));
+            stores.push((kind, observe(watch_ctx, kind, version, Some(&ns), sel)));
         }
     }
 }
@@ -507,11 +530,11 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
     };
     let mut stores = vec![];
     for kind in ["GatewayClass", "Namespace"] {
-        stores.push((kind, observe(&watch_ctx, kind, "v1", None)));
+        stores.push((kind, observe(&watch_ctx, kind, "v1", None, None)));
     }
     stores.push((
         "Gateway",
-        observe(&watch_ctx, "Gateway", "v1", Some(&options.namespace)),
+        observe(&watch_ctx, "Gateway", "v1", Some(&options.namespace), None),
     ));
     let shared_versions: SharedVersions = Arc::new(Mutex::new(BTreeMap::new()));
     let mut active_kinds: Vec<(&'static str, &'static str)> = vec![
@@ -747,6 +770,15 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             options: options.clone(),
             history: history.clone(),
         });
+        let target_gw_gen = resources
+            .find("Gateway", &options.namespace, &options.name)
+            .and_then(|g| g.metadata.generation)
+            .unwrap_or(0);
+        shared
+            .telemetry
+            .controller
+            .gateway_target_generation
+            .set(target_gw_gen);
         let state = shared.clone();
         let opts = options.clone();
         let candidate_history = (*history).clone();
@@ -801,8 +833,19 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                 .observe(started.elapsed().as_secs_f64());
         };
         match publication {
-            Ok(true) => observe_update("published"),
-            Ok(false) => {}
+            Ok(true) => {
+                shared
+                    .telemetry
+                    .controller
+                    .record_gateway_generations(target_gw_gen, target_gw_gen);
+                observe_update("published");
+            }
+            Ok(false) => {
+                shared
+                    .telemetry
+                    .controller
+                    .record_gateway_generations(target_gw_gen, target_gw_gen);
+            }
             Err(error) => {
                 shared.reject_controller_publication("Gateway", &error);
                 observe_update("error");

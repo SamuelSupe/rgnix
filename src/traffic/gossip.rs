@@ -111,13 +111,22 @@ fns! {
         b.extend(hmac_sha256(k, &b));
         b
     };
+    pub fn encode_rate_keepalive(k: &[u8; 32], o: u64, seq: u64, ts: u64) -> Vec<u8> => {
+        if seq == 0 { return Vec::new(); }
+        let mut b = Vec::with_capacity(62);
+        b.extend(RATE_GOSSIP_MAGIC);
+        let _ = [ts, o, seq].map(|w| b.extend(w.to_be_bytes()));
+        b.extend([0, 0]);
+        b.extend(hmac_sha256(k, &b));
+        b
+    };
     pub fn decode_rate_packet(k: &[u8; 32], loc: u64, now: u64, r: &[u8]) -> Result<Pkt, Err> => {
         use RateDecodeError::*;
         let (w64, w32) = (|s: &[u8]| u64::from_be_bytes(s.try_into().unwrap()), |s: &[u8]| u32::from_be_bytes(s.try_into().unwrap()));
         check! { r.len() >= 62 && r[..4] == RATE_GOSSIP_MAGIC => Malformed; }
         let n = u16::from_be_bytes([r[28], r[29]]) as usize;
         let body = 30 + n * 28;
-        check! { (1..=32).contains(&n) && r.len() == body + 32 => Malformed; ct_eq(&r[body..], &hmac_sha256(k, &r[..body])) => InvalidMac; }
+        check! { n <= 32 && r.len() == body + 32 => Malformed; ct_eq(&r[body..], &hmac_sha256(k, &r[..body])) => InvalidMac; }
         let (ts_unix, origin_id, seq) = (w64(&r[4..12]), w64(&r[12..20]), w64(&r[20..28]));
         check! { origin_id != loc => SelfOrigin; seq != 0 => Malformed; ts_unix.abs_diff(now) <= 60 => StaleTimestamp; }
         let entries = r[30..body].as_chunks::<28>().0.iter().map(|c| {

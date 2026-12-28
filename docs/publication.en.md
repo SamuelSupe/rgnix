@@ -58,6 +58,26 @@ Verify that the target digest corresponds to the submitted change. Reading a dig
 
 This check observes consistency and waits for publication. **Publication is not atomic across replicas.** Multiple versions can coexist during watch propagation. External dependency changes, projected control files and invalid configurations can delay or prevent convergence. Existing recovery behavior still applies to bad configurations, and endpoint and resource revocations remain effective.
 
+## Configuration freshness contract & opt-in fail-closed `SecurityPolicy`
+
+By default, rgnix preserves availability by serving the last-known-good snapshot during transient Kubernetes API watch disconnects. For security-sensitive gateways that require an explicit bound on stale `SecurityPolicy` or Gateway state:
+
+- **Per-replica convergence & watch staleness telemetry:**
+  - `rgnix_gateway_target_generation` vs `rgnix_gateway_acknowledged_generation` tracks the latest observed Gateway generation against the generation published into the active snapshot.
+  - `rgnix_control_watch_unhealthy_seconds{kind}` reports how long each watched Kubernetes resource stream (including `SecurityPolicy`, `Gateway`, `HTTPRoute`, `Secret`, etc.) has been continuously unhealthy.
+  - `rgnix_config_fresh` reads `1` when all critical watches are synchronized and healthy, and flips to `0` immediately when any critical watch loses sync or health. `/v1/config` also exposes a `freshness` diagnostic block (`target_generation`, `acknowledged_generation`, `config_fresh`, `security_stale_seconds`, `stale_policy_rejections`).
+- **Opt-in fail-closed freshness contract (`SecurityPolicy.spec.freshness`):**
+  ```yaml
+  spec:
+    locked: true
+    mode: enforce
+    freshness:
+      maxStaleSeconds: 60   # 10..=86400
+      onStale: failClosed   # default: retain
+  ```
+  When `onStale: failClosed`, any replica whose `SecurityPolicy` watch has been continuously unhealthy for at least `maxStaleSeconds` fails closed with HTTP `503` on matching routes (incrementing `rgnix_stale_policy_rejections_total`), even if the route's WAF `mode` is `off`, and automatically resumes serving as soon as watch health recovers. On a `locked: true` Gateway `SecurityPolicy`, child route policies cannot weaken `failClosed` back to `retain` or extend `maxStaleSeconds`.
+- **Built-in alerts:** Helm `metrics.defensePrometheusRule.enabled=true` installs `RgnixFleetNotConverged` and `RgnixSecurityPolicyWatchStale` to page on sustained replica divergence or stale security watches.
+
 ## Alerts
 
 The [metrics reference](metrics.md) covers `rgnix_fleet_replicas` with fixed state labels, convergence, observation time and failure counters. The [example alerts](../examples/prometheus-alerts.yaml) cover prolonged divergence and expired heartbeats. Scrape each Pod separately. Polling a single ClusterIP can mix counters from different processes.

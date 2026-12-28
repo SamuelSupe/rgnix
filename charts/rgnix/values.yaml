@@ -30,6 +30,16 @@ gateway:
 defaultIngressClass: false
 watchNamespaces: []
 rbac:
+  # Require explicit watchNamespaces when set to false (fails fast instead of
+  # generating cluster-wide Secret ClusterRoles when watchNamespaces is empty).
+  allowClusterWideWatch: true
+  # Optional Kubernetes label selector restricting Secret list/watch inventory
+  # (e.g., "rgnix.io/secret-usage=gateway").
+  secretLabelSelector: ""
+  # Optional list of Secret names (requires non-empty watchNamespaces). When set,
+  # removes broad Secret list/watch from data-plane Roles and grants named `get`
+  # permissions via a dedicated per-namespace Role.
+  allowedSecretNames: []
   # In mode=operator with watchNamespaces set, isolate each namespace's
   # data-plane ServiceAccount to its own namespace by default (preventing
   # cross-namespace Secret reads). Set true only when Gateways must watch
@@ -166,6 +176,9 @@ tenancy:
   policyConfigMap:
     name: ""
     key: policy.json
+  pluginTrustConfigMap:
+    name: ""
+    key: plugin-trust.json
 admin:
   # Optional TLS Secret (tls.crt/tls.key) for HTTPS on the :9090 management listener.
   # Not supported in mode=operator (rejected at Helm template time).

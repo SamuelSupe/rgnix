@@ -386,6 +386,7 @@ pub struct ArtifactSpec {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactSignatureSpec {
+    #[serde(default)]
     pub public_key_ref: String,
     #[serde(default)]
     pub value: Option<String>,
@@ -546,8 +547,8 @@ fn validate_script_spec(script: &ScriptSpec) -> Result<()> {
         }
         if let Some(sig) = &artifact.signature {
             ensure!(
-                !sig.public_key_ref.is_empty(),
-                "signature.publicKeyRef cannot be empty"
+                !sig.public_key_ref.is_empty() || sig.value.is_some(),
+                "signature requires publicKeyRef or value"
             );
             if let Some(val) = &sig.value {
                 crate::script::decode_base64(val)

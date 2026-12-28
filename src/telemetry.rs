@@ -308,6 +308,11 @@ define_metrics! {
             pub defense_xdp_bans: counter_vec("rgnix_defense_xdp_bans_total", "L1 defense XDP bans", &["reason"]),
             pub defense_forensic_dropped: counter("rgnix_defense_forensic_dropped_total", "Dropped forensic logs"),
             pub defense_gossip_packets: counter_vec("rgnix_defense_gossip_packets_total", "Multi-replica taint gossip UDP packets", &["direction", "result"]),
+            pub ratelimit_gossip_packets: counter_vec("rgnix_ratelimit_gossip_packets_total", "Multi-replica rate-limit gossip (RGL1) UDP packets", &["direction", "result"]),
+            pub gossip_peers_configured: gauge("rgnix_gossip_peers_configured", "Number of configured or discovered gossip peer endpoints"),
+            pub gossip_peers_healthy: gauge("rgnix_gossip_peers_healthy", "Number of gossip peers observed with authenticated traffic within the liveness window"),
+            pub gossip_last_rx_timestamp: gauge("rgnix_gossip_last_rx_timestamp_seconds", "Unix timestamp of the most recent valid authenticated gossip packet received"),
+            pub ratelimit_gossip_degraded: gauge("rgnix_ratelimit_gossip_degraded", "1 when gossip rate-limiting has configured peers but zero healthy peers are reachable"),
             pub defense_honeypot_fallback: counter_vec("rgnix_defense_honeypot_fallback_total", "Honeypot diversion fallbacks when honeypot backend is unhealthy", &["fallback"]),
             pub defense_response_feedback: counter_vec("rgnix_defense_response_feedback_total", "Response-phase taint feedback triggers (404 scan / 401-403 auth bruteforce)", &["route", "reason"]),
         }

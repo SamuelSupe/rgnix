@@ -79,6 +79,7 @@ pub struct OperatorOptions {
     pub lease_name: String,
     pub identity: Option<String>,
     pub isolate_data_plane_namespace: bool,
+    pub secret_label_selector: Option<String>,
 }
 
 impl Default for OperatorOptions {
@@ -96,6 +97,7 @@ impl Default for OperatorOptions {
             lease_name: DEFAULT_LEASE_NAME.into(),
             identity: None,
             isolate_data_plane_namespace: false,
+            secret_label_selector: None,
         }
     }
 }
@@ -118,8 +120,12 @@ impl OperatorOptions {
             .identity
             .as_deref()
             .is_none_or(|id| !id.is_empty() && id.len() <= 253 && ok(id, b'!'));
+        let sel_ok = self
+            .secret_label_selector
+            .as_deref()
+            .is_none_or(|s| crate::gateway::controller::validate_secret_label_selector(s).is_ok());
         let x = !self.extra_args.iter().any(bad);
-        ensure!(a && b && st && ln && lns && id_ok && x, "bad");
+        ensure!(a && b && st && ln && lns && id_ok && sel_ok && x, "bad");
         Ok(())
     }
 
@@ -394,6 +400,10 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         args.push("--drain-file=/var/run/rgnix/drain".into());
         args.push(format!("--shutdown-grace-seconds={}", sh.grace_seconds).into());
         args.push(format!("--shutdown-timeout-seconds={}", sh.timeout_seconds).into());
+    }
+    if let Some(sel) = o.secret_label_selector.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--secret-label-selector".into());
+        args.push(sel.into());
     }
     if let Some(rt) = cfg.and_then(|c| c.runtime.as_ref()) {
         if let Some(t) = rt.threads {
@@ -2546,5 +2556,45 @@ mod tests {
 
         let _ = shut_tx.send(true);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn operator_propagates_secret_label_selector_once_to_data_plane_args() {
+        let gw = sample_gw("edge", "gw-sel", 1);
+        let opts_with = OperatorOptions {
+            secret_label_selector: Some("rgnix.io/managed=true".into()),
+            ..Default::default()
+        };
+        let bundle = desired_bundle(&gw, &opts_with, None);
+        let args: Vec<&str> =
+            bundle.deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+        assert_eq!(
+            args.iter()
+                .filter(|&&a| a == "--secret-label-selector")
+                .count(),
+            1,
+            "expected exactly one --secret-label-selector flag in {args:?}"
+        );
+        let idx = args
+            .iter()
+            .position(|&a| a == "--secret-label-selector")
+            .unwrap();
+        assert_eq!(args.get(idx + 1).copied(), Some("rgnix.io/managed=true"));
+
+        let opts_without = OperatorOptions::default();
+        let bundle_none = desired_bundle(&gw, &opts_without, None);
+        let args_none: Vec<&str> = bundle_none.deployment["spec"]["template"]["spec"]["containers"]
+            [0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!args_none.contains(&"--secret-label-selector"));
     }
 }

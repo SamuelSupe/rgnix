@@ -137,14 +137,19 @@ pub struct RefreshSummary {
     pub auth_changed: bool,
     pub tenancy_changed: bool,
     pub metrics_changed: bool,
+    pub plugin_trust_changed: bool,
     pub auth_error: Option<String>,
     pub tenancy_error: Option<String>,
     pub metrics_error: Option<String>,
+    pub plugin_trust_error: Option<String>,
 }
 
 impl RefreshSummary {
     pub fn any_changed(&self) -> bool {
-        self.auth_changed || self.tenancy_changed || self.metrics_changed
+        self.auth_changed
+            || self.tenancy_changed
+            || self.metrics_changed
+            || self.plugin_trust_changed
     }
 
     pub fn first_error(&self) -> Option<&str> {
@@ -152,17 +157,20 @@ impl RefreshSummary {
             .as_deref()
             .or(self.tenancy_error.as_deref())
             .or(self.metrics_error.as_deref())
+            .or(self.plugin_trust_error.as_deref())
     }
 }
 
 struct Tracking {
     tenancy: DomainMeta,
     metrics: DomainMeta,
+    plugin_trust: DomainMeta,
 }
 
 pub struct Controls {
     pub active: ArcSwap<State>,
     pub auth: ArcSwap<AuthStatus>,
+    pub plugin_trust: ArcSwap<Option<crate::script::trust::PluginTrustPolicy>>,
     tracking: Mutex<Tracking>,
     refresh_lock: Mutex<()>,
     options: crate::diagnostics::Options,
@@ -229,13 +237,19 @@ fn metrics_digest(limits: &crate::runtime::Limits) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn composite_digest(auth: &str, tenancy: &str, metrics: &str) -> String {
+fn plugin_trust_digest(limits: &crate::runtime::Limits) -> Result<String> {
+    hash_paths(limits.plugin_trust_policy_file.as_deref())
+}
+
+fn composite_digest(auth: &str, tenancy: &str, metrics: &str, plugin_trust: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(auth.as_bytes());
     digest.update([0]);
     digest.update(tenancy.as_bytes());
     digest.update([0]);
     digest.update(metrics.as_bytes());
+    digest.update([0]);
+    digest.update(plugin_trust.as_bytes());
     format!("{:x}", digest.finalize())
 }
 
@@ -286,6 +300,22 @@ fn load_metrics_domain(
     Ok((digest, metrics))
 }
 
+fn load_plugin_trust_domain(
+    limits: &crate::runtime::Limits,
+) -> Result<(String, Option<crate::script::trust::PluginTrustPolicy>)> {
+    let digest = plugin_trust_digest(limits)?;
+    let policy = limits
+        .plugin_trust_policy_file
+        .as_ref()
+        .map(|p| crate::script::trust::PluginTrustPolicy::load(p))
+        .transpose()?;
+    ensure!(
+        digest == plugin_trust_digest(limits)?,
+        "plugin trust policy file changed during validation; retrying"
+    );
+    Ok((digest, policy))
+}
+
 impl Controls {
     pub fn new(
         options: crate::diagnostics::Options,
@@ -295,7 +325,8 @@ impl Controls {
         let (a_dig, credentials) = load_auth_domain(&options)?;
         let (t_dig, tenant_policy) = load_tenancy_domain(&limits)?;
         let (m_dig, metrics) = load_metrics_domain(&limits)?;
-        let digest = composite_digest(&a_dig, &t_dig, &m_dig);
+        let (p_dig, plugin_trust) = load_plugin_trust_domain(&limits)?;
+        let digest = composite_digest(&a_dig, &t_dig, &m_dig, &p_dig);
         let disabled = credentials.is_disabled();
         let state = State {
             credentials,
@@ -326,15 +357,26 @@ impl Controls {
                 loaded_at: now,
                 last_error: None,
             },
+            plugin_trust: DomainMeta {
+                digest: p_dig,
+                generation: 1,
+                loaded_at: now,
+                last_error: None,
+            },
         };
         Ok(Self {
             active: ArcSwap::from_pointee(state),
             auth: ArcSwap::from_pointee(auth_status),
+            plugin_trust: ArcSwap::from_pointee(plugin_trust),
             tracking: Mutex::new(tracking),
             refresh_lock: Mutex::new(()),
             options,
             limits,
         })
+    }
+
+    pub fn options(&self) -> &crate::diagnostics::Options {
+        &self.options
     }
 
     pub fn authenticate(&self, headers: &http::HeaderMap) -> AuthOutcome {
@@ -362,9 +404,13 @@ impl Controls {
         let stale_seconds = auth
             .failing_since
             .map_or(0, |since| now.saturating_duration_since(since).as_secs());
-        let (tenancy, metrics) = {
+        let (tenancy, metrics, plugin_trust) = {
             let guard = self.tracking.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.tenancy.clone(), guard.metrics.clone())
+            (
+                guard.tenancy.clone(),
+                guard.metrics.clone(),
+                guard.plugin_trust.clone(),
+            )
         };
         json!({
             "auth": {
@@ -392,6 +438,13 @@ impl Controls {
                 "healthy": metrics.last_error.is_none(),
                 "loaded_at": metrics.loaded_at,
                 "last_error": metrics.last_error,
+            },
+            "plugin_trust": {
+                "sha256": plugin_trust.digest,
+                "generation": plugin_trust.generation,
+                "healthy": plugin_trust.last_error.is_none(),
+                "loaded_at": plugin_trust.loaded_at,
+                "last_error": plugin_trust.last_error,
             }
         })
     }
@@ -408,13 +461,22 @@ impl Controls {
         let prev_auth = self.auth.load_full();
         let (mut next_creds, mut next_auth) =
             (prev_active.credentials.clone(), (*prev_auth).clone());
-        let (mut next_tenancy_pol, mut next_tenancy_meta, mut next_metrics, mut next_metrics_meta) = {
+        let (
+            mut next_tenancy_pol,
+            mut next_tenancy_meta,
+            mut next_metrics,
+            mut next_metrics_meta,
+            mut next_plugin_trust,
+            mut next_plugin_trust_meta,
+        ) = {
             let track = self.tracking.lock().unwrap_or_else(|e| e.into_inner());
             (
                 prev_active.tenant_policy.clone(),
                 track.tenancy.clone(),
                 prev_active.metrics.clone(),
                 track.metrics.clone(),
+                (*self.plugin_trust.load_full()).clone(),
+                track.plugin_trust.clone(),
             )
         };
 
@@ -559,6 +621,47 @@ impl Controls {
             }
         }
 
+        // 4. Platform plugin trust & provenance domain.
+        match plugin_trust_digest(&self.limits) {
+            Ok(dig) if dig == next_plugin_trust_meta.digest => {
+                next_plugin_trust_meta.last_error = None;
+            }
+            Ok(_) => match load_plugin_trust_domain(&self.limits) {
+                Ok((dig, policy)) => {
+                    let op = format!("reload-plugin-trust-policy/{dig}");
+                    match audit.record("control", &op, version, "attempt") {
+                        Ok(()) => {
+                            next_plugin_trust_meta.digest = dig;
+                            next_plugin_trust_meta.generation =
+                                next_plugin_trust_meta.generation.saturating_add(1);
+                            next_plugin_trust_meta.loaded_at = now_unix;
+                            next_plugin_trust_meta.last_error = None;
+                            next_plugin_trust = policy;
+                            summary.plugin_trust_changed = true;
+                            if let Err(error) = audit.record("control", &op, version, "committed") {
+                                log::error!("plugin_trust control reload audit: {error}");
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            next_plugin_trust_meta.last_error = Some(msg.clone());
+                            summary.plugin_trust_error = Some(msg);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    next_plugin_trust_meta.last_error = Some(msg.clone());
+                    summary.plugin_trust_error = Some(msg);
+                }
+            },
+            Err(e) => {
+                let msg = format!("{e:#}");
+                next_plugin_trust_meta.last_error = Some(msg.clone());
+                summary.plugin_trust_error = Some(msg);
+            }
+        }
+
         let auth_meta_changed = next_auth.digest != prev_auth.digest
             || next_auth.last_error != prev_auth.last_error
             || next_auth.failing_since.is_some() != prev_auth.failing_since.is_some()
@@ -570,12 +673,17 @@ impl Controls {
             let mut track = self.tracking.lock().unwrap_or_else(|e| e.into_inner());
             track.tenancy = next_tenancy_meta.clone();
             track.metrics = next_metrics_meta.clone();
+            track.plugin_trust = next_plugin_trust_meta.clone();
+        }
+        if summary.plugin_trust_changed {
+            self.plugin_trust.store(Arc::new(next_plugin_trust));
         }
         if summary.any_changed() {
             let digest = composite_digest(
                 &next_auth.digest,
                 &next_tenancy_meta.digest,
                 &next_metrics_meta.digest,
+                &next_plugin_trust_meta.digest,
             );
             self.active.store(Arc::new(State {
                 credentials: next_creds,
@@ -605,7 +713,7 @@ pub struct Watch(pub Arc<crate::runtime::Shared>);
 impl BackgroundService for Watch {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut last_errors = [String::new(), String::new(), String::new()];
+        let mut last_errors = [String::new(), String::new(), String::new(), String::new()];
         let sync_auth_gauges = || {
             let auth = self.0.controls.auth.load();
             self.0
@@ -635,6 +743,11 @@ impl BackgroundService for Watch {
                         ("auth", summary.auth_changed, summary.auth_error),
                         ("tenancy", summary.tenancy_changed, summary.tenancy_error),
                         ("metrics", summary.metrics_changed, summary.metrics_error),
+                        (
+                            "plugin_trust",
+                            summary.plugin_trust_changed,
+                            summary.plugin_trust_error,
+                        ),
                     ];
                     for (idx, (name, changed, err)) in domains.into_iter().enumerate() {
                         if changed {

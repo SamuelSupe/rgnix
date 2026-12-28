@@ -99,9 +99,18 @@ impl Quota {
         settings.body_policy.timeout = settings.body_policy.timeout.min(timeout);
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    #[default]
+    Shared,
+    Strict,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
+    pub profile: Profile,
     pub default: Option<Quota>,
     pub namespaces: BTreeMap<String, Quota>,
     pub domains: Option<Domains>,
@@ -110,11 +119,37 @@ pub struct Policy {
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = crate::controls::read_bounded(path, 1024 * 1024)?;
-        let policy: Self = serde_json::from_slice(&bytes)?;
+        Self::parse_bytes(&bytes)
+    }
+
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+        let mut policy: Self = serde_json::from_value(raw.clone())?;
         ensure!(
             policy.namespaces.len() <= 1024,
             "at most 1024 namespace policies"
         );
+        if policy.profile == Profile::Strict {
+            ensure!(
+                policy.default.is_none(),
+                "strict tenancy profile forbids a catch-all default quota; register namespaces explicitly"
+            );
+            ensure!(
+                policy.domains.is_some(),
+                "strict tenancy profile requires explicit administrator domain grants"
+            );
+            if let Some(raw_ns) = raw.get("namespaces").and_then(serde_json::Value::as_object) {
+                for (name, quota) in &mut policy.namespaces {
+                    let explicit_scripts = raw_ns
+                        .get(name)
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|obj| obj.contains_key("allow_scripts"));
+                    if !explicit_scripts {
+                        quota.allow_scripts = false;
+                    }
+                }
+            }
+        }
         for (name, quota) in &policy.namespaces {
             ensure!(namespace_name(name), "invalid namespace name");
             quota.validate()?;
@@ -130,6 +165,18 @@ impl Policy {
         }
         Ok(policy)
     }
+
+    pub fn is_strict(&self) -> bool {
+        self.profile == Profile::Strict
+    }
+
+    pub fn trust_model(&self) -> &'static str {
+        match self.profile {
+            Profile::Shared => "shared-process-trusted-teams",
+            Profile::Strict => "strict-explicit-delegation",
+        }
+    }
+
     pub fn quota(&self, namespace: &str) -> Option<&Quota> {
         self.namespaces.get(namespace).or(self.default.as_ref())
     }
@@ -253,5 +300,82 @@ impl Tenants {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|name, tenant| names.contains(name) || Arc::strong_count(tenant) > 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_tenancy_profile_enforces_explicit_enrollment_domains_and_deny_by_default_scripts() {
+        // 1. Strict profile forbids catch-all default quota.
+        let err_default = Policy::parse_bytes(
+            br#"{
+                "profile": "strict",
+                "default": {"max_ingresses": 4},
+                "domains": {"app.example.com": ["team-a"]}
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            err_default
+                .to_string()
+                .contains("forbids a catch-all default")
+        );
+
+        // 2. Strict profile forbids missing explicit domain grants (no first-come claims).
+        let err_domains = Policy::parse_bytes(
+            br#"{
+                "profile": "strict",
+                "namespaces": {"team-a": {"max_ingresses": 4}}
+            }"#,
+        )
+        .unwrap_err();
+        assert!(
+            err_domains
+                .to_string()
+                .contains("explicit administrator domain grants")
+        );
+
+        // 3. Valid strict profile: unregistered namespaces denied, omitted allow_scripts defaults false,
+        // explicit allow_scripts: true permitted.
+        let pol = Policy::parse_bytes(
+            br#"{
+                "profile": "strict",
+                "namespaces": {
+                    "team-a": {"max_ingresses": 8},
+                    "team-b": {"max_ingresses": 8, "allow_scripts": true}
+                },
+                "domains": {
+                    "a.example.com": ["team-a"],
+                    "b.example.com": ["team-b"]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(pol.is_strict());
+        assert_eq!(pol.trust_model(), "strict-explicit-delegation");
+        assert!(pol.quota("unregistered").is_none());
+        let qa = pol.quota("team-a").unwrap();
+        assert!(
+            !qa.allow_scripts,
+            "strict profile must deny scripts by default"
+        );
+        assert!(
+            !qa.allow_mirroring,
+            "strict profile must deny mirroring by default"
+        );
+        let qb = pol.quota("team-b").unwrap();
+        assert!(
+            qb.allow_scripts,
+            "explicit opt-in allow_scripts must remain honored"
+        );
+
+        // 4. Shared profile preserves backward-compatible defaults.
+        let shared = Policy::parse_bytes(br#"{"namespaces": {"team-a": {}}}"#).unwrap();
+        assert!(!shared.is_strict());
+        assert_eq!(shared.trust_model(), "shared-process-trusted-teams");
+        assert!(shared.quota("team-a").unwrap().allow_scripts);
     }
 }

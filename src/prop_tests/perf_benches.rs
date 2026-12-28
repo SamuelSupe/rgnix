@@ -1152,6 +1152,7 @@ fn bench_p19_gateway_typed_reconcile_cache() {
         cache_zone: None,
         upload_temp_dir: None,
         artifact_policy: Default::default(),
+        secret_label_selector: None,
     };
 
     let iters = 20usize;

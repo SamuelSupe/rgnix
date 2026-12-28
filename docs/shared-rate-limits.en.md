@@ -10,6 +10,22 @@ Use `rgnix_limit_rate` / `rgnix_limit_conn` for local or gossip route limits. Fo
 
 With `scope=local` alone, N replicas can serve up to N times the per-replica rate. `scope=gossip` converges cluster-wide rates softly with zero external infrastructure (small transient overshoot is possible within one gossip interval). For a strict strongly-consistent shared quota, use Envoy RateLimitService or enforce the policy centrally at the deployment entrance.
 
+## Gossip (`RGL1`) fault contract & degraded observability
+
+`scope=gossip` is designed for **best-effort, soft-consistent abuse mitigation** on healthy low-latency cluster networks — not as a hard billing ledger or strict global quota under network partitions:
+
+- **Liveness & keepalives:** Replicas flush rate-limit deltas every 100 ms (`RGNIX_RATELIMIT_GOSSIP_FLUSH_MS`) and send authenticated 62-byte `RGL1` keepalive packets (`n = 0`) every 5 seconds (`RGNIX_GOSSIP_HEARTBEAT_MS`). Peers with no authenticated traffic within 15 seconds (`RGNIX_GOSSIP_PEER_TTL_MS`) are marked unhealthy.
+- **Packet loss, partition & restart semantics:**
+  - Under transient UDP packet loss, dropped deltas cause temporary undercounting (soft overshoot bounded by the lost window) without blocking requests or wedging buckets.
+  - Under a network partition (all peers unreachable beyond the liveness TTL), each partition silently continues enforcing its **local** token bucket while flipping `rgnix_ratelimit_gossip_degraded` to `1` and `/v1/config.effective_rate_limit_mode` to `"local_degraded"`.
+  - When a pod restarts with a fresh random `origin_id` and sequence `1`, peers accept its packets immediately and re-converge without manual intervention.
+- **Dedicated telemetry & status surfaces:**
+  - Prometheus metrics: `rgnix_ratelimit_gossip_packets_total{direction,result}`, `rgnix_gossip_peers_configured`, `rgnix_gossip_peers_healthy`, `rgnix_gossip_last_rx_timestamp_seconds`, and `rgnix_ratelimit_gossip_degraded` (separate from WAF taint `rgnix_defense_gossip_packets_total`).
+  - `/v1/config` exposes `effective_rate_limit_mode` (`"local"`, `"local_degraded"`, or `"gossip"`) and a `gossip` health summary (`configured_peers`, `healthy_peers`, `last_rx_unix`, `degraded`).
+  - Gateway routes specifying `scope: gossip` while the gossip mesh is disabled on the controller emit an explicit `rgnix.io/RateLimitDegraded` (`reason: GossipDisabled`) condition in route status.
+  - Helm's built-in `PrometheusRule` ships the `RgnixRateLimitGossipDegraded` alert when `rgnix_ratelimit_gossip_degraded == 1`.
+- **When to use External RLS instead:** Choose Envoy RateLimitService (`scope` + `external`) whenever strict per-tenant SLA enforcement, financial/API metering, or partition fail-closed behavior (`failure: closed`) is required.
+
 When upgrading from a version with a Redis coordinator, follow these steps.
 
 1. Remove `--global-rate-limit-file`. The new binary rejects this flag.

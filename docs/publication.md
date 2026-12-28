@@ -58,6 +58,26 @@ rgnix wait --admin-url http://127.0.0.1:9090 \
 
 这是一致性观测与发布等待门禁，**不是跨副本原子提交协议**。watch 传播期间仍可能存在多个版本。外部依赖变化、控制文件投影和无效配置会延迟或阻止收敛。坏配置仍保留既有恢复语义，端点和资源撤销继续生效。
 
+## 配置新鲜度契约与可选 Fail-Closed `SecurityPolicy`
+
+默认情况下，Kubernetes API watch 短暂中断时，rgnix 会保留上一有效快照以优先保障业务可用性。对于要求严格约束 `SecurityPolicy` 与网关配置陈旧上限的高安全场景，可启用新鲜度观测与 fail-closed 契约：
+
+- **单副本收敛代数与 watch 陈旧遥测**：
+  - `rgnix_gateway_target_generation` 与 `rgnix_gateway_acknowledged_generation` 对照展示最新观测到的 Gateway 代次与已生效快照确认代次。
+  - `rgnix_control_watch_unhealthy_seconds{kind}` 持续记录各类 Kubernetes 资源 watch（含 `SecurityPolicy`、`Gateway`、`HTTPRoute`、`Secret` 等）连续失联秒数。
+  - `rgnix_config_fresh` 在所有关键 watch 同步且健康时为 `1`，任一关键 watch 失步或不健康时立即降为 `0`。`/v1/config` 同步返回 `freshness` 诊断块（`target_generation`、`acknowledged_generation`、`config_fresh`、`security_stale_seconds`、`stale_policy_rejections`）。
+- **按需启用 fail-closed 新鲜度契约（`SecurityPolicy.spec.freshness`）**：
+  ```yaml
+  spec:
+    locked: true
+    mode: enforce
+    freshness:
+      maxStaleSeconds: 60   # 10..=86400
+      onStale: failClosed   # 默认: retain
+  ```
+  配置 `onStale: failClosed` 后，一旦该副本的 `SecurityPolicy` watch 连续不健康达到 `maxStaleSeconds`，命中路由立即 fail-closed 返回 HTTP `503`（递增 `rgnix_stale_policy_rejections_total`，即便路由 WAF `mode` 为 `off` 同样生效），并在 watch 恢复健康后自动恢复放行。当 Gateway `SecurityPolicy` 设置 `locked: true` 时，子路由策略不可将 `failClosed` 降级为 `retain` 或拉长 `maxStaleSeconds`。
+- **内建告警**：开启 Helm `metrics.defensePrometheusRule.enabled=true` 自动安装 `RgnixFleetNotConverged` 与 `RgnixSecurityPolicyWatchStale` 告警规则。
+
 ## 告警
 
 [指标目录](metrics.md)包含固定状态标签的 `rgnix_fleet_replicas`、收敛、观测时间及失败计数；[告警示例](../examples/prometheus-alerts.yaml)包含持续不收敛与心跳过期规则。每个 Pod 单独抓取指标，不能轮询一个 ClusterIP 后将不同进程的计数器当作同一实例。
