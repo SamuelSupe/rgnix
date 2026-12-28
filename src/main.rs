@@ -281,6 +281,18 @@ enum Command {
         /// Optional history directory for Standalone MCP defense file backups and rollbacks.
         #[arg(long)]
         defense_history_dir: Option<PathBuf>,
+        /// Server-pinned rgnix Admin API origin for MCP tools (fail-closed if unset).
+        #[arg(long, env = "RGNIX_MCP_ADMIN_URL")]
+        admin_url: Option<String>,
+        /// Server-pinned Admin API bearer token file path for MCP tools.
+        #[arg(long, env = "RGNIX_MCP_ADMIN_TOKEN_FILE")]
+        admin_token_file: Option<PathBuf>,
+        /// Server-pinned Admin API HTTPS CA bundle path for MCP tools.
+        #[arg(long, env = "RGNIX_MCP_ADMIN_CA_FILE")]
+        admin_ca_file: Option<PathBuf>,
+        /// Optional server-pinned root directory for local file reads by MCP tools.
+        #[arg(long, env = "RGNIX_MCP_READ_ROOT")]
+        read_root: Option<PathBuf>,
     },
     Ingress {
         #[arg(long, default_value = "rgnix")]
@@ -860,6 +872,10 @@ fn main() -> Result<()> {
             allow_downgrade,
             allowed_defense_files,
             defense_history_dir,
+            admin_url,
+            admin_token_file,
+            admin_ca_file,
+            read_root,
         } => {
             let guard = rgnix::defense::cli::WriteGuard {
                 enabled: enable_defense_write,
@@ -871,7 +887,16 @@ fn main() -> Result<()> {
                 allowed_files: allowed_defense_files,
                 history_dir: defense_history_dir,
             };
-            script::agent::run_mcp_with_guard(&guard)
+            let policy = script::agent::McpPolicy {
+                guard,
+                admin_url: admin_url
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                admin_token_file: admin_token_file.filter(|p| !p.as_os_str().is_empty()),
+                admin_ca_file: admin_ca_file.filter(|p| !p.as_os_str().is_empty()),
+                read_root: read_root.filter(|p| !p.as_os_str().is_empty()),
+            };
+            script::agent::run_mcp_with_policy(&policy)
         }
         Command::Defense { command } => run_defense_command(command),
         Command::Rgl { command } => match command {
@@ -1692,5 +1717,40 @@ mod tests {
         // Colliding external port or bind address must be rejected.
         assert!(build_gateway_listeners(&common, 80, 443, &["http:80=8081".into()]).is_err());
         assert!(build_gateway_listeners(&common, 80, 443, &["http:8080=8080".into()]).is_err());
+    }
+
+    #[test]
+    fn mcp_cli_parses_pinned_admin_and_read_root_flags() {
+        let cli = Cli::try_parse_from([
+            "rgnix",
+            "mcp",
+            "--admin-url=https://127.0.0.1:9090",
+            "--admin-token-file=/etc/rgnix/admin.token",
+            "--admin-ca-file=/etc/rgnix/admin-ca.pem",
+            "--read-root=/etc/rgnix/policies",
+        ])
+        .expect("MCP server pinning flags must parse cleanly");
+        let Command::Mcp {
+            admin_url,
+            admin_token_file,
+            admin_ca_file,
+            read_root,
+            enable_defense_write,
+            ..
+        } = cli.command
+        else {
+            panic!("expected mcp command");
+        };
+        assert!(!enable_defense_write);
+        assert_eq!(admin_url.as_deref(), Some("https://127.0.0.1:9090"));
+        assert_eq!(
+            admin_token_file,
+            Some(PathBuf::from("/etc/rgnix/admin.token"))
+        );
+        assert_eq!(
+            admin_ca_file,
+            Some(PathBuf::from("/etc/rgnix/admin-ca.pem"))
+        );
+        assert_eq!(read_root, Some(PathBuf::from("/etc/rgnix/policies")));
     }
 }

@@ -1243,8 +1243,14 @@ int main(void) {{
                 "u8 *end = (void *)(unsigned long)ctx->data_end;",
                 "u8 *end = (u8 *)ctx->data_end;",
             )
-            .replace("data = (void *)(unsigned long)ctx->data;", "data = (u8 *)ctx->data;")
-            .replace("end = (void *)(unsigned long)ctx->data_end;", "end = (u8 *)ctx->data_end;");
+            .replace(
+                "data = (void *)(unsigned long)ctx->data;",
+                "data = (u8 *)ctx->data;",
+            )
+            .replace(
+                "end = (void *)(unsigned long)ctx->data_end;",
+                "end = (u8 *)ctx->data_end;",
+            );
         let harness = format!(
             r#"
 #include <stdio.h>
