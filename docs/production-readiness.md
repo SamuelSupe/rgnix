@@ -1,6 +1,6 @@
 # 生产验收与发布门禁
 
-[v2.3.0 发布说明](releases/v2.3.0.md)列出高可用多 Gateway Operator（Lease 选主、有界退避队列、真实 `/healthz`/`/readyz` 探针、`GatewayProxyConfig` CRD 支持 HPA/PDB/调度/优雅停机、按命名空间 RBAC 隔离与 Helm 模板矩阵测试）、独立控制面重载域与有界认证陈旧度（`--admin-auth-max-stale-seconds`）、不可降级 Gateway `SecurityPolicy.spec.accessBaseline`（认证/上游 TLS/mTLS/PQC 与 TTL 例外 + `rgnix.io/require-security-policy`）以及平台级 `mirrorBaseline` / `tenancy.mirror_policy` 影子流量保密治理与升级注意事项。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.0+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v2.3.1 发布说明](releases/v2.3.1.md)（承接 [v2.3.0](releases/v2.3.0.md)）列出严格多租户隔离配置（`profile: "strict"`）、最小权限 Secret RBAC（`rbac.allowClusterWideWatch`、`--secret-label-selector`、`rbac.allowedSecretNames`）、`RGL1` Gossip 故障契约与降级可观测性、按需 fail-closed `SecurityPolicy.spec.freshness` 与 watch 陈旧遥测、平台受控 `--plugin-trust-policy-file` 插件来源与吊销策略、独立模式 `--history-dir` 密钥引用模式 / AES-256-GCM 密钥环加密 / `rgnix history purge-secrets`，以及高可用多 Gateway Operator、`GatewayProxyConfig`、`accessBaseline` 与 `mirrorBaseline`。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.1+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
 吞吐量实测、Cachegrind 指令数基线与 Kubernetes 长测摘要见[性能记录与复现](performance.md)以及 [v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)；历史测试结果请结合对应构建、硬件与负载条件解读。
 
