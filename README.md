@@ -1,6 +1,7 @@
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="https://samuelsupe.github.io/rgnix/">Website</a> ·
+  <a href="https://samuelsupe.github.io/rgnix/assets/film/rgnix-red-en.mp4"><strong>▶&nbsp;Watch&nbsp;film&nbsp;(1:30)</strong></a> ·
   <a href="#quick-start">Quick&nbsp;start</a> ·
   <a href="#cli-overview">CLI</a> ·
   <a href="#documentation">Docs</a>

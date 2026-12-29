@@ -1,6 +1,7 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="https://samuelsupe.github.io/rgnix/zh/">官网</a> ·
+  <a href="https://samuelsupe.github.io/rgnix/assets/film/rgnix-red.mp4"><strong>▶&nbsp;观看短片（1:30）</strong></a> ·
   <a href="#3-分钟快速上手">快速上手</a> ·
   <a href="#cli-一览">命令行</a> ·
   <a href="#文档目录">文档目录</a>
