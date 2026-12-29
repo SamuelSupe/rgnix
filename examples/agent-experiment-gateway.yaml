@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: query-v1
-  namespace: guancedb
+  namespace: observability
   labels:
     app.kubernetes.io/version: v1.59.1
     rgnix.io/variant: baseline
@@ -17,7 +17,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: query-v2
-  namespace: guancedb
+  namespace: observability
   labels:
     app.kubernetes.io/version: v1.59.2-opt1
     rgnix.io/variant: candidate-v2
@@ -32,7 +32,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: query-v3
-  namespace: guancedb
+  namespace: observability
   labels:
     app.kubernetes.io/version: v1.59.2-opt2
     rgnix.io/variant: candidate-v3
@@ -47,7 +47,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: query-node
-  namespace: guancedb
+  namespace: observability
 spec:
   parentRefs:
     - name: edge
@@ -87,7 +87,7 @@ apiVersion: rgnix.io/v1beta1
 kind: RoutePolicy
 metadata:
   name: query-node-policy
-  namespace: guancedb
+  namespace: observability
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
@@ -128,7 +128,7 @@ spec:
       allowedPathPrefixes: [/api/v1/query]
       replaceHeaderFromSecret:
         header: authorization
-        secretRef: guancedb-readonly-sa
+        secretRef: observability-readonly-sa
         key: bearer_token
   script:
     configMapRef: query-scheduler-rgl
@@ -151,7 +151,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: coding-agent-rgl-editor
-  namespace: guancedb
+  namespace: observability
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
@@ -164,18 +164,18 @@ rules:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: guancedb-readonly-sa
-  namespace: guancedb
+  name: observability-readonly-sa
+  namespace: observability
 type: Opaque
 data:
-  # base64("Bearer guancedb-readonly-mirror-token")
-  bearer_token: QmVhcmVyIGd1YW5jZWRiLXJlYWRvbmx5LW1pcnJvci10b2tlbg==
+  # base64("Bearer observability-readonly-mirror-token")
+  bearer_token: QmVhcmVyIG9ic2VydmFiaWxpdHktcmVhZG9ubHktbWlycm9yLXRva2Vu
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: query-scheduler-params
-  namespace: guancedb
+  namespace: observability
 data:
   # Split runtime params ConfigMap (decoupled from route.rgl code to prevent SRE/Agent patch races).
   # Initial safe baseline (enabled=false). When activating an experiment, the Agent sets
@@ -184,7 +184,7 @@ data:
   params.json: |
     {
       "enabled": false,
-      "experiment_id": "guancedb-query-opt-001",
+      "experiment_id": "observability-query-opt-001",
       "mode": "shadow",
       "salt": "exp001",
       "mirror_bps": 500
@@ -194,7 +194,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: query-scheduler-rgl
-  namespace: guancedb
+  namespace: observability
 data:
   route.rgl: |
     function on_request()

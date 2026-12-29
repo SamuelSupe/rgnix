@@ -1456,7 +1456,7 @@ fn run_fuzz_suite(
             method: methods[i % methods.len()].to_owned(),
             path: paths[i % paths.len()].to_owned(),
             query: queries[i % queries.len()].to_owned(),
-            host: "query.guancedb.svc".into(),
+            host: "query.observability.svc".into(),
             remote_addr: format!("10.0.{}.{}", (i / 255) % 255, (i % 254) + 1),
             scheme: if i % 2 == 0 { "https" } else { "http" }.into(),
             now_ms: 1_766_000_000_000 + (i as u64) * 1000,

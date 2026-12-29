@@ -1755,7 +1755,7 @@ fn bench_p31_agent_rgl_eval() {
         method: "POST".into(),
         path: "/api/v1/query".into(),
         query: "mode=normal&limit=100".into(),
-        host: "query.guancedb.svc".into(),
+        host: "query.observability.svc".into(),
         remote_addr: "10.0.1.7".into(),
         scheme: "http".into(),
         now_ms: 1_766_000_000_000,
@@ -1968,8 +1968,8 @@ fn bench_p33_mirror_client_acquire() {
             weight: 1,
         }],
         true,
-        "query-v2.guancedb.svc".into(),
-        "query-v2.guancedb.svc:8443".into(),
+        "query-v2.observability.svc".into(),
+        "query-v2.observability.svc:8443".into(),
     );
     let k = 20usize;
     let t2 = Instant::now();
@@ -1977,7 +1977,7 @@ fn bench_p33_mirror_client_acquire() {
         let client = transport
             .client_builder_for(true)
             .unwrap()
-            .resolve("query-v2.guancedb.svc", addr)
+            .resolve("query-v2.observability.svc", addr)
             .pool_max_idle_per_host(0)
             .build()
             .unwrap();
@@ -1985,12 +1985,12 @@ fn bench_p33_mirror_client_acquire() {
     }
     let dt_tls_before = t2.elapsed();
     let _ = tls_backend
-        .mirror_client(&transport, Some("query-v2.guancedb.svc"), addr)
+        .mirror_client(&transport, Some("query-v2.observability.svc"), addr)
         .unwrap();
     let t3 = Instant::now();
     for _ in 0..m {
         let client = tls_backend
-            .mirror_client(&transport, Some("query-v2.guancedb.svc"), addr)
+            .mirror_client(&transport, Some("query-v2.observability.svc"), addr)
             .unwrap();
         black_box(client);
     }

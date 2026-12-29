@@ -9,7 +9,7 @@ Instead of duplicating observability storage or response-diff workers inside the
 | System | Responsibility |
 | :--- | :--- |
 | **rgnix (Traffic Gateway)** | Automatic full-traffic version staining (`X-Rgnix-*` + W3C `baggage`), guardrailed non-blocking multi-candidate shadow mirroring (`MirrorGuard` + platform `mirrorBaseline`), scriptless declarative `params.json` + sandboxed RGL/Wasm routing, hard capability/TTL guardrails, and 3-tool CLI / MCP verification gates |
-| **Observability Platform (e.g., Guance)** | Single source of truth for Metrics, Logs, Traces & Profiling — paired `V1` vs `V2/V3` evaluation via `rgnix.pair_id`, `rgnix.variant`, `rgnix.exp.id`, excluding `rgnix.warmup=true` |
+| **Observability platform** | Collects metrics, logs, traces, and profiles. Filter by `rgnix.exp.id` and exclude `rgnix.warmup=true`. Match requests in logs or traces by `rgnix.pair_id` and compare `V1` with `V2/V3` by `rgnix.variant`. |
 | **AI Coding Agent** | Inspects route contracts, authors code optimizations, verifies declarative `params.json` (or RGL) through `rgnix mcp`, patches only the RBAC-authorized split ConfigMap, and queries observability data to decide next steps |
 | **Release Controller** | Owns progressive real-traffic canary shifts (`1% -> 5% -> 20% -> 50% -> 100%`), promotion, and automatic rollback — strictly isolated from the Coding Agent (`allowProxy: false`) |
 
@@ -47,7 +47,7 @@ When `params.json` (mounted via `RoutePolicy.spec.script.configRef`) declares a 
   "enabled": true,
   "expires_at": "2026-12-25T01:00:00Z",
   "warmup_until": "2026-12-24T23:35:00Z",
-  "experiment_id": "guancedb-query-opt-001",
+  "experiment_id": "observability-query-opt-001",
   "rules": [
     {
       "name": "readonly-query-dual-shadow",

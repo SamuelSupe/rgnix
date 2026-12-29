@@ -10,7 +10,7 @@
   },
   "repository": "https://github.com/rginx-io/rgnix",
   "suggestedPrompts": [
-    "Inspect the guancedb/query-node route contract and design a 5% declarative shadow mirror experiment to query-v2",
+    "Inspect the observability/query-node route contract and design a 5% declarative shadow mirror experiment to query-v2",
     "Verify my updated params.json and route.rgl against the RoutePolicy guardrails and run boundary fuzzing",
     "Wait for Gateway replicas to converge on the new digest and check if any auto-rollback is active"
   ]

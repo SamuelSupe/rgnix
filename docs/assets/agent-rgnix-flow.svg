@@ -262,8 +262,8 @@
     <path d="M84 774H96L105 752 117 794 128 764 133 774H148" stroke="#86081b" stroke-width="4" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
     <path d="M440 740V804" stroke="#dedadc" stroke-width="2"/>
     <switch font-size="24" font-weight="750" letter-spacing="-.5" fill="#19171b">
-      <text systemLanguage="zh" x="172" y="766">观测云 Guance</text>
-      <text x="172" y="766">Guance</text>
+      <text systemLanguage="zh" x="172" y="766">可观测性平台</text>
+      <text x="172" y="766" font-size="22">Observability platform</text>
     </switch>
     <switch>
       <g systemLanguage="zh">

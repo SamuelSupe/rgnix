@@ -1059,7 +1059,7 @@ fn prop_b12_fast_request_plan_wasmtime_differential_oracle_and_cohort() {
     let mut rng = Rng::from_env(0xB012);
     let compiler = Compiler::new().unwrap();
     let scripts = [
-        // 1. Full GuanceDB Agent pilot script
+        // 1. Full traffic experiment script for the query service
         r#"function on_request()
             if not req.body_complete() then return route.pass() end
             if req.json_string_or("/query_type", "") ~= "dql_readonly" then return route.pass() end
@@ -1666,7 +1666,7 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
     let yaml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples/agent-experiment-gateway.yaml");
     let raw_yaml = std::fs::read_to_string(&yaml_path).unwrap();
-    let contract = inspect_route_from_yaml(&raw_yaml, Some("guancedb/query-node")).unwrap();
+    let contract = inspect_route_from_yaml(&raw_yaml, Some("observability/query-node")).unwrap();
     assert_eq!(contract.allowed_backends.len(), 3);
     let verify_rep = verify_rgl(VerifyInput {
         source: contract.current_script.clone().unwrap(),
@@ -1695,7 +1695,7 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
             if kind == "Service" {
                 resources.upsert("EndpointSlice", dyn_obj(json!({
                     "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
-                    "metadata": {"name": format!("{name}-ep"), "namespace": "guancedb",
+                    "metadata": {"name": format!("{name}-ep"), "namespace": "observability",
                         "labels": {"kubernetes.io/service-name": name},
                         "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": name, "uid": format!("uid-Service-{name}")}]},
                     "addressType": "IPv4", "ports": [{"port": 8080}],
@@ -1714,15 +1714,15 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
         .hosts
         .iter()
         .flat_map(|h| &h.routes)
-        .find(|r| r.id.starts_with("guancedb/query-node:"))
+        .find(|r| r.id.starts_with("observability/query-node:"))
         .expect("example HTTPRoute must build into active snapshot");
     for key in [
         "query-v1:8080",
         "query-v2:8080",
         "query-v3:8080",
-        "guancedb/query-v1:8080",
-        "guancedb/query-v2:8080",
-        "guancedb/query-v3:8080",
+        "observability/query-v1:8080",
+        "observability/query-v2:8080",
+        "observability/query-v3:8080",
     ] {
         assert!(
             route.allowed_backends.contains_key(key),
@@ -1745,7 +1745,7 @@ fn e2e_stability_mcp_resilience_and_example_manifest_builds_cleanly() {
             .mirror_guard
             .as_ref()
             .is_some_and(|g| g.replace_headers.len() == 1),
-        "replaceHeaderFromSecret must resolve Secret/guancedb-readonly-sa"
+        "replaceHeaderFromSecret must resolve Secret/observability-readonly-sa"
     );
     assert!(
         !route.settings.script_policy.capabilities.allow_proxy,
@@ -1861,8 +1861,8 @@ async fn e2e_p0_anti_self_mirror_and_p1_allowlist_method_path_readonly_warmup() 
             ),
         ],
         vec![gw_route(
-            "guancedb/query-node",
-            "guancedb",
+            "observability/query-node",
+            "observability",
             "/",
             Settings {
                 gateway: gw_single_backend("b-v1"),
@@ -2221,7 +2221,7 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
     for (name, addr) in [("query-v1", v1_addr), ("query-v2", v2_addr)] {
         k8s_add_service(
             &mut resources,
-            "guancedb",
+            "observability",
             name,
             &format!("uid-svc-{name}"),
             8080,
@@ -2233,7 +2233,7 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         "HTTPRoute",
         dyn_obj(json!({
             "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
-            "metadata": {"name": "query-node", "namespace": "guancedb", "uid": "uid-rt-q"},
+            "metadata": {"name": "query-node", "namespace": "observability", "uid": "uid-rt-q"},
             "spec": {
                 "parentRefs": [{"name": "edge", "namespace": "edge"}],
                 "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
@@ -2248,7 +2248,7 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         "ConfigMap",
         dyn_obj(json!({
             "apiVersion": "v1", "kind": "ConfigMap",
-            "metadata": {"name": "query-params", "namespace": "guancedb", "uid": "uid-cm-p"},
+            "metadata": {"name": "query-params", "namespace": "observability", "uid": "uid-cm-p"},
             "data": {"params.json": decl_params.to_string()}
         })),
     );
@@ -2256,13 +2256,13 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         "SecurityPolicy",
         dyn_obj(json!({
             "apiVersion": "rgnix.io/v1beta1", "kind": "SecurityPolicy",
-            "metadata": {"name": "observe", "namespace": "guancedb", "uid": "uid-sp-q"},
+            "metadata": {"name": "observe", "namespace": "observability", "uid": "uid-sp-q"},
             "spec": {"targetRefs": [{"kind": "HTTPRoute", "name": "query-node"}], "mode": "observe"}
         })),
     );
     resources.upsert("RoutePolicy", dyn_obj(json!({
         "apiVersion": "rgnix.io/v1beta1", "kind": "RoutePolicy",
-        "metadata": {"name": "query-policy", "namespace": "guancedb", "uid": "uid-rp-q"},
+        "metadata": {"name": "query-policy", "namespace": "observability", "uid": "uid-rp-q"},
         "spec": {
             "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "query-node"}],
             "body": {"mode": "prefix", "maxSize": "32"},
@@ -2299,7 +2299,7 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
         .hosts
         .iter()
         .flat_map(|h| &h.routes)
-        .find(|r| r.id.starts_with("guancedb/query-node:"))
+        .find(|r| r.id.starts_with("observability/query-node:"))
         .expect("scriptless declarative route must build cleanly");
     assert!(
         route.script.is_none(),
@@ -2357,8 +2357,8 @@ async fn e2e_p2_scriptless_declarative_params_without_rgl_end_to_end() {
 
     // 3. Verify scriptless declarative params via verify_rgl & MCP (with corpus diff + allowProxy=false).
     let contract = RouteContract {
-        route: "guancedb/query-node".into(),
-        namespace: "guancedb".into(),
+        route: "observability/query-node".into(),
+        namespace: "observability".into(),
         allowed_backends: vec![
             backend_contract("query-v1:8080"),
             backend_contract("query-v2:8080"),

@@ -69,7 +69,7 @@ fn iter2_rollout_expires_at_reverts_enforce_and_select_to_fallback() -> Result<(
     ]);
     let state = crate::rollout::Rollouts::default().get_for(
         "HTTPRoute",
-        "guancedb/query-node",
+        "observability/query-node",
         "uid-1",
         policy,
         backends,
@@ -299,7 +299,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
         Arc::new(Route {
             metrics: Default::default(),
             id: id.into(),
-            namespace: Some("guancedb".into()),
+            namespace: Some("observability".into()),
             tenant: None,
             rollout: None,
             matcher: PathMatch::GatewayPrefix(path.into()),
@@ -328,7 +328,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
         ],
         vec![
             mk_route(
-                "guancedb/plain-stain",
+                "observability/plain-stain",
                 "/plain",
                 Settings {
                     gateway: gw_single_backend("b-v1"),
@@ -342,7 +342,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 None,
             ),
             mk_route(
-                "guancedb/mirror",
+                "observability/mirror",
                 "/api/v1/query",
                 Settings {
                     gateway: gw_single_backend("b-v1"),
@@ -373,7 +373,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 None,
             ),
             mk_route(
-                "guancedb/failopen",
+                "observability/failopen",
                 "/failopen",
                 Settings {
                     gateway: gw_single_backend("b-v1"),
@@ -387,7 +387,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
                 None,
             ),
             mk_route(
-                "guancedb/bypass",
+                "observability/bypass",
                 "/bypass",
                 Settings {
                     gateway: gw_single_backend("b-v1"),
@@ -510,7 +510,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
         shared
             .telemetry
             .plugin_evaluations
-            .with_label_values(&["guancedb/failopen", "fail_open"])
+            .with_label_values(&["observability/failopen", "fail_open"])
             .get(),
         1
     );
@@ -526,7 +526,7 @@ async fn iter1_iter2_iter3_live_proxy_staining_multi_mirror_fail_open_and_bypass
         shared
             .telemetry
             .plugin_evaluations
-            .with_label_values(&["guancedb/bypass", "bypassed"])
+            .with_label_values(&["observability/bypass", "bypassed"])
             .get(),
         1
     );
@@ -542,22 +542,22 @@ fn iter4_inspect_verify_fuzz_corpus_diff_and_mcp_protocol() -> Result<()> {
         r#"
 apiVersion: v1
 kind: Service
-metadata: {{ name: query-v1, namespace: guancedb, labels: {{ app.kubernetes.io/version: v1.59.1, rgnix.io/variant: baseline, rgnix.io/git-sha: 4f38c28 }} }}
+metadata: {{ name: query-v1, namespace: observability, labels: {{ app.kubernetes.io/version: v1.59.1, rgnix.io/variant: baseline, rgnix.io/git-sha: 4f38c28 }} }}
 spec: {{ ports: [{{ port: 8080 }}] }}
 ---
 apiVersion: v1
 kind: Service
-metadata: {{ name: query-v2, namespace: guancedb, labels: {{ app.kubernetes.io/version: v1.59.2, rgnix.io/variant: candidate-v2 }} }}
+metadata: {{ name: query-v2, namespace: observability, labels: {{ app.kubernetes.io/version: v1.59.2, rgnix.io/variant: candidate-v2 }} }}
 spec: {{ ports: [{{ port: 8080 }}] }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
-metadata: {{ name: query-node, namespace: guancedb }}
+metadata: {{ name: query-node, namespace: observability }}
 spec: {{ rules: [{{ backendRefs: [{{ name: query-v1, port: 8080, weight: 100 }}, {{ name: query-v2, port: 8080, weight: 0 }}] }}] }}
 ---
 apiVersion: rgnix.io/v1beta1
 kind: RoutePolicy
-metadata: {{ name: query-node-policy, namespace: guancedb }}
+metadata: {{ name: query-node-policy, namespace: observability }}
 spec:
   targetRefs: [{{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: query-node }}]
   body: {{ mode: full, maxSize: 256k }}
@@ -573,7 +573,7 @@ spec:
 ---
 apiVersion: v1
 kind: ConfigMap
-metadata: {{ name: query-scheduler-rgl, namespace: guancedb }}
+metadata: {{ name: query-scheduler-rgl, namespace: observability }}
 data:
   params.json: '{{"enabled": true, "mode": "shadow", "mirror_bps": 10000, "expires_at": "{exp}"}}'
   route.rgl: |
@@ -587,8 +587,8 @@ data:
 "#
     );
 
-    let contract = inspect_route_from_yaml(&manifest, Some("guancedb/query-node"))?;
-    assert_eq!(contract.route, "guancedb/query-node");
+    let contract = inspect_route_from_yaml(&manifest, Some("observability/query-node"))?;
+    assert_eq!(contract.route, "observability/query-node");
     assert_eq!(contract.allowed_backends.len(), 2);
     assert_eq!(
         contract.allowed_backends[0].version.as_deref(),
@@ -659,7 +659,7 @@ data:
             "rgnix_defense_events"
         ]
     );
-    let inspected = handle_mcp_message(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rgnix_inspect_route","arguments":{"route":"guancedb/query-node","manifest_yaml":manifest}}})).unwrap();
+    let inspected = handle_mcp_message(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rgnix_inspect_route","arguments":{"route":"observability/query-node","manifest_yaml":manifest}}})).unwrap();
     assert_eq!(inspected["result"]["isError"], false);
     let parsed: Value =
         serde_json::from_str(inspected["result"]["content"][0]["text"].as_str().unwrap())?;

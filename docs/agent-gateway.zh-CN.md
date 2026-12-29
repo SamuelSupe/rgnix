@@ -9,7 +9,7 @@
 | 系统 | 核心职责 |
 | :--- | :--- |
 | **rgnix（流量实验网关）** | 全流量自动版本染色（`X-Rgnix-*` + W3C `baggage`）、硬护栏非阻塞多候选异步镜像（`MirrorGuard` + 平台 `mirrorBaseline`）、无脚本声明式 `params.json` + RGL/Wasm 沙箱调度、硬性能力/TTL 护栏，以及 3 工具 CLI / MCP 校验门禁 |
-| **可观测性平台（如观测云）** | 统一承载 Metrics、Logs、Traces 与 Profiling——按 `rgnix.pair_id`、`rgnix.variant`、`rgnix.exp.id` 配对评估 `V1` 与 `V2/V3` 效果，并过滤 `rgnix.warmup=true` |
+| **可观测性平台** | 汇集指标、日志、链路和性能剖析数据。按 `rgnix.exp.id` 筛选实验，排除 `rgnix.warmup=true` 的预热请求。在日志或链路中用 `rgnix.pair_id` 关联请求，按 `rgnix.variant` 对比 `V1` 与 `V2/V3` 的表现。 |
 | **AI Coding Agent** | 探测路由契约、编写代码优化、通过 `rgnix mcp` 校验声明式 `params.json`（或 RGL）、仅 Patch 获 RBAC 授权的拆分 ConfigMap，并直接读取观测数据做出演进决策 |
 | **独立发布控制器** | 负责真实用户流量的渐进式灰度放量（`1% → 5% → 20% → 50% → 100%`）、正式晋升与自动回滚——与 Coding Agent 严格权限隔离（`allowProxy: false`） |
 
@@ -47,7 +47,7 @@
   "enabled": true,
   "expires_at": "2026-12-25T01:00:00Z",
   "warmup_until": "2026-12-24T23:35:00Z",
-  "experiment_id": "guancedb-query-opt-001",
+  "experiment_id": "observability-query-opt-001",
   "rules": [
     {
       "name": "readonly-query-dual-shadow",
@@ -123,7 +123,7 @@ rgnix mcp \
 
 ### 便携 AI Agent 插件（`rgnix-traffic-experiment`）
 
-MCP 提供确定性的“手”，配套英文 SOP Skill（`rgnix-traffic-experiment`）固化 6 步 AutoLoop 流程纪律、观测云配对查询约定（`rgnix.pair_id`、`rgnix.warmup != "true"`、防共享存储热缓存偏差提示）以及常见诊断码自愈表：
+MCP 提供校验工具，配套的英文插件 `rgnix-traffic-experiment` 说明了 AutoLoop 的六个步骤和常见诊断码的处理方法。插件还介绍了如何在可观测性平台中按 `rgnix.pair_id` 配对查询、用 `rgnix.warmup != "true"` 排除预热请求，以及如何识别共享缓存造成的评估偏差。
 
 - **仓库内置插件目录：** [`.agents/plugins/rgnix-traffic-experiment/`](../.agents/plugins/rgnix-traffic-experiment/README.md)（支持 Antigravity、Claude Code、Cursor、Codex CLI）。
 - **发行归档包：** 可直接从 [v2.0.0 GitHub Release](https://github.com/SamuelSupe/rgnix/releases/tag/v2.0.0) 下载 `rgnix-traffic-experiment-plugin.tar.gz`，或运行 `./scripts/package-plugin.sh` 本地打包。

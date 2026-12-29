@@ -557,7 +557,7 @@ def main():
         # EndpointSlices, Secret (for replaceHeaderFromSecret), HTTPRoute (V1=100, V2=0, V3=0),
         # RoutePolicy (allowProxy=false, MirrorGuard allowHeaders/allowedMethods/allowedPathPrefixes),
         # split ConfigMaps (params + rgl).
-        for ns in ("edge", "guancedb"):
+        for ns in ("edge", "observability"):
             k8s.upsert("namespaces", ns, {"metadata": {"labels": {"kubernetes.io/metadata.name": ns}}})
         k8s.upsert("gatewayclasses", "rgnix", {"spec": {"controllerName": "rgnix.io/gateway-controller"}})
         k8s.upsert(
@@ -607,7 +607,7 @@ def main():
                     },
                     "spec": {"ports": [{"name": "http", "port": 8080, "targetPort": port, "protocol": "TCP"}]},
                 },
-                namespace="guancedb",
+                namespace="observability",
             )
             k8s.upsert(
                 "endpointslices",
@@ -618,19 +618,19 @@ def main():
                     "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
                     "endpoints": [{"addresses": ["127.0.0.1"], "conditions": {"ready": True}}],
                 },
-                namespace="guancedb",
+                namespace="observability",
             )
 
         k8s.upsert(
             "secrets",
-            "guancedb-readonly-sa",
+            "observability-readonly-sa",
             {
                 "type": "Opaque",
                 "data": {
-                    "bearer_token": base64.b64encode(b"Bearer guancedb-readonly-mirror-token").decode()
+                    "bearer_token": base64.b64encode(b"Bearer observability-readonly-mirror-token").decode()
                 },
             },
-            namespace="guancedb",
+            namespace="observability",
         )
 
         k8s.upsert(
@@ -639,7 +639,7 @@ def main():
             {
                 "spec": {
                     "parentRefs": [{"name": "edge", "namespace": "edge"}],
-                    "hostnames": ["query.guancedb.test"],
+                    "hostnames": ["query.observability.test"],
                     "rules": [
                         {
                             "matches": [{"path": {"type": "PathPrefix", "value": "/api/v1/"}}],
@@ -652,7 +652,7 @@ def main():
                     ],
                 }
             },
-            namespace="guancedb",
+            namespace="observability",
         )
 
         rgl_script = """
@@ -677,7 +677,7 @@ end
             "configmaps",
             "query-scheduler-rgl",
             {"data": {"route.rgl": rgl_script}},
-            namespace="guancedb",
+            namespace="observability",
         )
         k8s.upsert(
             "configmaps",
@@ -693,7 +693,7 @@ end
                     )
                 }
             },
-            namespace="guancedb",
+            namespace="observability",
         )
 
         k8s.upsert(
@@ -732,7 +732,7 @@ end
                             "allowedPathPrefixes": ["/api/v1/query"],
                             "replaceHeaderFromSecret": {
                                 "header": "authorization",
-                                "secretRef": "guancedb-readonly-sa",
+                                "secretRef": "observability-readonly-sa",
                                 "key": "bearer_token",
                             },
                         },
@@ -758,7 +758,7 @@ end
                     },
                 }
             },
-            namespace="guancedb",
+            namespace="observability",
         )
 
         # Start live `rgnix gateway` connected to mock Kubernetes API.
@@ -799,7 +799,7 @@ end
                 http_port,
                 "POST",
                 "/api/v1/query",
-                headers={"Host": "query.guancedb.test", "Content-Type": "application/json"},
+                headers={"Host": "query.observability.test", "Content-Type": "application/json"},
                 body=b'{"query_type":"dql_readonly"}',
             )
             return status == 200 and b"query-v1" in body
@@ -816,7 +816,7 @@ end
             "POST",
             "/api/v1/query",
             headers={
-                "Host": "query.guancedb.test",
+                "Host": "query.observability.test",
                 "Content-Type": "application/json",
                 "Authorization": "Bearer user-prod-secret",
                 "Cookie": "sid=user-secret",
@@ -850,7 +850,7 @@ end
 
         # Wait for controller to report RoutePolicy.status
         def policy_accepted():
-            rp = k8s.get("routepolicies", "query-node-policy", namespace="guancedb")
+            rp = k8s.get("routepolicies", "query-node-policy", namespace="observability")
             st = (rp or {}).get("status", {})
             return st.get("readyReplicas", 0) >= 1 and bool(st.get("observedParamsDigest"))
 
@@ -859,7 +859,7 @@ end
 
         # Scenario 2: Single-channel K8s CLI `rgnix rgl inspect` + live `rgnix mcp` gates.
         cli_inspect = subprocess.run(
-            [BINARY, "rgl", "inspect", "--k8s-namespace", "guancedb", "--route", "query-node"],
+            [BINARY, "rgl", "inspect", "--k8s-namespace", "observability", "--route", "query-node"],
             env=env,
             capture_output=True,
             text=True,
@@ -901,7 +901,7 @@ end
 
         is_err, contract = mcp.call_tool(
             "rgnix_inspect_route",
-            {"k8s_namespace": "guancedb", "route": "query-node"},
+            {"k8s_namespace": "observability", "route": "query-node"},
         )
         check("mcp_inspect_route_k8s", not is_err and contract["route"].endswith("query-node"), f"is_err={is_err}, contract={contract}")
 
@@ -1056,12 +1056,12 @@ end
             "configmaps",
             "query-scheduler-params",
             {"data": {"params.json": json.dumps(decl_params)}},
-            namespace="guancedb",
+            namespace="observability",
         )
         is_err, wait_res = mcp.call_tool(
             "rgnix_wait_ready",
             {
-                "k8s_namespace": "guancedb",
+                "k8s_namespace": "observability",
                 "route_policy": "query-node-policy",
                 "expected_sha256": expected_decl_digest,
                 "replicas": 1,
@@ -1077,7 +1077,7 @@ end
                 "rgl",
                 "wait",
                 "--k8s-namespace",
-                "guancedb",
+                "observability",
                 "--route-policy",
                 "query-node-policy",
                 "--expected-sha256",
@@ -1103,7 +1103,7 @@ end
             "POST",
             "/api/v1/query",
             headers={
-                "Host": "query.guancedb.test",
+                "Host": "query.observability.test",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "Authorization": "Bearer super-secret-prod-jwt",
@@ -1138,7 +1138,7 @@ end
         mirror_hop = s2.get("x-rgnix-mirror-hop")
         check(
             "mirrorguard_allowheaders_and_secret_replacement",
-            s2.get("authorization") == "Bearer guancedb-readonly-mirror-token"
+            s2.get("authorization") == "Bearer observability-readonly-mirror-token"
             and "cookie" not in s2
             and "x-custom-drop" not in s2
             and s2.get("x-workspace-uuid") == "ws-42"
@@ -1158,7 +1158,7 @@ end
             http_port,
             "POST",
             "/api/v1/query",
-            headers={"Host": "query.guancedb.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true"},
+            headers={"Host": "query.observability.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true"},
             body=b'{"query_type":"dql_readonly"}',
         )
         wait_for(
@@ -1182,10 +1182,10 @@ end
         v2.clear()
         v3.clear()
         for method, path, hdrs, payload in [
-            ("POST", "/api/v1/query", {"Host": "query.guancedb.test", "Content-Type": "application/json"}, b'{"query_type":"write_mutation"}'),
-            ("DELETE", "/api/v1/query", {"Host": "query.guancedb.test"}, b""),
-            ("POST", "/api/v1/other", {"Host": "query.guancedb.test", "Content-Type": "application/json"}, b'{"query_type":"dql_readonly"}'),
-            ("POST", "/api/v1/query", {"Host": "query.guancedb.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true", "X-Rgnix-Mirror-Hop": mirror_hop}, b'{"query_type":"dql_readonly"}'),
+            ("POST", "/api/v1/query", {"Host": "query.observability.test", "Content-Type": "application/json"}, b'{"query_type":"write_mutation"}'),
+            ("DELETE", "/api/v1/query", {"Host": "query.observability.test"}, b""),
+            ("POST", "/api/v1/other", {"Host": "query.observability.test", "Content-Type": "application/json"}, b'{"query_type":"dql_readonly"}'),
+            ("POST", "/api/v1/query", {"Host": "query.observability.test", "Content-Type": "application/json", "X-Rgnix-Mirror": "true", "X-Rgnix-Mirror-Hop": mirror_hop}, b'{"query_type":"dql_readonly"}'),
         ]:
             st, _, _ = http_req(http_port, method, path, headers=hdrs, body=payload)
             check(f"guard_primary_succeeds_{method}_{path}", st == 200)
@@ -1201,7 +1201,7 @@ end
             "configmaps",
             "query-scheduler-params",
             {"data": {"params.json": json.dumps(post_warmup_params)}},
-            namespace="guancedb",
+            namespace="observability",
         )
         # Wait until a probe request has no x-rgnix-warmup header
         def post_warmup_active():
@@ -1210,7 +1210,7 @@ end
                 http_port,
                 "POST",
                 "/api/v1/query",
-                headers={"Host": "query.guancedb.test", "Content-Type": "application/json"},
+                headers={"Host": "query.observability.test", "Content-Type": "application/json"},
                 body=b'{"query_type":"dql_readonly"}',
             )
             recs = v1.snapshot()
@@ -1233,7 +1233,7 @@ end
                 "POST",
                 "/api/v1/query",
                 headers={
-                    "Host": "query.guancedb.test",
+                    "Host": "query.observability.test",
                     "Content-Type": "application/json",
                     "X-Workspace-Uuid": f"ws-{idx % 10}",
                 },
@@ -1270,7 +1270,7 @@ end
                 http_port,
                 "POST",
                 "/api/v1/query",
-                headers={"Host": "query.guancedb.test", "Content-Type": "application/json"},
+                headers={"Host": "query.observability.test", "Content-Type": "application/json"},
                 body=b'{"query_type":"dql_readonly"}',
             )
             check("post_fault_recovery_primary_200", st == 200)
@@ -1288,7 +1288,7 @@ end
             "configmaps",
             "query-scheduler-params",
             {"data": {"params.json": json.dumps(rgl_params)}},
-            namespace="guancedb",
+            namespace="observability",
         )
         def rgl_mode_active():
             v2.clear()
@@ -1297,7 +1297,7 @@ end
                 http_port,
                 "POST",
                 "/api/v1/query",
-                headers={"Host": "query.guancedb.test", "Content-Type": "application/json"},
+                headers={"Host": "query.observability.test", "Content-Type": "application/json"},
                 body=b'{"query_type":"dql_readonly"}',
             )
             time.sleep(0.15)
@@ -1337,7 +1337,7 @@ end
             "configmaps",
             "query-scheduler-params",
             {"data": {"params.json": json.dumps({"enabled": False, "experiment_id": "exp-e2e-200", "mode": "rgl_shadow"})}},
-            namespace="guancedb",
+            namespace="observability",
         )
         def stop_effective():
             v2.clear()
@@ -1345,7 +1345,7 @@ end
                 http_port,
                 "POST",
                 "/api/v1/query",
-                headers={"Host": "query.guancedb.test", "Content-Type": "application/json"},
+                headers={"Host": "query.observability.test", "Content-Type": "application/json"},
                 body=b'{"query_type":"dql_readonly"}',
             )
             time.sleep(0.15)
@@ -1359,7 +1359,7 @@ end
             "configmaps",
             "query-scheduler-params",
             {"data": {"params.json": json.dumps(rgl_params)}},
-            namespace="guancedb",
+            namespace="observability",
         )
         wait_for(rgl_mode_active, timeout=10.0, label="re-enable before platform kill switch")
 
@@ -1370,22 +1370,22 @@ end
         check("platform_kill_switch_overrides_enabled_true", True)
 
         # Preserve the old status across the spec edit, as the API server does.
-        rp = k8s.get("routepolicies", "query-node-policy", namespace="guancedb")
+        rp = k8s.get("routepolicies", "query-node-policy", namespace="observability")
         old_digest = rp["status"]["observedScriptDigest"]
         assert rp["status"]["observedParamsDigest"]
         rp["metadata"]["generation"] = 2
         del rp["spec"]["script"]
-        k8s.upsert("routepolicies", "query-node-policy", rp, namespace="guancedb")
+        k8s.upsert("routepolicies", "query-node-policy", rp, namespace="observability")
 
         def script_removed():
-            status = k8s.get("routepolicies", "query-node-policy", namespace="guancedb")["status"]
+            status = k8s.get("routepolicies", "query-node-policy", namespace="observability")["status"]
             return (any(c["type"] == "rgnix.io/Converged" and c["status"] == "True"
                         and c["observedGeneration"] == 2 for c in status["ancestors"][0]["conditions"])
                     and "observedScriptDigest" not in status and "observedParamsDigest" not in status)
 
         wait_for(script_removed, timeout=12, label="removed script and params cleared from status")
         stale_wait = subprocess.run(
-            [BINARY, "rgl", "wait", "--k8s-namespace", "guancedb", "--route-policy",
+            [BINARY, "rgl", "wait", "--k8s-namespace", "observability", "--route-policy",
              "query-node-policy", "--expected-sha256", old_digest, "--timeout-seconds", "1"],
             env=env, capture_output=True, text=True, timeout=6,
         )
@@ -1404,7 +1404,7 @@ end
             manifest = root / "defense.json"
             manifest.write_text(json.dumps({
                 "apiVersion": "rgnix.io/v1beta1", "kind": "SecurityPolicy",
-                "metadata": {"namespace": "guancedb", "name": "query-defense"},
+                "metadata": {"namespace": "observability", "name": "query-defense"},
                 "spec": {"targetRefs": [{"group": "gateway.networking.k8s.io",
                                          "kind": "HTTPRoute", "name": "query-node"}],
                          "mode": "observe", "deception": {"honeypotBackendRef": ref}},
@@ -1415,7 +1415,7 @@ end
                 env=env, capture_output=True, text=True, timeout=14,
             )
 
-        rejected = apply_defense({"namespace": "guancedb", "name": "missing", "port": 8080})
+        rejected = apply_defense({"namespace": "observability", "name": "missing", "port": 8080})
         check("defense_wait_rejects_unresolved_service",
               rejected.returncode != 0 and "rejected" in rejected.stderr, rejected.stderr)
         applied = apply_defense({"name": "query-v1", "port": 8080})
@@ -1441,7 +1441,7 @@ end
         k8s.update_status(
             "routepolicies",
             "query-node-policy",
-            "guancedb",
+            "observability",
             {
                 "rollbackActive": True,
                 "rollbackReason": "candidate error rate 12.4% exceeded 5%",
@@ -1450,7 +1450,7 @@ end
         is_err, rb_res = mcp.call_tool(
             "rgnix_wait_ready",
             {
-                "k8s_namespace": "guancedb",
+                "k8s_namespace": "observability",
                 "route_policy": "query-node-policy",
                 "expected_sha256": "deadbeef",
                 "replicas": 1,

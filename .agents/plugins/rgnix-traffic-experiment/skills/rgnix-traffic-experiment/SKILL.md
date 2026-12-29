@@ -4,14 +4,14 @@ description: >-
   End-to-end production traffic experimentation SOP for Kubernetes Gateways managed by rgnix.
   Use whenever inspecting a route contract, configuring shadow mirroring via scriptless declarative
   params.json or RGL scripts, running rgnix MCP/CLI verification gates, waiting for multi-replica
-  convergence via RoutePolicy.status, querying Guance Observability for V1 vs V2/V3 evaluation,
+  convergence via RoutePolicy.status, comparing V1 with V2/V3 in your observability platform,
   or executing an emergency stop.
 ---
 
 # rgnix Production Traffic Experiment SOP
 
 You are operating a production Kubernetes Gateway managed by `rgnix`.
-Your role is **AutoLoop strategy & verification**; `rgnix` handles traffic execution, automatic version staining, and guarded shadow mirroring (no Response Diff Worker); **Guance Observability** is the single source of truth for evaluation; the **independent Release Controller** owns real-traffic canary promotion and rollback.
+Your role is **AutoLoop strategy and verification**. `rgnix` routes traffic, tags requests by version, and mirrors them within policy limits. It discards mirrored response bodies. Use **your observability platform** to evaluate the results. The **independent Release Controller** owns real-traffic canary promotion and rollback.
 
 ---
 
@@ -49,7 +49,7 @@ Declarative `params.json` template:
   "enabled": true,
   "expires_at": "2026-12-25T01:00:00Z",
   "warmup_until": "2026-12-24T23:35:00Z",
-  "experiment_id": "guancedb-query-opt-001",
+  "experiment_id": "observability-query-opt-001",
   "rules": [
     {
       "name": "readonly-query-shadow",
@@ -106,9 +106,9 @@ Call `rgnix_wait_ready` using single-channel Kubernetes API mode (no `rgnix-admi
 - Never begin evaluation before `converged: true`.
 - If `rgnix_wait_ready` fails with `RoutePolicy auto-rollback triggered` or `RoutePolicy not accepted`, **stop immediately** and run the Emergency Stop procedure below.
 
-### Step 6: Evaluate in Guance Observability After Warmup & Close the Loop
+### Step 6: Compare versions after warmup and report the results
 1. Wait until `now > warmup_until` and sufficient post-warmup samples accumulate.
-2. Query Guance Observability comparing `baseline` (`primary`) vs `candidate-*` (`shadow`) while excluding `rgnix.warmup == "true"`.
+2. In your observability platform, compare `baseline` (`primary`) with `candidate-*` (`shadow`). Exclude requests where `rgnix.warmup == "true"`.
 3. Immediately set `"enabled": false` in the params ConfigMap once evaluation completes or any regression is detected.
 4. Report the structured verdict (latency P50/P95/P99, error rate, paired parity, recommendation). Hand off canary rollout (`1% -> 5% -> 20% -> 100%`) and promotion to the **independent Release Controller**.
 
@@ -128,7 +128,7 @@ Call `rgnix_wait_ready` using single-channel Kubernetes API mode (no `rgnix-admi
 
 ---
 
-## 3. Guance Observability Query Conventions
+## 3. Querying your observability platform
 
 All requests passing through `rgnix` (including requests that bypass RGL or fall back via `failOpen`) are automatically stained from Kubernetes Service labels:
 
@@ -156,4 +156,4 @@ All requests passing through `rgnix` (including requests that bypass RGL or fall
 | `RGL_TTL_REQUIRED` / `RGL_TTL_EXCEEDED` | Missing `expires_at` or `expires_at` exceeds `maxExperimentTtl` | Set RFC3339 `expires_at` within `max_experiment_ttl_secs` (or set `"enabled": false`) |
 | `RGL_INVALID_PARAMS` | `json_eq` used while `body_mode == "off"`, `warmup_until > expires_at`, duplicate mirrors, or invalid `max_fuel_pct` | Remove `json_eq` (or ask platform team for `body.mode: full`), ensure `warmup_until <= expires_at`, deduplicate `mirrors` |
 | High `rgnix_mirror_requests_total{result="budget_dropped"}` or `"skipped"` | Exceeded cluster-scaled `maxQps`/`maxConcurrency`, `maxBodyBytes`, or blocked by `allowedMethods`/`allowedPathPrefixes`/self-mirror guard | Reduce `mirror_bps` in `params.json` or verify target method/path matches `MirrorGuard` |
-| `RoutePolicy auto-rollback triggered` / `RoutePolicy not accepted` | Candidate tripped error/P95 threshold or policy conflicted/rejected | **Do not retry blindly.** Set `"enabled": false`, inspect Guance errors/P95, fix application code, and restart from Step 1 |
+| `RoutePolicy auto-rollback triggered` / `RoutePolicy not accepted` | Candidate tripped error/P95 threshold or policy conflicted/rejected | **Do not retry blindly.** Set `"enabled": false`, check error rates and P95 latency in your observability platform, fix the cause, and restart from Step 1 |

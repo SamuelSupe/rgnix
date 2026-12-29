@@ -63,15 +63,15 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
 <details>
 <summary><strong>可选步骤 · 在 Kubernetes 中验证 Agent 流量实验</strong></summary>
 
-部署完整的 Agent 原生流量实验闭环（含带版本/变体标签的 Service、含 `weight: 0` 候选后端的 `HTTPRoute`、带 `allowProxy: false` 与 `MirrorGuard` 的 `RoutePolicy`、最小权限 RBAC `Role` 及拆分 ConfigMap）：
+运行示例前，请确保集群中已有 `observability` 命名空间。清单包含带版本标签的 Service、候选后端权重为零的 `HTTPRoute`、配置了 `allowProxy: false` 和 `MirrorGuard` 的 `RoutePolicy`、最小权限 RBAC `Role` 和独立的 ConfigMap。
 
 ```sh
 kubectl apply -f examples/agent-experiment-gateway.yaml
 
 # Agent / CI 校验门禁（单通道 K8s API，零集群副作用）：
-rgnix rgl inspect --k8s-namespace guancedb --route query-node > contract.json
+rgnix rgl inspect --k8s-namespace observability --route query-node > contract.json
 rgnix rgl verify --contract contract.json --params params.json --fuzz 100
-rgnix rgl wait --k8s-namespace guancedb --route-policy query-node-policy \
+rgnix rgl wait --k8s-namespace observability --route-policy query-node-policy \
   --expected-sha256 "$SHA256" --replicas 2
 ```
 
@@ -119,7 +119,7 @@ curl --fail http://localhost:8080/health
 
 ## Agent 原生流量实验网关
 
-编码 Agent 提交路由规则，rgnix 将匹配的请求镜像到候选服务，并把原服务的响应返回给用户。在观测平台中通过 `rgnix.pair_id` 和 `rgnix.variant` 对比两个版本的表现。发布控制器负责灰度流量分配和回滚。
+编码 Agent 提交路由规则，rgnix 将匹配的请求镜像到候选服务，并把原服务的响应返回给用户。在可观测性平台中通过 `rgnix.pair_id` 和 `rgnix.variant` 对比两个版本的表现。发布控制器负责灰度流量分配和回滚。
 
 [实验指南](docs/agent-gateway.zh-CN.md) · [部署清单](examples/agent-experiment-gateway.yaml) · [流量实验插件](.agents/plugins/rgnix-traffic-experiment/README.md)
 
@@ -216,7 +216,7 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 
 ### 部署与验收边界
 
-- **无内置 Response Diff Worker 或指标存储：** rgnix 刻意丢弃镜像响应体并保持轻量化，通过 `rgnix.pair_id` + `rgnix.variant` 将评价交由观测平台（如观测云）完成。
+- **响应对比与指标存储**由外部系统负责。rgnix 会丢弃镜像响应体。请在可观测性平台中用 `rgnix.pair_id` 关联请求，按 `rgnix.variant` 对比各版本的表现。
 - **Gateway API 一致性：** 同时支持单预置 Gateway 模式与基于 `rgnix operator`（Helm `mode=operator`）的多 Gateway 自动置备模式；尚未申请上游官方认证徽章。逐项实现范围与真机 v1.6.1 Conformance 结果见 [Gateway API 支持矩阵](docs/gateway-conformance.md)。
 - **性能与生产容量：** 2026 年 10 月的一个开发快照在三节点 kind 集群完成一小时混合负载，记录 613,597 次请求，未报告失败。吞吐和尾延迟随场景变化，稳定容量和 24 小时运行需按目标环境独立验证。[历史性能记录](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md)
 - **不支持的 NGINX 特性：** 无完整 LuaJIT 模块兼容、无 NGINX `stream`/`mail` 配置块（Kubernetes 侧通过 Gateway API `TLSRoute`/`TCPRoute` 提供四层代理）、无嵌套/命名 `@` location、无 `map`/`if`。独立模式已内置零依赖 RFC 8555 ACME v2（HTTP-01 / TLS-ALPN-01 / DNS-01），Kubernetes 建议配合 cert-manager。详见 [NGINX 兼容矩阵](docs/compatibility.md)。

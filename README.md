@@ -63,15 +63,15 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
 <details>
 <summary><strong>Optional · Try an Agent experiment on Kubernetes</strong></summary>
 
-Apply the Agent-Native traffic experiment stack (Services with version/variant labels, `HTTPRoute` with `weight: 0` shadow candidates, `RoutePolicy` with `allowProxy: false` & `MirrorGuard`, least-privilege RBAC `Role`, and split ConfigMaps):
+The example uses the `observability` namespace. Create it first if needed. The manifest includes versioned Services, an `HTTPRoute` with zero-weight candidates, a `RoutePolicy` with `allowProxy: false` and `MirrorGuard`, a least-privilege RBAC `Role`, and separate ConfigMaps.
 
 ```sh
 kubectl apply -f examples/agent-experiment-gateway.yaml
 
 # Agent / CI verification gate (zero cluster side effects, single-channel K8s API):
-rgnix rgl inspect --k8s-namespace guancedb --route query-node > contract.json
+rgnix rgl inspect --k8s-namespace observability --route query-node > contract.json
 rgnix rgl verify --contract contract.json --params params.json --fuzz 100
-rgnix rgl wait --k8s-namespace guancedb --route-policy query-node-policy \
+rgnix rgl wait --k8s-namespace observability --route-policy query-node-policy \
   --expected-sha256 "$SHA256" --replicas 2
 ```
 
@@ -215,7 +215,7 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 
 ### Deployment boundaries
 
-- **No built-in Response Diff Worker or metric store:** rgnix intentionally drops shadow response bodies and delegates evaluation to your observability platform (e.g., Guance Observability) via `rgnix.pair_id` + `rgnix.variant` correlation.
+- **Response comparison and metric storage** are handled outside rgnix. The gateway discards mirrored response bodies. In your observability platform, match requests by `rgnix.pair_id` and compare versions by `rgnix.variant`.
 - **Gateway API conformance:** supports both pre-provisioned single-Gateway mode and multi-Gateway auto-provisioning via `rgnix operator` (Helm `mode=operator`); not yet upstream-certified. Track every Core/Extended item and live v1.6.1 conformance results in [Gateway API support](docs/gateway-conformance.en.md).
 - **Performance & capacity:** An October 2026 development snapshot completed 613,597 requests during a one-hour mixed Kubernetes test with zero reported failures. Throughput and tail latency vary by workload. Stable production capacity and 24-hour operation require separate measurements. See [Performance history](docs/performance.md) and [Production readiness](docs/production-readiness.en.md).
 - **Outside NGINX subset:** no arbitrary LuaJIT modules, no NGINX `stream`/`mail` config blocks (L4 `TLSRoute`/`TCPRoute` is provided via Kubernetes Gateway API), no nested or `@named` locations, and no `map`/`if`. Standalone mode includes built-in RFC 8555 ACME v2 (HTTP-01 / TLS-ALPN-01 / DNS-01); in Kubernetes, pair with cert-manager. See [NGINX compatibility](docs/compatibility.en.md).
