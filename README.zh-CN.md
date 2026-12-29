@@ -122,7 +122,7 @@ curl --fail http://localhost:8080/health
 <summary><strong>架构图、流量镜像和发布控制</strong></summary>
 
 <p align="center">
-  <img src="docs/assets/agent-rgnix-flow.png" alt="rgnix Agent 原生流量实验网关 AutoLoop 全流程架构图" width="100%">
+  <img src="docs/assets/agent-rgnix-flow.png" alt="rgnix AutoLoop 流量实验架构。镜像期间，V1 响应用户请求，rgnix 将请求异步复制给 V2 和 V3。只有发布控制器能调整线上流量权重。" width="100%">
 </p>
 
 1. **全流量自动染色（无需 RGL 即可生效）** — 自动从 Kubernetes `Service` 标签读取版本元数据（`rgnix.io/variant`、`app.kubernetes.io/version`、`rgnix.io/git-sha`），剥离客户端伪造的 `x-rgnix-*` 头与 `baggage` 中的 `rgnix.*` 键，权威注入 `X-Rgnix-*` 头、W3C `baggage` 与 OTLP 链路/日志属性（`rgnix.exp.id`、`rgnix.variant`、`rgnix.pair_id`、`rgnix.warmup`），同时保证 Prometheus 指标严格低基数。

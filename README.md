@@ -121,7 +121,7 @@ A coding agent proposes a routing rule. rgnix mirrors matching requests to the c
 <summary><strong>Architecture, traffic mirroring, and release controls</strong></summary>
 
 <p align="center">
-  <img src="docs/assets/agent-rgnix-flow.en.png" alt="rgnix Agent-Native Traffic Gateway AutoLoop Architecture" width="100%">
+  <img src="docs/assets/agent-rgnix-flow.en.png" alt="rgnix AutoLoop architecture. V1 responds to users while rgnix mirrors requests to V2 and V3. Only the release controller can shift live traffic." width="100%">
 </p>
 
 1. **Full-traffic auto-staining (even without RGL)** — Automatically reads Kubernetes `Service` labels (`rgnix.io/variant`, `app.kubernetes.io/version`, `rgnix.io/git-sha`), strips client-spoofed `x-rgnix-*` headers & `rgnix.*` W3C `baggage`, and injects authoritative `X-Rgnix-*` headers, `baggage`, and OTLP trace/log attributes (`rgnix.exp.id`, `rgnix.variant`, `rgnix.pair_id`, `rgnix.warmup`) while keeping Prometheus metrics strictly low-cardinality.

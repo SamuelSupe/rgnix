@@ -1,0 +1,303 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1120 896" width="1120" height="896" role="img"
+     aria-labelledby="agent-rgnix-flow-title agent-rgnix-flow-desc" id="agent-rgnix-flow-root">
+  <title id="agent-rgnix-flow-title">rgnix AutoLoop architecture</title>
+  <desc id="agent-rgnix-flow-desc">The primary service answers clients while rgnix mirrors requests to candidates and reports telemetry for evaluation by the coding agent and the independent release controller.</desc>
+  <!-- README and Agent guide exports. Use Inter and Noto Sans CJK SC, then run in docs/assets:
+       rsvg-convert -l en -w 2240 agent-rgnix-flow.svg -o agent-rgnix-flow.en.png
+       rsvg-convert -l zh-CN -w 2240 agent-rgnix-flow.svg -o agent-rgnix-flow.png -->
+  <defs>
+    <radialGradient id="agent-rgnix-flow-wine" cx=".42" cy=".36" r=".74">
+      <stop stop-color="#920019"/>
+      <stop offset=".72" stop-color="#570312"/>
+      <stop offset="1" stop-color="#460410"/>
+    </radialGradient>
+    <linearGradient id="agent-rgnix-flow-gateway" x2=".94" y2="1">
+      <stop stop-color="#930a22"/>
+      <stop offset=".58" stop-color="#720619"/>
+      <stop offset="1" stop-color="#570312"/>
+    </linearGradient>
+    <linearGradient id="agent-rgnix-flow-plate" x2=".84" y2="1">
+      <stop stop-color="#ff7082"/>
+      <stop offset=".5" stop-color="#b7102a"/>
+      <stop offset="1" stop-color="#700113"/>
+    </linearGradient>
+    <linearGradient id="agent-rgnix-flow-beam">
+      <stop stop-color="#ff4862" stop-opacity="0"/>
+      <stop offset=".64" stop-color="#ff7584"/>
+      <stop offset=".72" stop-color="#fff"/>
+      <stop offset="1" stop-color="#ff465f" stop-opacity=".35"/>
+    </linearGradient>
+    <path id="agent-rgnix-flow-mark" d="M1 1 19 18 1 35V25l7.5-7L1 11zm14 0 18 17-18 17V25l7.5-7-7.5-7zm14 0 18 17-18 17V25l7.5-7-7.5-7z"/>
+    <clipPath id="agent-rgnix-flow-page"><rect width="1120" height="896" rx="16"/></clipPath>
+    <marker id="agent-rgnix-flow-red" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="13" refY="7" orient="auto">
+      <path d="M0 0 14 7 0 14 3 7Z" fill="#86081b"/>
+    </marker>
+    <marker id="agent-rgnix-flow-gray" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12 2 6Z" fill="#62555b"/>
+    </marker>
+    <g id="agent-rgnix-flow-server" fill="none" stroke="#86081b" stroke-width="2.3" stroke-linejoin="round">
+      <rect width="28" height="10" y="1" rx="3"/>
+      <rect width="28" height="10" y="17" rx="3"/>
+      <path d="M5 6h4m-4 16h4"/>
+    </g>
+  </defs>
+
+  <g clip-path="url(#agent-rgnix-flow-page)" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="19" fill="#514e52">
+    <rect width="1120" height="896" fill="#fbf9fa"/>
+    <rect x="1" y="1" width="1118" height="894" fill="none" stroke="#dedadc" stroke-width="2" rx="15"/>
+    <rect width="1120" height="108" fill="url(#agent-rgnix-flow-wine)"/>
+
+    <!-- The stacked gateway and three traffic lanes echo the home page. -->
+    <g fill="none" stroke="#ff9fa9" stroke-opacity=".23">
+      <path d="M640 0 868 108M732 0 960 108M824 0 1052 108M916 0l204 96M1008 0l112 53"/>
+      <path d="M640 108 868 0M732 108 960 0M824 108 1052 0M916 108l204-96M1008 108l112-53"/>
+    </g>
+    <path d="M638 94 868 52H977L1120 12M638 103 868 61H977L1120 21M684 104 868 70H977L1120 30" fill="none" stroke="url(#agent-rgnix-flow-beam)" stroke-width="2"/>
+    <g fill="#fff">
+      <circle cx="801" cy="64" r="2.6"/><circle cx="757" cy="81" r="2"/>
+      <circle cx="1048" cy="41" r="2.6"/><circle cx="1082" cy="29.5" r="2"/>
+    </g>
+    <g transform="translate(928 39) scale(.88)" stroke-linejoin="round" stroke-width="1.5">
+      <path d="M-72 24v8L0 63 72 32v-8L0-7Z" fill="#430310" stroke="#ff9fa9"/>
+      <path d="M-72 24 0 55 72 24 0-7Z" fill="#b73c50" stroke="#ffa2ad"/>
+      <path d="M-72 12v6L0 49 72 18v-6L0-19Z" fill="#ffbfc8" stroke="#ffe7eb"/>
+      <path d="M-72 12 0 43 72 12 0-19Z" fill="#ee7083" stroke="#fff"/>
+      <path d="M-72 0v6L0 37 72 6V0L0-31Z" fill="#770415" stroke="#ff8494"/>
+      <path d="M-72 0 0 31 72 0 0-31Z" fill="url(#agent-rgnix-flow-plate)" stroke="#ffe6e9"/>
+      <g fill="#fff1f2">
+        <circle cx="-56" cy="0" r="1.7"/><circle cx="56" cy="0" r="1.7"/>
+        <circle cx="0" cy="-24" r="1.7"/><circle cx="0" cy="24" r="1.7"/>
+      </g>
+      <use xlink:href="#agent-rgnix-flow-mark" transform="matrix(.95 -.41 .95 .41 -40 2)" fill="white"/>
+    </g>
+    <g fill="white" font-weight="750" font-size="36" letter-spacing="-1">
+      <use xlink:href="#agent-rgnix-flow-mark" transform="translate(52 36)"/>
+      <text x="112" y="68" font-size="43" font-weight="800" letter-spacing="-2">rgnix</text>
+      <path d="M244 32V76" stroke="#fff" stroke-opacity=".42" stroke-width="2"/>
+      <switch>
+        <text systemLanguage="zh" x="272" y="68">AutoLoop 流量实验架构</text>
+        <text x="272" y="67">AutoLoop architecture</text>
+      </switch>
+    </g>
+
+    <!-- The controller and the agent have separate Kubernetes permissions. -->
+    <g fill="none" stroke="#62555b" stroke-width="2.6" marker-end="url(#agent-rgnix-flow-gray)">
+      <path d="M320 222H372"/>
+      <path d="M800 222H748"/>
+      <path d="M560 300V356"/>
+    </g>
+    <g fill="none" stroke="#86081b" stroke-width="3.6" marker-end="url(#agent-rgnix-flow-red)">
+      <path d="M244 408H372"/>
+      <path d="M376 456H248"/>
+      <path d="M744 408H796"/>
+      <path d="M800 456H748"/>
+      <path d="M744 580H796" stroke-dasharray="10 6"/>
+    </g>
+    <g fill="none" stroke="#62555b" stroke-width="2.8" stroke-linecap="round" stroke-dasharray="1 7" marker-end="url(#agent-rgnix-flow-gray)">
+      <path d="M560 652V712"/>
+      <path d="M932 652V712"/>
+      <path d="M56 772H40Q24 772 24 756V238Q24 222 40 222H52"/>
+      <path d="M1064 772H1080Q1096 772 1096 756V238Q1096 222 1080 222H1068"/>
+    </g>
+    <g font-size="17" text-anchor="middle" font-weight="650">
+      <rect x="256" y="376" width="104" height="24" fill="#fbf9fa"/>
+      <rect x="256" y="464" width="104" height="24" fill="#fbf9fa"/>
+      <switch fill="#86081b">
+        <g systemLanguage="zh">
+          <text x="308" y="394">请求</text>
+          <text x="308" y="483">响应</text>
+        </g>
+        <g>
+          <text x="308" y="394">Request</text>
+          <text x="308" y="483">Response</text>
+        </g>
+      </switch>
+      <rect x="572" y="316" width="156" height="24" fill="#fbf9fa"/>
+      <switch>
+        <text systemLanguage="zh" x="620" y="334">原子热更新</text>
+        <text x="632" y="334">Atomic reload</text>
+      </switch>
+    </g>
+
+    <!-- Control plane -->
+    <g fill="white" stroke="#d5cbcf" stroke-width="1.8">
+      <rect x="56" y="144" width="264" height="156" rx="10"/>
+      <rect x="376" y="144" width="368" height="156" rx="10" fill="#f9e9ec" stroke="#e4bdc5"/>
+      <rect x="800" y="144" width="264" height="156" rx="10"/>
+    </g>
+    <g fill="none" stroke="#86081b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <g transform="translate(76 169)">
+        <rect width="30" height="24" rx="4"/>
+        <path d="m6 7 5 5-5 5m9 0h8"/>
+      </g>
+      <g transform="translate(400 166)">
+        <path d="M15 0 29 6V16Q29 24 15 31Q1 24 1 16V6Z"/>
+        <path d="m9 15 4 4 8-9"/>
+      </g>
+      <g transform="translate(820 166)">
+        <circle cx="5" cy="5" r="4"/><circle cx="5" cy="25" r="4"/><circle cx="25" cy="6" r="4"/>
+        <path d="M5 9V21M5 21C5 13 25 22 25 10"/>
+      </g>
+    </g>
+    <g fill="#19171b" font-weight="750" font-size="23" letter-spacing="-.6">
+      <switch>
+        <g systemLanguage="zh">
+          <text x="116" y="189">编码 Agent</text>
+          <text x="860" y="189">独立发布控制器</text>
+        </g>
+        <g>
+          <text x="116" y="189">Coding agent</text>
+          <text x="858" y="189" font-size="21">Release controller</text>
+        </g>
+      </switch>
+      <text x="444" y="189">Kubernetes API</text>
+    </g>
+    <switch>
+      <g systemLanguage="zh">
+        <text x="76" y="224">用 CLI / MCP 校验规则</text>
+        <text x="76" y="251">仅向授权的 ConfigMap</text>
+        <text x="76" y="278">写入 params.json 或 RGL</text>
+        <text x="400" y="224">RBAC 鉴权与准入校验</text>
+        <text x="820" y="224">控制灰度流量权重</text>
+        <text x="820" y="278">根据评估结果放量或回滚</text>
+      </g>
+      <g>
+        <text x="76" y="224">Validates via CLI / MCP</text>
+        <text x="76" y="251">Only edits ConfigMaps</text>
+        <text x="76" y="278">for params.json or RGL</text>
+        <text x="400" y="224">RBAC and admission checks</text>
+        <text x="820" y="224">Sets canary weights</text>
+        <text x="820" y="278">Promotes or rolls back</text>
+      </g>
+    </switch>
+    <text x="400" y="251">HTTPRoute + RoutePolicy</text>
+    <text x="400" y="278" fill="#86081b" font-weight="650">allowProxy: false</text>
+    <text x="820" y="251" font-weight="650" fill="#86081b" font-size="15" letter-spacing="-.5">1% → 5% → 20% → 50% → 100%</text>
+
+    <!-- Only the primary path carries a user response during mirroring. -->
+    <g fill="#fff" stroke="#86081b" stroke-linejoin="round" stroke-width="3.4">
+      <rect x="100" y="384" width="124" height="100" rx="9" fill="#f9e9ec"/>
+      <rect x="88" y="396" width="124" height="100" rx="9"/>
+      <path d="M88 417H212"/>
+      <path d="M101 407h.2m9 0h.2m9 0h.2" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="150" cy="443" r="12" fill="#f9e9ec"/>
+      <path d="M124 483v-3q0-16 17-16h18q17 0 17 16v3" fill="#f9e9ec"/>
+    </g>
+    <g text-anchor="middle">
+      <switch fill="#19171b" font-weight="750" font-size="25">
+        <text systemLanguage="zh" x="156" y="536">客户端</text>
+        <text x="156" y="536">Clients</text>
+      </switch>
+      <switch>
+        <g systemLanguage="zh">
+          <text x="156" y="571">镜像期间，用户只会</text>
+          <text x="156" y="599">收到主服务的响应</text>
+        </g>
+        <g>
+          <text x="156" y="571">Only V1 replies</text>
+          <text x="156" y="599">during mirroring</text>
+        </g>
+      </switch>
+    </g>
+    <rect x="376" y="360" width="368" height="292" rx="10" fill="url(#agent-rgnix-flow-gateway)"/>
+    <g fill="white">
+      <use xlink:href="#agent-rgnix-flow-mark" transform="translate(404 388) scale(.86)"/>
+      <switch font-weight="750" font-size="30" letter-spacing="-.8">
+        <text systemLanguage="zh" x="458" y="414">rgnix 网关</text>
+        <text x="458" y="414">rgnix gateway</text>
+      </switch>
+      <path d="M404 506H716" stroke="white" stroke-opacity=".36" stroke-width="1.5"/>
+      <switch font-size="20">
+        <g systemLanguage="zh">
+          <text x="404" y="450">清除伪造的版本标记</text>
+          <text x="404" y="479">为每个请求标注服务版本</text>
+          <text x="404" y="592">校验镜像目标，隐藏敏感字段</text>
+          <text x="404" y="621">限制镜像请求速率与并发数</text>
+        </g>
+        <g>
+          <text x="404" y="450">Strips spoofed version tags</text>
+          <text x="404" y="479">Tags every request by version</text>
+          <text x="404" y="592">Checks targets, redacts data</text>
+          <text x="404" y="621">Limits rate and concurrency</text>
+        </g>
+      </switch>
+      <text x="404" y="556" font-weight="700" font-size="21" letter-spacing="-.5">MirrorGuard + mirrorBaseline</text>
+    </g>
+    <rect x="800" y="360" width="264" height="292" rx="10" fill="white" stroke="#d5cbcf" stroke-width="1.8"/>
+    <path d="M800 506H1064" stroke="#d5cbcf" stroke-width="1.5"/>
+    <use xlink:href="#agent-rgnix-flow-server" x="820" y="388"/>
+    <g transform="translate(820 534)" fill="#f9e9ec" stroke="#86081b" stroke-width="2.4" stroke-linejoin="round">
+      <rect x="8" width="20" height="20" rx="3"/>
+      <rect y="8" width="20" height="20" rx="3" fill="white"/>
+    </g>
+    <switch font-size="22" font-weight="750" fill="#19171b" letter-spacing="-.6">
+      <g systemLanguage="zh">
+        <text x="860" y="410">主服务 V1</text>
+        <text x="860" y="556">候选服务 V2 / V3</text>
+      </g>
+      <g>
+        <text x="860" y="410">Primary · V1</text>
+        <text x="860" y="556" font-size="21">Shadows · V2 / V3</text>
+      </g>
+    </switch>
+    <switch>
+      <g systemLanguage="zh">
+        <text x="820" y="450">承接全部线上请求</text>
+        <text x="820" y="479">流量权重 100%</text>
+        <text x="820" y="592">仅接收镜像，权重 0%</text>
+        <text x="820" y="621">需要独立的只读凭证</text>
+      </g>
+      <g>
+        <text x="820" y="450">Handles live traffic</text>
+        <text x="820" y="479">100% routing weight</text>
+        <text x="820" y="592">0% routing weight</text>
+        <text x="820" y="621">Read-only IAM required</text>
+      </g>
+    </switch>
+
+    <!-- Gateway and workload telemetry feed both independent decisions. -->
+    <rect x="56" y="716" width="1008" height="112" rx="10" fill="white" stroke="#d5cbcf" stroke-width="1.8"/>
+    <path d="M84 774H96L105 752 117 794 128 764 133 774H148" stroke="#86081b" stroke-width="4" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    <path d="M440 740V804" stroke="#dedadc" stroke-width="2"/>
+    <switch font-size="24" font-weight="750" letter-spacing="-.5" fill="#19171b">
+      <text systemLanguage="zh" x="172" y="766">观测云 Guance</text>
+      <text x="172" y="766">Guance</text>
+    </switch>
+    <switch>
+      <g systemLanguage="zh">
+        <text x="172" y="796">指标、日志与链路</text>
+        <text x="472" y="766">按 pair_id 关联请求，按 variant 对比不同版本的表现</text>
+        <text x="472" y="796">排除预热流量，为实验迭代与发布决策提供依据</text>
+      </g>
+      <g>
+        <text x="172" y="796">Metrics, logs and traces</text>
+        <text x="472" y="766">Match traces by pair_id and compare by variant.</text>
+        <text x="472" y="796">Exclude warmup requests when evaluating a release.</text>
+      </g>
+    </switch>
+
+    <!-- Legend -->
+    <g fill="none" stroke-width="3.4" stroke="#86081b">
+      <path d="M88 862H136"/>
+      <path d="M336 862H384" stroke-dasharray="10 6"/>
+      <path d="M592 862H640" stroke="#62555b" stroke-width="2.6"/>
+      <path d="M792 862H840" stroke="#62555b" stroke-linecap="round" stroke-width="2.8" stroke-dasharray="1 7"/>
+    </g>
+    <switch font-weight="600" font-size="18">
+      <g systemLanguage="zh">
+        <text x="148" y="869">主请求与响应</text>
+        <text x="396" y="869">异步镜像</text>
+        <text x="652" y="869">配置与控制</text>
+        <text x="852" y="869">遥测与评估反馈</text>
+      </g>
+      <g>
+        <text x="148" y="869">Live traffic</text>
+        <text x="396" y="869">Async mirror</text>
+        <text x="652" y="869">Control</text>
+        <text x="852" y="869">Telemetry &amp; feedback</text>
+      </g>
+    </switch>
+  </g>
+</svg>

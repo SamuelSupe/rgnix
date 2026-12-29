@@ -13,7 +13,7 @@
 | **AI Coding Agent** | 探测路由契约、编写代码优化、通过 `rgnix mcp` 校验声明式 `params.json`（或 RGL）、仅 Patch 获 RBAC 授权的拆分 ConfigMap，并直接读取观测数据做出演进决策 |
 | **独立发布控制器** | 负责真实用户流量的渐进式灰度放量（`1% → 5% → 20% → 50% → 100%`）、正式晋升与自动回滚——与 Coding Agent 严格权限隔离（`allowProxy: false`） |
 
-![rgnix Agent 原生流量实验网关 AutoLoop 全流程架构图](assets/agent-rgnix-flow.png)
+[![rgnix AutoLoop 流量实验架构。镜像期间，V1 响应用户请求，rgnix 将请求异步复制给 V2 和 V3。只有发布控制器能调整线上流量权重。](assets/agent-rgnix-flow.png)](assets/agent-rgnix-flow.png)
 
 ---
 

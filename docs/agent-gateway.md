@@ -13,7 +13,7 @@ Instead of duplicating observability storage or response-diff workers inside the
 | **AI Coding Agent** | Inspects route contracts, authors code optimizations, verifies declarative `params.json` (or RGL) through `rgnix mcp`, patches only the RBAC-authorized split ConfigMap, and queries observability data to decide next steps |
 | **Release Controller** | Owns progressive real-traffic canary shifts (`1% -> 5% -> 20% -> 50% -> 100%`), promotion, and automatic rollback — strictly isolated from the Coding Agent (`allowProxy: false`) |
 
-![rgnix Agent-Native Traffic Gateway AutoLoop Architecture](assets/agent-rgnix-flow.en.png)
+[![rgnix AutoLoop architecture. V1 responds to users while rgnix mirrors requests to V2 and V3. Only the release controller can shift live traffic.](assets/agent-rgnix-flow.en.png)](assets/agent-rgnix-flow.en.png)
 
 ---
 
