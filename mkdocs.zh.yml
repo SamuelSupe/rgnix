@@ -1,6 +1,6 @@
 INHERIT: mkdocs.yml
 site_name: rgnix 文档
-site_description: 面向软件自主演进的 K8s 流量与安全网关：多 Gateway Operator、L4/L7 Gateway API、内置 ACME v2、~60 ns 高速 OWASP WAF、主动蜜罐与嵌入式 Web 控制台。
+site_description: 了解如何安装 rgnix、通过 Gateway API 管理 Kubernetes 流量、用镜像请求验证变更，以及配置内置 WAF 和主动蜜罐。
 site_url: https://samuelsupe.github.io/rgnix/zh/
 site_dir: dist/docs/zh
 theme:

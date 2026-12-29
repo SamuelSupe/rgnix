@@ -8,17 +8,35 @@
 {% set latest = "releases/" ~ config.extra.release ~ "/" %}
 
 {% block extrahead %}
+  <meta name="theme-color" content="#570312">
   <link rel="alternate" hreflang="en" href="{{ english }}">
   <link rel="alternate" hreflang="zh-CN" href="{{ chinese }}">
   <link rel="alternate" hreflang="x-default" href="{{ english }}">
   <link rel="preload" href="{{ 'assets/fonts/inter.woff2' | url }}" as="font" type="font/woff2" crossorigin>
 {% endblock %}
 
+{% block content %}
+  {% if page and page.parent %}
+    <nav class="breadcrumbs" aria-label="{{ '当前位置' if zh else 'Breadcrumb' }}">
+      <a class="md-icon" href="{{ nav.homepage.url | url }}" aria-label="{{ nav.homepage.title }}">
+        {% include ".icons/octicons/home-24.svg" %}
+      </a>
+      <span aria-hidden="true">/</span>
+      <a href="{{ page.parent.children[0].url | url }}">{{ page.parent.title }}</a>
+      <span aria-hidden="true">/</span>
+      <span aria-current="page">{{ page.title }}</span>
+    </nav>
+  {% endif %}
+  {{ super() }}
+{% endblock %}
+
 {% block footer %}
   <footer class="site-footer md-grid">
     <a class="wordmark" href="{{ nav.homepage.url | url }}">rgnix</a>
     <a href="{{ config.repo_url }}/blob/main/LICENSE">Apache 2.0</a>
-    <a href="{{ latest | url }}">{{ config.extra.release }}</a>
+    {% if not page or not page.is_homepage %}
+      <a href="{{ latest | url }}">{{ config.extra.release }}</a>
+    {% endif %}
   </footer>
 {% endblock %}
 

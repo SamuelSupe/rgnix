@@ -1,5 +1,5 @@
 site_name: rgnix
-site_description: The Agent-Native Kubernetes Traffic & Security Gateway — Multi-Gateway Operator, L4/L7 Gateway API, Built-in ACME v2, ~60 ns Fast-Path OWASP WAF, Active Honeypot & Embedded Web Console.
+site_description: Install rgnix, route Kubernetes traffic with Gateway API, test changes with mirrored requests, and configure the built-in WAF and active honeypot.
 site_url: https://samuelsupe.github.io/rgnix/
 repo_name: SamuelSupe/rgnix
 repo_url: https://github.com/SamuelSupe/rgnix
@@ -13,6 +13,7 @@ theme:
   favicon: assets/mark.svg
   icon:
     search: octicons/search-24
+    edit: octicons/pencil-24
   font: false
   palette:
     - scheme: default

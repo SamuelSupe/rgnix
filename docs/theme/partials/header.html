@@ -6,10 +6,11 @@
     <a class="brand wordmark" href="{{ nav.homepage.url | url }}" aria-label="{{ config.site_name }}">
       <img src="{{ config.theme.logo | url }}" alt="" width="36" height="27">rgnix
     </a>
-    <a class="header-link" href="{{ 'install-binary/' | url }}">
+    {% set release_page = route.startswith("releases/") %}
+    <a class="header-link" href="{{ 'install-binary/' | url }}" {% if route and not release_page %}aria-current="true"{% endif %}>
       {{ "文档" if zh else "Docs" }}
     </a>
-    <a class="header-link" href="{{ latest | url }}">
+    <a class="header-link" href="{{ latest | url }}" {% if release_page %}aria-current="true"{% endif %}>
       {{ "版本发布" if zh else "Releases" }}
     </a>
     <label class="md-header__button md-icon" for="__search" aria-label="{{ lang.t('search') }}">

@@ -1,52 +1,65 @@
 {% extends "main.html" %}
 
+{% block extrahead %}
+  {{ super() }}
+  <link rel="stylesheet" href="{{ 'assets/landing.css' | url }}">
+{% endblock %}
+
 {% block container %}
   <div class="landing md-content" data-md-component="content">
     <section class="hero">
-      <div class="intro">
+      <img src="{{ 'assets/gateway.webp' | url }}" alt="" width="1774" height="887" fetchpriority="high">
+      <div class="intro md-grid">
         {% if zh %}
-          <h1>Agent 原生<br>流量与安全<br><span>网关。</span></h1>
+          <h1>Agent 原生<br>流量与安全网关</h1>
         {% else %}
-          <h1>Agent-Native<br>Traffic &amp; Security<br><span>Gateway.</span></h1>
+          <h1>Agent-native<br>traffic gateway</h1>
         {% endif %}
         {{ page.content }}
         <div class="actions">
-          <a class="action primary md-icon" href="{{ 'waf-honeypot/' | url }}">
-            {{ "WAF 与主动蜜罐" if zh else "WAF & Honeypot" }}
+          <a class="action primary md-icon" href="{{ 'install-binary/' | url }}">
+            {{ "快速开始" if zh else "Get started" }}
             {% include ".icons/octicons/arrow-right-24.svg" %}
           </a>
-          <a class="action md-icon" href="{{ 'agent-gateway/' | url }}">
-            {{ "Agent 流量实验" if zh else "Agent Experiments" }}
-          </a>
-          <a class="action md-icon" href="{{ config.repo_url }}">
-            {% include ".icons/octicons/mark-github-24.svg" %}
-            {{ "GitHub" if zh else "GitHub" }}
+          <a class="action md-icon" href="#guides">
+            {% include ".icons/octicons/book-24.svg" %}
+            {{ "浏览指南" if zh else "Explore guides" }}
           </a>
         </div>
       </div>
-      <img src="{{ 'assets/gateway.webp' | url }}" alt="" width="1254" height="1254" fetchpriority="high">
     </section>
+
     {% set guides = [
-      ("shield-check-24", "waf-honeypot/", "内建 WAF 与主动蜜罐", "WAF & Active Honeypot",
-       "~60 ns 零分配 SIMD OWASP WAF、内置诱饵包、双作用域污点 Gossip 与独立 SecurityPolicy CRD。", "~60 ns zero-alloc SIMD OWASP WAF, decoy packs, dual-scope taint gossip & SecurityPolicy CRD."),
-      ("cpu-24", "agent-gateway/", "Agent 原生流量实验", "Agent-Native Gateway",
-       "全流量自动染色、声明式镜像验证、MCP 门禁与硬护栏灰度。", "Auto-staining, guardrailed shadowing, MCP verification gates & safe delivery."),
-      ("share-android-24", "gateway-api/", "Kubernetes Gateway API 与 Operator", "Gateway API & Operator",
-       "多 Gateway 自动编排、L4 TLSRoute/TCPRoute、前端 mTLS、CORS、多目标镜像与 CRD 治理。", "Multi-Gateway Operator, L4 TLSRoute/TCPRoute, frontend mTLS, CORS & multi-mirror."),
-      ("terminal-24", "install-binary/", "安装、ACME 与控制台", "Installation & v2.2",
-       "安装 v2.2 Linux 二进制、Helm Operator/Gateway、内置 ACME v2、/ui 控制台与双 AI Agent 插件。", "Install v2.2 Linux binaries, Helm Operator/Gateway, built-in ACME v2, /ui console & AI Agent plugins.")
+      ("octicons/terminal-24", "install-binary/", "安装指南", "Installation",
+       "安装 Linux 二进制文件，启动第一个服务。", "Install the Linux binary and start your first server."),
+      ("octicons/git-branch-24", "gateway-api/", "Gateway API", "Gateway API",
+       "将请求路由到 Kubernetes 集群中的服务。", "Route requests to services in your Kubernetes cluster."),
+      ("material/shield-outline", "waf-honeypot/", "WAF 与主动蜜罐", "WAF & honeypot",
+       "过滤恶意请求，配置蜜罐诱饵。", "Filter malicious requests and configure decoys."),
+      ("octicons/cpu-24", "agent-gateway/", "Agent 流量实验", "Agent experiments",
+       "在发布前使用镜像流量验证新版本。", "Verify changes against mirrored traffic before rollout.")
     ] %}
-    <nav class="guides" aria-label="{{ '使用指南' if zh else 'Guides' }}">
-      {% for icon, url, title_zh, title, text_zh, text in guides %}
-        <a href="{{ url | url }}">
-          <h2 class="md-icon">
-            {% include ".icons/octicons/" ~ icon ~ ".svg" %}
-            {{ title_zh if zh else title }}
-            {% include ".icons/octicons/arrow-up-right-24.svg" %}
-          </h2>
-          <p>{{ text_zh if zh else text }}</p>
+    <nav class="guide-index md-grid" aria-labelledby="guides">
+      <div class="guide-heading">
+        <h2 id="guides" tabindex="-1">{{ "浏览文档" if zh else "Explore the docs" }}</h2>
+        <a class="release-link md-icon" href="{{ latest | url }}">
+          {{ "版本说明" if zh else "Release notes" }}
+          {% include ".icons/octicons/arrow-up-right-24.svg" %}
+          <span>{{ config.extra.release }}</span>
         </a>
-      {% endfor %}
+      </div>
+      <div class="guides">
+        {% for icon, url, title_zh, title, text_zh, text in guides %}
+          <a class="md-icon" href="{{ url | url }}">
+            {% include ".icons/" ~ icon ~ ".svg" %}
+            <h3>
+              {{ title_zh if zh else title }}
+              {% include ".icons/octicons/arrow-up-right-24.svg" %}
+            </h3>
+            <p>{{ text_zh if zh else text }}</p>
+          </a>
+        {% endfor %}
+      </div>
     </nav>
   </div>
 {% endblock %}
