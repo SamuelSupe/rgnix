@@ -65,6 +65,60 @@
 .action.primary:hover { background: #ffe5e8; }
 .action:focus-visible { outline: 3px solid white; outline-offset: 4px; }
 .action svg { width: 1.24em; height: 1.24em; }
+.film-link {
+  position: absolute;
+  left: calc(50% + min(23.5vw, 376px));
+  bottom: 8%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: .55em;
+  white-space: nowrap;
+  min-height: 46px;
+  padding: .62em 1.06em .62em .76em;
+  font-size: clamp(16px, 1.25vw, 20px);
+  font-weight: 650;
+  line-height: 1;
+  border: 1px solid #ffffff9c;
+  border-radius: 2em;
+  background: #240009c9;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 4px 20px #26000966;
+}
+.film-link svg { width: 1.48em; height: 1.48em; }
+.film-link span {
+  border-left: 1px solid #ffffff61;
+  padding-left: .8em;
+  margin-left: .16em;
+  font-size: .84em;
+  font-weight: 500;
+  color: #ffe5e9;
+}
+.film-link:hover { background: var(--wine); border-color: white; }
+.film-link:focus-visible, #film button:focus-visible { outline: 3px solid white; outline-offset: 4px; }
+body:has(#film[open]) { overflow: hidden; }
+#film {
+  width: min(94vw, 1440px, (100dvh - 120px) * 16 / 9);
+  max-width: none;
+  margin: auto;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: black;
+  color: white;
+}
+#film::backdrop { background: #090104eb; }
+#film video { display: block; width: 100%; aspect-ratio: 16 / 9; }
+#film button {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  padding: 10px;
+  color: white;
+  cursor: pointer;
+}
+#film button:hover { color: #ff9fa9; }
+#film button svg { width: 24px; height: 24px; }
 .architecture {
   display: block;
   max-width: clamp(880px, 108svh, 1120px);
@@ -166,6 +220,7 @@
 }
 @media (max-width: 47em) {
   .hero { display: flex; flex-direction: column-reverse; }
+  .film-link { left: 50%; bottom: clamp(14px, 4.5vw, 28px); }
   .intro { min-height: 0; padding: 40px 0 0; }
   .hero h1 { font-size: min(11.8vw, 72px); }
   .hero p { max-width: 32em; font-size: clamp(16px, 4.25vw, 20px); }

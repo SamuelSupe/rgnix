@@ -6,6 +6,7 @@
 {% endblock %}
 
 {% block container %}
+  {% set film = "rgnix · 流量的轨迹" if zh else "rgnix · The path of a request" %}
   <div class="landing md-content" data-md-component="content">
     <section class="hero">
       <img src="{{ 'assets/gateway.webp' | url }}" alt="" width="1774" height="887" fetchpriority="high">
@@ -27,7 +28,21 @@
           </a>
         </div>
       </div>
+      <a class="film-link md-icon" href="{{ root }}assets/film/rgnix-red.mp4" aria-haspopup="dialog" aria-controls="film">
+        {% include ".icons/octicons/play-24.svg" %}
+        {{ "观看短片" if zh else "Watch film" }}
+        <span>1:30</span>
+      </a>
     </section>
+
+    <dialog id="film" aria-label="{{ film }}">
+      <button class="md-icon" type="button" aria-label="{{ '关闭视频' if zh else 'Close video' }}">
+        {% include ".icons/octicons/x-24.svg" %}
+      </button>
+      <video controls playsinline preload="none" aria-label="{{ film }}" poster="{{ root }}assets/film/cover.webp">
+        <track kind="subtitles" src="{{ root }}assets/film/en.vtt" srclang="en" label="English"{% if not zh %} default{% endif %}>
+      </video>
+    </dialog>
 
     {% set diagram = ("assets/agent-rgnix-flow.png" if zh else "assets/agent-rgnix-flow.en.png") | url %}
     {% set zoom = "查看原图" if zh else "View full size" %}
@@ -70,4 +85,9 @@
       </div>
     </nav>
   </div>
+{% endblock %}
+
+{% block scripts %}
+  {{ super() }}
+  <script type="module" src="{{ 'assets/film.js' | url }}"></script>
 {% endblock %}

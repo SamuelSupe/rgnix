@@ -24,6 +24,10 @@ def on_files(files, config):
         config.mdx_configs["toc"]["title"] = "本页目录"
         config.mdx_configs["toc"]["permalink_title"] = "本节链接"
     for file in list(files):
+        # Both homepages stream the same film from the site root.
+        if lang == "zh-CN" and file.src_uri.startswith("assets/film/"):
+            files.remove(file)
+            continue
         if file.src_uri.endswith((".zh-CN.md", ".en.md")):
             files.remove(file)
 

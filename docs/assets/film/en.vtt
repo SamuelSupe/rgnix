@@ -1,0 +1,76 @@
+WEBVTT
+
+00:00:01.300 --> 00:00:05.700
+How many paths can one request take?
+
+00:00:08.750 --> 00:00:11.900
+rgnix · An agent-native traffic and
+security gateway for Kubernetes
+
+00:00:12.200 --> 00:00:15.950
+Test releases with real traffic.
+Agents don't need permission to reroute it.
+
+00:00:20.150 --> 00:00:22.800
+The stable version responds to users.
+
+00:00:22.800 --> 00:00:25.950
+The new version gets a sanitized copy
+through asynchronous mirroring.
+
+00:00:26.250 --> 00:00:31.900
+Test up to four candidate versions
+in parallel with the same traffic.
+
+00:00:32.300 --> 00:00:34.600
+Tag requests by version.
+
+00:00:34.600 --> 00:00:37.950
+Match and compare them in
+your observability platform.
+
+00:00:38.500 --> 00:00:41.450
+Start small. In this example, the new
+version receives 1% of traffic.
+
+00:00:41.450 --> 00:00:44.000
+Approve each stage of the rollout.
+
+00:00:44.000 --> 00:00:47.950
+Increase traffic only when
+the metrics meet your targets.
+
+00:00:48.100 --> 00:00:50.550
+What if business metrics
+stay outside the limits?
+
+00:00:50.550 --> 00:00:53.650
+The policy routes traffic back
+to the stable version.
+
+00:00:54.250 --> 00:00:59.900
+The built-in web application firewall
+blocks attacks at the gateway.
+
+00:01:00.400 --> 00:01:03.650
+Divert suspicious probes
+to an isolated honeypot.
+
+00:01:03.650 --> 00:01:07.650
+Honeypot traffic stays out of
+the canary error rate.
+
+00:01:08.250 --> 00:01:11.900
+One gateway for traffic and security policies.
+
+00:01:12.100 --> 00:01:13.900
+Traffic mirroring
+
+00:01:14.100 --> 00:01:15.900
+Progressive delivery
+
+00:01:16.100 --> 00:01:17.900
+Active defense
+
+00:01:25.300 --> 00:01:29.400
+Validate every change with real traffic.
