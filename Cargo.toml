@@ -1,6 +1,6 @@
 [package]
 name = "rgnix"
-version = "2.3.1"
+version = "2.3.2"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Agent-Native Traffic & Security Gateway for Kubernetes — guardrailed shadowing, fast-path OWASP WAF, active honeypot, and safe delivery"
@@ -90,6 +90,32 @@ h3 = { path = "vendor/h3" }
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+# Optimize cold control-plane, CLI, schema, and Wasm-compiler crates for size
+# to trim binary footprint and untouched text pages while keeping hot data-plane
+# crates (rgnix, hyper, tokio, rustls, aws-lc-rs, openssl, regex, aho-corasick) at -O3.
+[profile.release.package.k8s-openapi]
+opt-level = "z"
+[profile.release.package.kube-core]
+opt-level = "z"
+[profile.release.package.kube-client]
+opt-level = "z"
+[profile.release.package.kube-runtime]
+opt-level = "z"
+[profile.release.package.opentelemetry-proto]
+opt-level = "z"
+[profile.release.package.cranelift-codegen]
+opt-level = "z"
+[profile.release.package.wasmtime]
+opt-level = "z"
+[profile.release.package.wasm-encoder]
+opt-level = "z"
+[profile.release.package.wasmparser]
+opt-level = "z"
+[profile.release.package.clap_builder]
+opt-level = "z"
+[profile.release.package.aya]
+opt-level = "z"
 
 [profile.dev]
 debug = 0
