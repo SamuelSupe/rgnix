@@ -359,11 +359,7 @@ fn r3_c1_c2_c6_server_name_validation_sni_fail_closed_and_jwks_multi_alg() {
     let addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
     let (cert, key, _) =
         crate::certificates::test_self_signed("a.example.com", &["a.example.com"], &[], 1);
-    let cert_arc = Arc::new(crate::model::Certificate {
-        leaf: cert,
-        chain: vec![],
-        key,
-    });
+    let cert_arc = Arc::new(crate::model::Certificate::from_parts(cert, vec![], key));
     let mut snap = RuntimeSnapshot::empty(vec![Listener {
         address: addr,
         tls: true,

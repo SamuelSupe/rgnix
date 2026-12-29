@@ -267,6 +267,20 @@ impl DecoyIndex {
                 || (self.has_args && !query.is_empty())
                 || self.matches_any_path(path))
     }
+    #[inline]
+    pub(crate) fn might_match_http(
+        &self,
+        path: &str,
+        query: &str,
+        headers: &http::HeaderMap,
+        pre_has_cookie: Option<bool>,
+    ) -> bool {
+        self.any
+            && ((self.has_cookies
+                && pre_has_cookie.unwrap_or_else(|| headers.contains_key(http::header::COOKIE)))
+                || (self.has_args && !query.is_empty())
+                || self.matches_any_path(path))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

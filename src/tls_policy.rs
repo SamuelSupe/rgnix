@@ -548,6 +548,50 @@ pub fn rustls_group_label(group: NamedGroup) -> &'static str {
     }
 }
 
+pub fn rustls_version_label(version: Option<rustls::ProtocolVersion>) -> &'static str {
+    match version {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "other",
+    }
+}
+
+pub fn rustls_version_short(version: Option<rustls::ProtocolVersion>) -> &'static str {
+    match version {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "1.2",
+        _ => "other",
+    }
+}
+
+pub fn rustls_cipher_label(suite: Option<rustls::SupportedCipherSuite>) -> &'static str {
+    match suite.map(|s| s.suite()) {
+        Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384) => "TLS_AES_256_GCM_SHA384",
+        Some(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256) => "TLS_AES_128_GCM_SHA256",
+        Some(rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256) => "TLS_CHACHA20_POLY1305_SHA256",
+        Some(rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256) => {
+            "ECDHE-ECDSA-AES128-GCM-SHA256"
+        }
+        Some(rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) => {
+            "ECDHE-RSA-AES128-GCM-SHA256"
+        }
+        Some(rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384) => {
+            "ECDHE-ECDSA-AES256-GCM-SHA384"
+        }
+        Some(rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) => {
+            "ECDHE-RSA-AES256-GCM-SHA384"
+        }
+        Some(rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256) => {
+            "ECDHE-ECDSA-CHACHA20-POLY1305"
+        }
+        Some(rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256) => {
+            "ECDHE-RSA-CHACHA20-POLY1305"
+        }
+        Some(_) => "other",
+        None => "-",
+    }
+}
+
 pub fn openssl_version_label(ssl: &SslRef) -> &'static str {
     match ssl.version2() {
         Some(SslVersion::TLS1_3) => "TLSv1.3",

@@ -151,6 +151,7 @@ async fn v2_two_phase_plugin_does_not_exhaust_pool_on_slow_upstream_and_plain_fa
             None,
             &std::collections::HashMap::new(),
             None,
+            &[],
             1,
         )
         .unwrap()
@@ -1350,4 +1351,139 @@ server {{
         "expected script proxy 200 after slot freed, got: {script_after}"
     );
     srv.abort();
+}
+
+#[tokio::test]
+async fn standalone_defense_uses_plain_fast_path_for_clean_and_blocks_header_uri_attacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("waf.json");
+    let mut policy = crate::defense::DefensePolicy {
+        mode: crate::defense::DefenseMode::Enforce,
+        ..Default::default()
+    };
+    policy.waf.rulesets = crate::defense::waf::ALL_RULESETS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    policy.waf.thresholds.block = 5;
+    policy.waf.body_inspect.mode = "off".into();
+    policy.taint.response_feedback.enabled = true;
+    policy.taint.response_feedback.not_found_threshold = 2;
+    policy.taint.response_feedback.taint_points = 10;
+    std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+
+    let upstream = spawn_http_mock(|_, req| {
+        if req.contains("GET /missing ") {
+            http_resp("404 Not Found", "", "nope")
+        } else {
+            http_resp("200 OK", "", "ok-backend")
+        }
+    })
+    .await;
+
+    let listen_addr = addr("127.0.0.1:18259");
+    let conf_path = dir.path().join("rgnix.conf");
+    std::fs::write(
+        &conf_path,
+        format!(
+            r#"
+events {{}}
+http {{
+    upstream app {{ server {upstream}; }}
+    server {{
+        listen {listen_addr};
+        server_name localhost;
+        access_log off;
+        location / {{
+            rgnix_defense_policy {};
+            proxy_pass http://app;
+        }}
+        location = /ret {{
+            rgnix_defense_policy {};
+            return 200 ok;
+        }}
+    }}
+}}
+"#,
+            policy_path.display(),
+            policy_path.display()
+        ),
+    )
+    .unwrap();
+
+    let compiler = crate::script::Compiler::for_runtime(4).unwrap();
+    let snapshot = crate::config::load(&conf_path, &compiler, 1).unwrap();
+    let shared = crate::runtime::Shared::for_test(snapshot);
+    let (proxy_addr, listener) = start_test_proxy(shared.clone(), listen_addr).await;
+
+    // Clean GET requests stay on the zero-copy `plain.rs` fast path.
+    assert!(
+        is_plain_fast_path(&listener, "/items", "localhost"),
+        "clean GET on defense route must stay on plain.rs fast path"
+    );
+    assert!(
+        is_plain_fast_path(&listener, "/ret", "localhost"),
+        "clean return route with defense must stay on plain.rs fast path"
+    );
+
+    let clean = test_get(proxy_addr, "/items", "localhost").await;
+    assert!(clean.starts_with("HTTP/1.1 200 OK") && clean.ends_with("ok-backend"));
+    let ret = test_get(proxy_addr, "/ret", "localhost").await;
+    assert!(ret.starts_with("HTTP/1.1 200 OK") && ret.ends_with("ok"));
+
+    // URI SQLi attack falls back to `serve_full` and is blocked with 403.
+    let sqli = test_get(
+        proxy_addr,
+        "/items?id=1%20UNION%20SELECT%201,2",
+        "localhost",
+    )
+    .await;
+    assert!(
+        sqli.starts_with("HTTP/1.1 403"),
+        "URI SQLi must be blocked with 403, got: {sqli}"
+    );
+
+    // Regression test for standalone `original_headers`: User-Agent & Cookie attacks MUST
+    // NOT be dropped when falling back to `serve_full` on standalone non-script routes!
+    let scanner = test_get_headers(
+        proxy_addr,
+        "/items",
+        "localhost",
+        "User-Agent: sqlmap/1.8\r\n",
+    )
+    .await;
+    assert!(
+        scanner.starts_with("HTTP/1.1 403"),
+        "Scanner User-Agent must be blocked on standalone route, got: {scanner}"
+    );
+    let cookie_sqli = test_get_headers(
+        proxy_addr,
+        "/items",
+        "localhost",
+        "Cookie: sid=1' OR '1'='1\r\n",
+    )
+    .await;
+    assert!(
+        cookie_sqli.starts_with("HTTP/1.1 403"),
+        "Cookie SQLi must be blocked on standalone route, got: {cookie_sqli}"
+    );
+
+    // Confirm defense telemetry counter recorded fast-path allows on both proxy & return routes.
+    let snap_now = shared.snapshot.load();
+    let proxy_route_id = &snap_now.hosts[0].routes[0].id;
+    let ret_route_id = &snap_now.hosts[0].routes[1].id;
+    let proxy_allow = shared
+        .telemetry
+        .defense_evaluations
+        .with_label_values(&[proxy_route_id.as_str(), "enforce", "allow"])
+        .get();
+    let ret_allow = shared
+        .telemetry
+        .defense_evaluations
+        .with_label_values(&[ret_route_id.as_str(), "enforce", "allow"])
+        .get();
+    assert!(
+        proxy_allow >= 1 && ret_allow >= 1,
+        "expected fast-path allow counts >= 1, got proxy={proxy_allow} ret={ret_allow}"
+    );
 }

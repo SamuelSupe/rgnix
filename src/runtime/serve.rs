@@ -1,8 +1,8 @@
 use super::service::background_service;
 use super::shared::{Publication, SharedInit};
 use super::{
-    BackgroundService, Engine, EngineOptions, Limits, Shared, ShutdownWatch, Source, drain,
-    env_parse_clamped, host, http, max_admission_concurrency,
+    BackgroundService, Engine, EngineOptions, Limits, Shared, ShutdownWatch, Source, drain, host,
+    http, max_admission_concurrency,
 };
 use crate::{config, ingress, model::RuntimeSnapshot, script::Compiler, telemetry::Telemetry};
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,48 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, atomic::Ordering},
 };
+
+/// Runs all low-frequency control & housekeeping tasks concurrently on a single
+/// `current_thread` Tokio runtime instead of spawning 6-9 separate OS threads,
+/// Tokio reactors, epoll fds, and jemalloc tcaches.
+struct ControlGroup {
+    tasks: Mutex<Vec<(&'static str, Box<dyn BackgroundService>)>>,
+}
+
+impl ControlGroup {
+    fn new() -> Self {
+        Self {
+            tasks: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, name: &'static str, task: impl BackgroundService + 'static) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((name, Box::new(task)));
+    }
+}
+
+#[async_trait]
+impl BackgroundService for ControlGroup {
+    async fn start(&self, shutdown: ShutdownWatch) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut set = tokio::task::JoinSet::new();
+        for (name, task) in tasks {
+            let shut = shutdown.clone();
+            set.spawn(async move {
+                task.start(shut).await;
+                name
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Err(err) = res {
+                log::error!("control group task failed: {err}");
+            }
+        }
+    }
+}
 
 struct Control {
     shared: Arc<Shared>,
@@ -438,18 +480,6 @@ pub fn serve(
         }
         None => (crate::defense::gossip::TaintGossip::disabled(), None),
     };
-    let auth_client = {
-        crate::tls_policy::init_crypto_provider();
-        let connect_secs = env_parse_clamped("RGNIX_AUTH_CONNECT_TIMEOUT_SECS", 3u64, 1, 30);
-        let idle_per_host = env_parse_clamped("RGNIX_AUTH_POOL_IDLE_PER_HOST", 8usize, 1, 256);
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(connect_secs))
-            .timeout(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(idle_per_host)
-            .build()?
-    };
     let shared = Shared::new_arc(SharedInit {
         limits: &limits,
         listener_count: listeners.len(),
@@ -461,7 +491,6 @@ pub fn serve(
         publication,
         file_mode,
         config_dir,
-        auth_client,
         ban_client,
         taint,
         taint_gossip,
@@ -474,13 +503,14 @@ pub fn serve(
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);
-    server.add_service(background_service(
+    let control_group = ControlGroup::new();
+    control_group.push(
         "connection-drain",
         drain::Drain {
             marker: limits.drain_file.clone(),
             telemetry: telemetry.clone(),
         },
-    ));
+    );
     for listener in listeners {
         #[cfg(feature = "http3")]
         if http3_listeners.contains(&listener.address) {
@@ -540,7 +570,7 @@ pub fn serve(
     );
     admin_service.threads = Some(1);
     if let Some(cert) = admin_cert {
-        server.add_service(background_service("admin-certificates", cert));
+        control_group.push("admin-certificates", cert);
     }
     server.add_service(admin_service);
     if let Some(address) = diagnostics.admission_listen {
@@ -563,28 +593,28 @@ pub fn serve(
             )?,
         );
         admission.threads = Some(1);
-        server.add_service(background_service("admission-certificates", certificate));
+        control_group.push("admission-certificates", certificate);
         server.add_service(admission);
     }
-    server.add_service(background_service(
+    control_group.push(
         "upstream-maintenance",
         crate::maintenance::Maintenance(shared.clone()),
-    ));
-    server.add_service(background_service(
+    );
+    control_group.push(
         "access-policy-watch",
         crate::controls::Watch(shared.clone()),
-    ));
-    server.add_service(background_service(
+    );
+    control_group.push(
         "rollout-metrics",
         crate::rollout::metrics::Poller(shared.clone()),
-    ));
+    );
     if let Some((std_sock, rx)) = gossip_task {
         let bucket_key: [u8; 16] =
             crate::defense::gossip::derive_subkey(&cluster_key, b"rgnix:ratelimit:bucket:v1")[..16]
                 .try_into()
                 .unwrap();
         shared.traffic.set_gossip_key(bucket_key);
-        server.add_service(background_service(
+        control_group.push(
             "defense-taint-gossip",
             TaintGossipService {
                 socket: Mutex::new(Some(std_sock)),
@@ -597,27 +627,28 @@ pub fn serve(
                 rx: Mutex::new(Some(rx)),
                 telemetry: telemetry.clone(),
             },
-        ));
+        );
     }
     if let Some(cfg) = acme_config {
-        server.add_service(background_service(
+        control_group.push(
             "acme-certificates",
             crate::acme::AcmeService {
                 shared: shared.clone(),
                 config: cfg,
             },
-        ));
+        );
     }
-    server.add_service(background_service("control", Control { shared, source }));
+    control_group.push("control", Control { shared, source });
     if let (Some(rx), Some(path)) = (ban_rx, ban_sock_path) {
-        server.add_service(background_service(
+        control_group.push(
             "ebpf-bans",
             BanDispatcher {
                 path,
                 rx: Mutex::new(Some(rx)),
             },
-        ));
+        );
     }
+    server.add_service(background_service("control", control_group));
     let result = server.run();
     if let Some(exporter) = &telemetry.otlp {
         exporter.shutdown();

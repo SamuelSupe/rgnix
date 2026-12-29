@@ -51,6 +51,53 @@ pub fn set_coarse_unix_secs(secs: u64) {
     crate::common::date::set_coarse_unix_secs(secs);
 }
 
+#[cfg(all(feature = "http1", feature = "server", feature = "rgnix-extensions"))]
+/// Pre-serialized HTTP/1.1 response status line and headers (without trailing
+/// blank line and without `date:` unless `has_date` is true), passed via a
+/// zero-allocation thread-local handoff from `Service` poll to H1 `encode_head`.
+#[derive(Clone, Debug)]
+pub struct PreEncodedHead {
+    /// Complete HTTP/1.1 status line + headers, each line ending in `\r\n`,
+    /// excluding any `connection:` header and excluding `date:` when `!has_date`.
+    pub bytes: Bytes,
+    /// Known response body length (Hyper forces 0 for HEAD/204/304).
+    pub body_len: u64,
+    /// Expected HTTP status code (sanity-checked against `Response::status()`).
+    pub status: u16,
+    /// True when `bytes` already contains a `date:` header.
+    pub has_date: bool,
+    /// True when the server requires closing the connection (`connection: close`).
+    pub close: bool,
+}
+
+#[cfg(all(feature = "http1", feature = "server", feature = "rgnix-extensions"))]
+std::thread_local! {
+    static PENDING_PRE_ENCODED_HEAD: std::cell::Cell<Option<PreEncodedHead>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(feature = "http1", feature = "server", feature = "rgnix-extensions"))]
+/// Arm a pre-encoded HTTP/1.1 head for the response being returned immediately
+/// from the active H1 service poll on this worker thread.
+#[inline]
+pub fn set_pending_pre_encoded_head(head: PreEncodedHead) {
+    PENDING_PRE_ENCODED_HEAD.with(|slot| slot.set(Some(head)));
+}
+
+#[cfg(all(feature = "http1", feature = "server", feature = "rgnix-extensions"))]
+#[inline]
+pub(crate) fn take_pending_pre_encoded_head() -> Option<PreEncodedHead> {
+    PENDING_PRE_ENCODED_HEAD.with(|slot| slot.take())
+}
+
+#[cfg(all(feature = "http1", feature = "server", feature = "rgnix-extensions"))]
+#[inline]
+pub(crate) fn clear_pending_pre_encoded_head() {
+    PENDING_PRE_ENCODED_HEAD.with(|slot| {
+        let _ = slot.take();
+    });
+}
+
 #[cfg(all(feature = "http2", feature = "rgnix-extensions"))]
 /// Per-stream HTTP/2 idle limits. Read covers response headers and is extended
 /// only by this stream's upload progress; write covers blocked flow control.

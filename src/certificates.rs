@@ -218,7 +218,31 @@ impl TlsHosts {
     }
 }
 
+fn asn1_time_to_unix(time: &openssl::asn1::Asn1TimeRef) -> Option<i64> {
+    let epoch = Asn1Time::from_unix(0).ok()?;
+    let diff = epoch.diff(time).ok()?;
+    i64::from(diff.days)
+        .checked_mul(86400)?
+        .checked_add(i64::from(diff.secs))
+}
+
 impl Certificate {
+    pub(crate) fn from_parts(
+        leaf: openssl::x509::X509,
+        chain: Vec<openssl::x509::X509>,
+        key: openssl::pkey::PKey<openssl::pkey::Private>,
+    ) -> Self {
+        let not_before_unix = asn1_time_to_unix(leaf.not_before());
+        let not_after_unix = asn1_time_to_unix(leaf.not_after());
+        Self {
+            leaf,
+            chain,
+            key,
+            not_before_unix,
+            not_after_unix,
+        }
+    }
+
     pub fn parse(cert: &[u8], key: &[u8]) -> Result<Self> {
         let mut chain = openssl::x509::X509::stack_from_pem(cert)?;
         ensure!(!chain.is_empty(), "empty certificate chain");
@@ -228,14 +252,27 @@ impl Certificate {
             leaf.public_key()?.public_eq(&key),
             "certificate and private key do not match"
         );
-        let cert = Self { leaf, chain, key };
+        let cert = Self::from_parts(leaf, chain, key);
         cert.valid_time()?;
         Ok(cert)
     }
-    const NOT_BEFORE_SKEW_LEEWAY_SECS: i64 = 60;
+    pub(crate) const NOT_BEFORE_SKEW_LEEWAY_SECS: i64 = 60;
 
-    pub fn valid_time(&self) -> Result<()> {
-        let now_unix = k8s_openapi::chrono::Utc::now().timestamp();
+    #[inline]
+    pub(crate) fn valid_time_at(&self, now_unix: i64) -> Result<()> {
+        if let (Some(not_before), Some(not_after)) = (self.not_before_unix, self.not_after_unix) {
+            ensure!(
+                not_before <= now_unix.saturating_add(Self::NOT_BEFORE_SKEW_LEEWAY_SECS),
+                "certificate is not yet valid"
+            );
+            ensure!(not_after > now_unix, "certificate has expired");
+            return Ok(());
+        }
+        self.valid_time_openssl(now_unix)
+    }
+
+    #[cold]
+    fn valid_time_openssl(&self, now_unix: i64) -> Result<()> {
         let now = Asn1Time::from_unix(now_unix)?;
         let not_before_cutoff =
             Asn1Time::from_unix(now_unix.saturating_add(Self::NOT_BEFORE_SKEW_LEEWAY_SECS))?;
@@ -249,7 +286,15 @@ impl Certificate {
         );
         Ok(())
     }
+
+    #[inline]
+    pub fn valid_time(&self) -> Result<()> {
+        self.valid_time_at(crate::proxy::hyper::io::coarse_unix_secs())
+    }
     pub fn expires_at(&self) -> Result<i64> {
+        if let Some(na) = self.not_after_unix {
+            return Ok(na);
+        }
         let diff = Asn1Time::from_unix(0)?.diff(self.leaf.not_after())?;
         Ok(i64::from(diff.days) * 86400 + i64::from(diff.secs))
     }

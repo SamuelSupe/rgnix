@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-pub(crate) struct WorkerSnapshot(pub(crate) Arc<RuntimeSnapshot>);
+pub(crate) struct WorkerSnapshot(pub(crate) Arc<RuntimeSnapshot>, pub(crate) u64);
 
 impl std::ops::Deref for WorkerSnapshot {
     type Target = RuntimeSnapshot;
@@ -52,7 +52,6 @@ pub(super) struct SharedInit<'a> {
     pub(super) publication: Publication,
     pub(super) file_mode: bool,
     pub(super) config_dir: Option<PathBuf>,
-    pub(super) auth_client: reqwest::Client,
     pub(super) ban_client: Arc<crate::xdp::handoff::BanClient>,
     pub(super) taint: Arc<crate::defense::taint::TaintTable>,
     pub(super) taint_gossip: Arc<crate::defense::gossip::TaintGossip>,
@@ -93,7 +92,7 @@ pub struct Shared {
     pub config_dir: Option<PathBuf>,
     pub(crate) ingress_preview: Mutex<Option<crate::ingress::PreviewInput>>,
     pub(crate) gateway_preview: Mutex<Option<crate::gateway::PreviewInput>>,
-    pub auth_client: reqwest::Client,
+    auth_client: Arc<std::sync::OnceLock<reqwest::Client>>,
     pub rls_client: Arc<crate::traffic::rls::Client>,
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
@@ -109,6 +108,27 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Lazily constructs the shared `reqwest::Client` used by `auth_request` and
+    /// rollout metric gates so deployments without external auth never load system
+    /// root CAs or rustls/reqwest pools at startup.
+    pub fn auth_client(&self) -> &reqwest::Client {
+        self.auth_client.get_or_init(|| {
+            crate::tls_policy::init_crypto_provider();
+            let connect_secs =
+                super::env_parse_clamped("RGNIX_AUTH_CONNECT_TIMEOUT_SECS", 3u64, 1, 30);
+            let idle_per_host =
+                super::env_parse_clamped("RGNIX_AUTH_POOL_IDLE_PER_HOST", 8usize, 1, 256);
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(connect_secs))
+                .timeout(std::time::Duration::from_secs(30))
+                .pool_max_idle_per_host(idle_per_host)
+                .build()
+                .expect("build auth reqwest client")
+        })
+    }
+
     #[inline]
     pub(crate) fn worker_snapshot(&self) -> Arc<WorkerSnapshot> {
         let shared_id = self.shared_id;
@@ -123,11 +143,11 @@ impl Shared {
                     return entry.snap.clone();
                 }
                 entry.seq = seq;
-                let fresh = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
+                let fresh = Arc::new(WorkerSnapshot(self.snapshot.load_full(), seq));
                 evicted = Some(std::mem::replace(&mut entry.snap, fresh.clone()));
                 return fresh;
             }
-            let snap = Arc::new(WorkerSnapshot(self.snapshot.load_full()));
+            let snap = Arc::new(WorkerSnapshot(self.snapshot.load_full(), seq));
             if let Some(prev) = slot.replace(WorkerSnapshotCache {
                 shared_id,
                 seq,
@@ -138,7 +158,7 @@ impl Shared {
             snap
         });
         drop(evicted);
-        result.unwrap_or_else(|_| Arc::new(WorkerSnapshot(self.snapshot.load_full())))
+        result.unwrap_or_else(|_| Arc::new(WorkerSnapshot(self.snapshot.load_full(), seq)))
     }
 
     #[inline]
@@ -215,10 +235,6 @@ impl Shared {
             crate::controls::Controls::new(crate::diagnostics::Options::default(), limits.clone())
                 .unwrap(),
         );
-        let auth_client = {
-            crate::tls_policy::init_crypto_provider();
-            reqwest::Client::builder().no_proxy().build().unwrap()
-        };
         let acme = snapshot.acme_state.clone();
         Self::new_arc(SharedInit {
             limits: &limits,
@@ -233,7 +249,6 @@ impl Shared {
             publication: Publication::default(),
             file_mode: true,
             config_dir: None,
-            auth_client,
             ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
             taint: Arc::new(crate::defense::taint::TaintTable::default()),
             taint_gossip: crate::defense::gossip::TaintGossip::disabled(),
@@ -283,7 +298,7 @@ impl Shared {
             config_dir: init.config_dir,
             ingress_preview: Mutex::new(None),
             gateway_preview: Mutex::new(None),
-            auth_client: init.auth_client,
+            auth_client: Arc::new(std::sync::OnceLock::new()),
             rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
                 init.limits.max_inflight.clamp(128, 4096),
             )),

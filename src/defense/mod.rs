@@ -12,7 +12,10 @@ mod tests;
 pub mod waf;
 pub use waf as rules;
 
-pub(crate) use inspect::extract_taint_discriminator;
+pub(crate) use inspect::{
+    FastDefenseOutcome, HttpDefenseView, extract_taint_discriminator,
+    extract_taint_discriminator_http, scan_http_header_flag, try_fast_allow_http,
+};
 pub use inspect::{evaluate, evaluate_at};
 pub(crate) use policy::DefenseTemplates;
 pub use policy::{

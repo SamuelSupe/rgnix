@@ -11,6 +11,17 @@ use tokio::{
     net::TcpStream,
 };
 
+fn tls_release_buffers_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        std::env::var("RGNIX_TLS_RELEASE_BUFFERS")
+            .unwrap_or_else(|_| "auto".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+    })
+    .as_str()
+}
+
 fn apply_common_openssl_opts(
     builder: &mut openssl::ssl::SslContextBuilder,
     policy: &crate::tls_policy::TlsPolicy,
@@ -26,7 +37,11 @@ fn apply_common_openssl_opts(
     // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames.
     #[cfg(target_os = "linux")]
     builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
-    disable_release_buffers(builder);
+    if tls_release_buffers_mode() == "on" {
+        builder.set_mode(openssl::ssl::SslMode::RELEASE_BUFFERS);
+    } else {
+        disable_release_buffers(builder);
+    }
     Ok(())
 }
 
@@ -342,13 +357,209 @@ fn install_certificate(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn accept(
     acceptor: &SslAcceptor,
     socket: TcpStream,
     timeout: Duration,
 ) -> Result<SslStream> {
+    accept_with_release_buffers(acceptor, socket, timeout, false).await
+}
+
+pub(super) async fn accept_with_release_buffers(
+    acceptor: &SslAcceptor,
+    socket: TcpStream,
+    timeout: Duration,
+    release_buffers: bool,
+) -> Result<SslStream> {
     let ssl = Ssl::new(acceptor.context())?;
+    if release_buffers {
+        enable_ssl_release_buffers(&ssl);
+    }
     accept_ssl(ssl, socket, timeout).await
+}
+
+fn enable_ssl_release_buffers(ssl: &openssl::ssl::SslRef) {
+    unsafe extern "C" {
+        fn SSL_ctrl(
+            ssl: *mut libc::c_void,
+            cmd: libc::c_int,
+            larg: libc::c_long,
+            parg: *mut libc::c_void,
+        ) -> libc::c_long;
+    }
+    const SSL_CTRL_MODE: libc::c_int = 33;
+    unsafe {
+        SSL_ctrl(
+            std::ptr::from_ref(ssl).cast_mut().cast(),
+            SSL_CTRL_MODE,
+            openssl::ssl::SslMode::RELEASE_BUFFERS.bits() as libc::c_long,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+pub(super) fn should_release_buffers(active_connections: usize) -> bool {
+    match tls_release_buffers_mode() {
+        "on" => true,
+        "off" => false,
+        _ => active_connections >= 512,
+    }
+}
+
+fn tls_backend_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        std::env::var("RGNIX_TLS_BACKEND")
+            .unwrap_or_else(|_| "auto".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+    })
+    .as_str()
+}
+
+#[derive(Clone)]
+pub(crate) enum ServerAcceptor {
+    OpenSsl(SslAcceptor),
+    Rustls(Arc<rustls::ServerConfig>),
+}
+
+struct RustlsCertResolver {
+    certificates: Arc<TlsHosts>,
+    keys: Vec<Option<Arc<rustls::sign::CertifiedKey>>>,
+}
+
+impl std::fmt::Debug for RustlsCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustlsCertResolver").finish_non_exhaustive()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for RustlsCertResolver {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let (index, host) = self
+            .certificates
+            .select(hello.server_name().unwrap_or(""))?;
+        host.certificate.as_ref()?.valid_time().ok()?;
+        self.keys[index].clone()
+    }
+}
+
+fn try_rustls_server_config(
+    certificates: Arc<TlsHosts>,
+    listener: &ListenerConfig,
+) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    if certificates.hosts.is_empty()
+        || certificates
+            .hosts
+            .iter()
+            .any(|h| h.client_auth.mode != crate::security::mtls::Mode::Off)
+    {
+        return Ok(None);
+    }
+    let kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = match listener
+        .tls_policy
+        .effective_groups()
+        .into_iter()
+        .map(|g| g.rustls_group())
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(groups) if !groups.is_empty() => groups,
+        _ => return Ok(None),
+    };
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = kx_groups;
+    let provider = Arc::new(provider);
+    let keys = certificates
+        .hosts
+        .iter()
+        .map(|host| {
+            host.certificate
+                .as_ref()
+                .map(|certificate| -> Result<_> {
+                    let chain = std::iter::once(&certificate.leaf)
+                        .chain(&certificate.chain)
+                        .map(|cert| cert.to_der().map(rustls::pki_types::CertificateDer::from))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(
+                            certificate.key.private_key_to_pkcs8()?,
+                        ),
+                    );
+                    let signing = provider.key_provider.load_private_key(key)?;
+                    Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, signing)))
+                })
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let versions: &[&rustls::SupportedProtocolVersion] = if listener.tls_policy.requires_tls13() {
+        &[&rustls::version::TLS13]
+    } else {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    };
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(RustlsCertResolver {
+            certificates: certificates.clone(),
+            keys,
+        }));
+    // Multi-SNI listeners disable session resumption tickets unless isolated per-SNI;
+    // single-host listeners use a fresh per-publication ticket key & bounded memory cache.
+    if certificates.hosts.len() == 1 {
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
+        tls.send_tls13_tickets = 2;
+    } else {
+        tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        tls.send_tls13_tickets = 0;
+    }
+    tls.max_early_data_size = 0;
+    tls.alpn_protocols = if listener.http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Ok(Some(Arc::new(tls)))
+}
+
+pub(super) fn server_acceptor(
+    certificates: Arc<TlsHosts>,
+    listener: &ListenerConfig,
+    acme: Option<Arc<crate::acme::AcmeState>>,
+) -> Result<ServerAcceptor> {
+    let mode = tls_backend_mode();
+    if mode != "openssl" && acme.is_none() {
+        match try_rustls_server_config(certificates.clone(), listener) {
+            Ok(Some(cfg)) => return Ok(ServerAcceptor::Rustls(cfg)),
+            Ok(None) => {}
+            Err(err) if mode == "rustls" => return Err(err),
+            Err(err) => {
+                log::debug!(
+                    "rustls TCP TLS unavailable for listener, falling back to OpenSSL: {err:#}"
+                );
+            }
+        }
+    }
+    Ok(ServerAcceptor::OpenSsl(acceptor(
+        certificates,
+        listener,
+        acme,
+    )?))
+}
+
+pub(super) async fn accept_rustls(
+    config: Arc<rustls::ServerConfig>,
+    socket: TcpStream,
+    timeout: Duration,
+) -> Result<RustlsStream> {
+    let conn = rustls::ServerConnection::new(config)?;
+    let mut stream = RustlsStream::new(conn, socket);
+    let handshake = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_accept(cx));
+    tokio::time::timeout(timeout, handshake).await??;
+    Ok(stream)
 }
 
 pub(crate) async fn accept_ssl(
@@ -810,11 +1021,409 @@ mod socket {
     }
 }
 
+#[cfg(unix)]
+pub(crate) use rustls_socket::RustlsStream;
+
+#[cfg(unix)]
+mod rustls_socket {
+    use std::{
+        io::{self, BufRead, Write},
+        os::fd::{AsRawFd, RawFd},
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
+        net::TcpStream,
+    };
+
+    struct FdIo(RawFd);
+
+    impl io::Read for FdIo {
+        #[inline]
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }
+    }
+
+    impl io::Write for FdIo {
+        #[inline]
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = unsafe { libc::write(self.0, buf.as_ptr().cast(), buf.len()) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }
+
+        #[inline]
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; 16];
+            let mut count = 0usize;
+            for slice in bufs {
+                if slice.is_empty() {
+                    continue;
+                }
+                iovs[count] = libc::iovec {
+                    iov_base: slice.as_ptr() as *mut libc::c_void,
+                    iov_len: slice.len(),
+                };
+                count += 1;
+                if count == iovs.len() {
+                    break;
+                }
+            }
+            if count == 0 {
+                return Ok(0);
+            }
+            if count == 1 {
+                let n = unsafe { libc::write(self.0, iovs[0].iov_base, iovs[0].iov_len) };
+                return if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                };
+            }
+            let n = unsafe { libc::writev(self.0, iovs.as_ptr(), count as libc::c_int) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }
+
+        #[inline]
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        static TLS_WRITE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct RustlsStream {
+        conn: rustls::ServerConnection,
+        tcp: TcpStream,
+        eof: bool,
+        close_notify_sent: bool,
+    }
+
+    impl RustlsStream {
+        pub(super) fn new(conn: rustls::ServerConnection, tcp: TcpStream) -> Self {
+            Self {
+                conn,
+                tcp,
+                eof: false,
+                close_notify_sent: false,
+            }
+        }
+
+        #[inline]
+        pub fn conn(&self) -> &rustls::ServerConnection {
+            &self.conn
+        }
+
+        #[inline]
+        pub fn get_ref(&self) -> &TcpStream {
+            &self.tcp
+        }
+
+        #[inline]
+        fn try_write_tls_once(&mut self) -> io::Result<usize> {
+            let fd = self.tcp.as_raw_fd();
+            self.tcp
+                .try_io(Interest::WRITABLE, || self.conn.write_tls(&mut FdIo(fd)))
+        }
+
+        #[inline]
+        fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            while self.conn.wants_write() {
+                match self.try_write_tls_once() {
+                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match self.tcp.poll_write_ready(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {}
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        #[inline]
+        fn read_decrypted_into(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<usize> {
+            let mut reader = self.conn.reader();
+            let avail = match reader.fill_buf() {
+                Ok(slice) => slice,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Err(e) => return Err(e),
+            };
+            if avail.is_empty() {
+                return Ok(0);
+            }
+            let take = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..take]);
+            reader.consume(take);
+            Ok(take)
+        }
+
+        pub(super) fn poll_accept(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            loop {
+                while this.conn.wants_write() {
+                    match this.poll_drain_write(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {}
+                    }
+                }
+                if !this.conn.is_handshaking() {
+                    return Poll::Ready(Ok(()));
+                }
+                if !this.conn.wants_read() {
+                    continue;
+                }
+                let fd = this.tcp.as_raw_fd();
+                match this
+                    .tcp
+                    .try_io(Interest::READABLE, || this.conn.read_tls(&mut FdIo(fd)))
+                {
+                    Ok(0) => {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    Ok(_) => {
+                        if let Err(err) = this.conn.process_new_packets() {
+                            let _ = this.try_write_tls_once();
+                            return Poll::Ready(Err(io::Error::other(err)));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match this.tcp.poll_read_ready(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {}
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        }
+    }
+
+    impl AsyncRead for RustlsStream {
+        #[inline]
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            loop {
+                match this.read_decrypted_into(buf) {
+                    Ok(n) if n > 0 => return Poll::Ready(Ok(())),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        this.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+                if this.conn.wants_write() {
+                    let _ = this.try_write_tls_once();
+                }
+                if this.eof {
+                    return Poll::Ready(Ok(()));
+                }
+                let fd = this.tcp.as_raw_fd();
+                match this
+                    .tcp
+                    .try_io(Interest::READABLE, || this.conn.read_tls(&mut FdIo(fd)))
+                {
+                    Ok(0) => {
+                        this.eof = true;
+                        match this.conn.process_new_packets() {
+                            Ok(state) if state.plaintext_bytes_to_read() > 0 => continue,
+                            Ok(_) => return Poll::Ready(Ok(())),
+                            Err(err) => return Poll::Ready(Err(io::Error::other(err))),
+                        }
+                    }
+                    Ok(_) => {
+                        if let Err(err) = this.conn.process_new_packets() {
+                            let _ = this.try_write_tls_once();
+                            return Poll::Ready(Err(io::Error::other(err)));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match this.tcp.poll_read_ready(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {}
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for RustlsStream {
+        #[inline]
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let this = self.get_mut();
+            if this.conn.wants_write() {
+                match this.poll_drain_write(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+            let n = this.conn.writer().write(buf)?;
+            while this.conn.wants_write() {
+                match this.try_write_tls_once() {
+                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        #[inline]
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.conn.wants_write() {
+                match this.poll_drain_write(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+            const MAX_COALESCE: usize = 16 * 1024;
+            let mut first: Option<&[u8]> = None;
+            let mut multi = false;
+            for slice in bufs {
+                if slice.is_empty() {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some(slice);
+                } else {
+                    multi = true;
+                    break;
+                }
+            }
+            let Some(first_slice) = first else {
+                return Poll::Ready(Ok(0));
+            };
+            let total = if !multi || first_slice.len() >= MAX_COALESCE {
+                this.conn.writer().write(first_slice)?
+            } else {
+                TLS_WRITE_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    scratch.clear();
+                    if scratch.capacity() < MAX_COALESCE {
+                        scratch.reserve(MAX_COALESCE);
+                    }
+                    for slice in bufs {
+                        if slice.is_empty() {
+                            continue;
+                        }
+                        let rem = MAX_COALESCE.saturating_sub(scratch.len());
+                        if rem == 0 {
+                            break;
+                        }
+                        let take = slice.len().min(rem);
+                        scratch.extend_from_slice(&slice[..take]);
+                    }
+                    this.conn.writer().write(&scratch)
+                })?
+            };
+            while this.conn.wants_write() {
+                match this.try_write_tls_once() {
+                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        #[inline]
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            match this.poll_drain_write(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            Pin::new(&mut this.tcp).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if !this.close_notify_sent {
+                this.close_notify_sent = true;
+                this.conn.send_close_notify();
+            }
+            match this.poll_drain_write(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            Pin::new(&mut this.tcp).poll_shutdown(cx)
+        }
+    }
+}
+
 pub(crate) enum Stream {
     Plain(TcpStream),
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     PlainUring(crate::io_uring::net::UringTcpStream),
     Tls(Box<SslStream>),
+    Rustls(Box<RustlsStream>),
 }
 
 #[inline]
@@ -869,10 +1478,18 @@ impl Stream {
                 #[allow(deprecated)]
                 let _ = stream.get_ref().set_linger(Some(std::time::Duration::ZERO));
             }
+            Self::Rustls(stream) => {
+                #[allow(deprecated)]
+                let _ = stream.get_ref().set_linger(Some(std::time::Duration::ZERO));
+            }
         }
     }
     pub fn h2(&self) -> bool {
-        matches!(self, Self::Tls(s) if s.ssl().selected_alpn_protocol() == Some(b"h2"))
+        match self {
+            Self::Tls(s) => s.ssl().selected_alpn_protocol() == Some(b"h2"),
+            Self::Rustls(s) => s.conn().alpn_protocol() == Some(b"h2"),
+            _ => false,
+        }
     }
 }
 impl AsyncRead for Stream {
@@ -886,6 +1503,7 @@ impl AsyncRead for Stream {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Rustls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -900,6 +1518,7 @@ impl AsyncWrite for Stream {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Rustls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
     fn poll_write_vectored(
@@ -911,6 +1530,7 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Rustls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
             Self::Tls(s) => {
                 let mut iter = bufs.iter().filter(|b| !b.is_empty());
                 let Some(first) = iter.next() else {
@@ -953,7 +1573,7 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => s.is_write_vectored(),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => s.is_write_vectored(),
-            Self::Tls(_) => true,
+            Self::Tls(_) | Self::Rustls(_) => true,
         }
     }
     fn poll_flush(
@@ -965,6 +1585,7 @@ impl AsyncWrite for Stream {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Rustls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
     fn poll_shutdown(
@@ -976,6 +1597,7 @@ impl AsyncWrite for Stream {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Rustls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -1663,11 +2285,11 @@ mod tests {
             b.append_extension(san).unwrap();
             b.sign(&key, openssl::hash::MessageDigest::sha256())
                 .unwrap();
-            Arc::new(crate::model::Certificate {
-                leaf: b.build(),
-                chain: Vec::new(),
+            Arc::new(crate::model::Certificate::from_parts(
+                b.build(),
+                Vec::new(),
                 key,
-            })
+            ))
         };
         acme.set_tls_alpn01("a.example.test", expired_alpn);
         let (srv_tcp_exp, cli_tcp_exp) = tcp_pair().await;
@@ -1817,16 +2439,16 @@ mod tests {
             &[],
             7,
         );
-        let pub_model = Arc::new(crate::model::Certificate {
-            leaf: pub_cert.clone(),
-            chain: vec![],
-            key: pub_key,
-        });
-        let adm_model = Arc::new(crate::model::Certificate {
-            leaf: adm_cert.clone(),
-            chain: vec![],
-            key: adm_key,
-        });
+        let pub_model = Arc::new(crate::model::Certificate::from_parts(
+            pub_cert.clone(),
+            vec![],
+            pub_key,
+        ));
+        let adm_model = Arc::new(crate::model::Certificate::from_parts(
+            adm_cert.clone(),
+            vec![],
+            adm_key,
+        ));
         let acme = crate::acme::AcmeState::new();
         // Listener A holds an ACME-issued cert for admin.example.test in the process-wide AcmeState.
         acme.set_issued("admin.example.test", adm_model);
@@ -1896,5 +2518,87 @@ mod tests {
                 "fallback host {default_name:?} must never substitute admin.example.test ACME cert"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rustls_tcp_server_acceptor_negotiates_tls13_pqc_and_coalesces_vectored_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_, _, cert) = localhost_cert();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = ListenerConfig {
+            address: addr,
+            tls: true,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: crate::tls_policy::TlsPolicy::default(),
+        };
+        let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
+        snap.certificates.push(crate::model::TlsHost {
+            listener: addr,
+            name: "localhost".into(),
+            ingress: false,
+            default: true,
+            certificate: Some(Arc::new(cert)),
+            client_auth: crate::security::mtls::Policy::default(),
+        });
+        snap.reindex();
+        let cfg = try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener)
+            .unwrap()
+            .expect("rustls server config");
+
+        let (srv_tcp, cli_tcp) = tcp_pair().await;
+        let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
+        cli_b.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        if crate::tls_policy::CryptoCapabilities::detect().openssl_pqc_ready() {
+            cli_b.set_groups_list("X25519MLKEM768:X25519").unwrap();
+        }
+        let cli_conn = cli_b.build();
+        let ssl = cli_conn.configure().unwrap().into_ssl("localhost").unwrap();
+        let mut cli = SslStream::new(ssl, cli_tcp).unwrap();
+
+        let (srv_res, cli_res) = tokio::join!(
+            async move {
+                let mut srv = accept_rustls(cfg, srv_tcp, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let ver = srv.conn().protocol_version();
+                let cipher =
+                    crate::tls_policy::rustls_cipher_label(srv.conn().negotiated_cipher_suite());
+                let group = srv
+                    .conn()
+                    .negotiated_key_exchange_group()
+                    .map(|g| crate::tls_policy::rustls_group_label(g.name()));
+                let mut req = [0u8; 16];
+                srv.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req, b"GET / HTTP/1.1\r\n");
+                let bufs = [
+                    std::io::IoSlice::new(b"HTTP/1.1 200 OK\r\n\r\n"),
+                    std::io::IoSlice::new(b"hello-rustls-tls"),
+                ];
+                let n = srv.write_vectored(&bufs).await.unwrap();
+                assert_eq!(n, 19 + 16);
+                srv.flush().await.unwrap();
+                srv.shutdown().await.unwrap();
+                (ver, cipher, group)
+            },
+            async move {
+                futures::future::poll_fn(|cx| Pin::new(&mut cli).poll_connect(cx))
+                    .await
+                    .unwrap();
+                cli.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+                cli.flush().await.unwrap();
+                let mut resp = Vec::new();
+                cli.read_to_end(&mut resp).await.unwrap();
+                resp
+            }
+        );
+        assert_eq!(srv_res.0, Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(srv_res.1, "TLS_AES_256_GCM_SHA384");
+        if crate::tls_policy::CryptoCapabilities::detect().openssl_pqc_ready() {
+            assert_eq!(srv_res.2, Some("X25519MLKEM768"));
+        }
+        assert_eq!(cli_res, b"HTTP/1.1 200 OK\r\n\r\nhello-rustls-tls");
     }
 }

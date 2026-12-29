@@ -12,6 +12,24 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// ABI-exact C `const char *` wrapper for jemalloc's `_rjem_malloc_conf`.
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+#[repr(transparent)]
+pub struct MallocConf(*const std::ffi::c_char);
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for MallocConf {}
+
+/// Bound jemalloc arena fanout and shorten dirty/muzzy page decay so multi-vCPU
+/// hosts do not retain 68+ arenas or 10s of transient connection-spike pages in PSS,
+/// while keeping a single background purge thread and default tcache coverage for
+/// hot 16 KiB streaming buffers without preempting pinned data-plane workers.
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: MallocConf = MallocConf(
+    c"narenas:8,dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true,max_background_threads:1"
+        .as_ptr(),
+);
+
 #[derive(Parser)]
 #[command(
     name = "rgnix",

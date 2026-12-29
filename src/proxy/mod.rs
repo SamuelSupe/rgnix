@@ -600,6 +600,48 @@ pub(crate) fn filter_trailer_header_values(
     })
 }
 
+/// Fast-path SNI + certificate validity + `client_auth == Off` check for `plain.rs`.
+/// Returns `Some((not_before_unix, not_after_unix))` when eligible for connection-level caching.
+#[inline]
+pub(crate) fn tls_plain_verify_host(
+    snapshot: &RuntimeSnapshot,
+    listener: SocketAddr,
+    sni: &str,
+    request_host: &str,
+    now_unix: i64,
+) -> Option<(i64, i64)> {
+    let req_tls = snapshot.indexed_tls_host(listener, request_host)?;
+    if req_tls.client_auth.mode != crate::security::mtls::Mode::Off {
+        return None;
+    }
+    let req_cert = req_tls.certificate.as_ref()?;
+    req_cert.valid_time_at(now_unix).ok()?;
+    let (nb, na) = (req_cert.not_before_unix?, req_cert.not_after_unix?);
+    if request_host == sni {
+        return Some((nb, na));
+    }
+    let sni_tls = snapshot.indexed_tls_host(listener, sni)?;
+    if std::ptr::eq(sni_tls, req_tls) {
+        return Some((nb, na));
+    }
+    if sni_tls.client_auth.mode != crate::security::mtls::Mode::Off
+        || sni_tls.client_auth.store_id != req_tls.client_auth.store_id
+    {
+        return None;
+    }
+    let sni_cert = sni_tls.certificate.as_ref()?;
+    if Arc::ptr_eq(sni_cert, req_cert) {
+        return Some((nb, na));
+    }
+    match (
+        sni_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
+        req_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
+    ) {
+        (Ok(a), Ok(b)) if a.as_ref() == b.as_ref() => Some((nb, na)),
+        _ => None,
+    }
+}
+
 /// Verifies RFC 9110 §15.5.21 / RFC 9113 §9.1.1 SNI-to-Host binding on TLS listeners.
 /// Returns `false` (421 Misdirected Request) when the request host selects a withdrawn/expired
 /// certificate, a different TLS certificate than the negotiated SNI, or (when

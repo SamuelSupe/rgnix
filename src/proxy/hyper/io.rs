@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -18,6 +18,8 @@ use tokio::{
 
 static COARSE_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
 static COARSE_OFFSET_MS: AtomicU64 = AtomicU64::new(0);
+static COARSE_UNIX_SECS: AtomicI64 = AtomicI64::new(0);
+static COARSE_UNIX_MILLIS: AtomicU64 = AtomicU64::new(0);
 static COARSE_TICKER: OnceLock<()> = OnceLock::new();
 static COARSE_TICKER_ALIVE: AtomicBool = AtomicBool::new(false);
 
@@ -27,23 +29,32 @@ fn init_coarse_clock() -> std::time::Instant {
     COARSE_TICKER.get_or_init(|| {
         let publish_date = || {
             if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-                hyper::ext::set_coarse_unix_secs(d.as_secs());
+                let secs = d.as_secs();
+                let millis = d.as_millis().min(u64::MAX as u128) as u64;
+                hyper::ext::set_coarse_unix_secs(secs);
+                COARSE_UNIX_SECS.store(secs as i64, Ordering::Relaxed);
+                COARSE_UNIX_MILLIS.store(millis, Ordering::Relaxed);
             }
         };
         match std::thread::Builder::new()
             .name("rgnix-clock".into())
             .spawn(move || {
                 let mut tick = 0u32;
+                let mut last_ms = 0u64;
                 loop {
                     std::thread::sleep(Duration::from_millis(2));
                     let ms = std::time::Instant::now()
                         .saturating_duration_since(origin)
                         .as_millis()
                         .min(u64::MAX as u128) as u64;
+                    let delta = ms.saturating_sub(last_ms);
+                    last_ms = ms;
                     COARSE_OFFSET_MS.store(ms, Ordering::Relaxed);
                     tick = tick.wrapping_add(1);
                     if (tick & 15) == 0 {
                         publish_date();
+                    } else if delta > 0 {
+                        COARSE_UNIX_MILLIS.fetch_add(delta, Ordering::Relaxed);
                     }
                 }
             }) {
@@ -58,6 +69,34 @@ fn init_coarse_clock() -> std::time::Instant {
         }
     });
     origin
+}
+
+#[inline]
+pub(crate) fn coarse_unix_secs() -> i64 {
+    if COARSE_ORIGIN.get().is_none() {
+        init_coarse_clock();
+    }
+    if COARSE_TICKER_ALIVE.load(Ordering::Acquire) {
+        COARSE_UNIX_SECS.load(Ordering::Relaxed)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+}
+
+#[inline]
+pub(crate) fn coarse_unix_millis() -> u64 {
+    if COARSE_ORIGIN.get().is_none() {
+        init_coarse_clock();
+    }
+    if COARSE_TICKER_ALIVE.load(Ordering::Acquire) {
+        COARSE_UNIX_MILLIS.load(Ordering::Relaxed)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+    }
 }
 
 #[inline]
@@ -224,6 +263,24 @@ pub(super) fn io_failure_error_type(code: u8) -> crate::error::ErrorType {
     }
 }
 
+/// Lazily allocated HTTP/2 frame-monitoring counters so pure HTTP/1.1 connections
+/// avoid 3 heap `Arc` allocations per accepted socket.
+pub(crate) struct H2Shared {
+    pub header_block: Arc<AtomicBool>,
+    pub non_header_seen: Arc<AtomicBool>,
+    pub stream_activity: Arc<AtomicU64>,
+}
+
+impl Default for H2Shared {
+    fn default() -> Self {
+        Self {
+            header_block: Arc::new(AtomicBool::new(false)),
+            non_header_seen: Arc::new(AtomicBool::new(false)),
+            stream_activity: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
 pub(crate) struct Connection {
     pub admission: Option<Arc<super::admission::Lease>>,
     pub tls: bool,
@@ -231,6 +288,9 @@ pub(crate) struct Connection {
     pub tls_protocol: Option<&'static str>,
     pub tls_cipher: Option<&'static str>,
     pub tls_group: Option<&'static str>,
+    pub tls_fast_seq: AtomicU64,
+    pub tls_fast_not_before: AtomicI64,
+    pub tls_fast_not_after: AtomicI64,
     pub proxy_address: Option<std::net::SocketAddr>,
     pub client_certificate: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub informational: Option<hyper::ext::SendInformational>,
@@ -239,15 +299,13 @@ pub(crate) struct Connection {
     has_pending: AtomicBool,
     delivery_active: AtomicBool,
     pub failure: Arc<AtomicU8>,
-    pub h2_header_block: Arc<AtomicBool>,
-    pub h2_non_header_seen: Arc<AtomicBool>,
+    h2: OnceLock<H2Shared>,
     pub read_timeout_ms: AtomicU64,
     pub write_timeout_ms: AtomicU64,
     pub multiplexed: AtomicBool,
     pub request_active: AtomicBool,
     read_waiting: AtomicBool,
     active_streams: AtomicUsize,
-    pub stream_activity: Arc<AtomicU64>,
     read_waker: futures::task::AtomicWaker,
 }
 #[derive(Default)]
@@ -265,6 +323,9 @@ impl Default for Connection {
             tls_protocol: None,
             tls_cipher: None,
             tls_group: None,
+            tls_fast_seq: AtomicU64::new(0),
+            tls_fast_not_before: AtomicI64::new(0),
+            tls_fast_not_after: AtomicI64::new(0),
             proxy_address: None,
             client_certificate: None,
             informational: None,
@@ -273,15 +334,13 @@ impl Default for Connection {
             has_pending: AtomicBool::new(false),
             delivery_active: AtomicBool::new(false),
             failure: Arc::new(AtomicU8::new(0)),
-            h2_header_block: Arc::new(AtomicBool::new(false)),
-            h2_non_header_seen: Arc::new(AtomicBool::new(false)),
+            h2: OnceLock::new(),
             read_timeout_ms: AtomicU64::new(60_000),
             write_timeout_ms: AtomicU64::new(60_000),
             multiplexed: AtomicBool::new(false),
             request_active: AtomicBool::new(false),
             read_waiting: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
-            stream_activity: Arc::new(AtomicU64::new(0)),
             read_waker: futures::task::AtomicWaker::new(),
         }
     }
@@ -316,15 +375,45 @@ impl Connection {
         }
     }
 
+    #[inline]
+    pub(crate) fn h2_shared(&self) -> &H2Shared {
+        self.h2.get_or_init(H2Shared::default)
+    }
+
+    #[inline]
+    fn stream_activity_load(&self) -> u64 {
+        self.h2
+            .get()
+            .map_or(0, |h2| h2.stream_activity.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn h2_header_block_load(&self) -> bool {
+        self.h2
+            .get()
+            .is_some_and(|h2| h2.header_block.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn h2_non_header_seen_load(&self) -> bool {
+        self.h2
+            .get()
+            .is_some_and(|h2| h2.non_header_seen.load(Ordering::Relaxed))
+    }
+
     pub fn start_stream(&self) {
         self.multiplexed.store(true, Ordering::Relaxed);
         self.active_streams.fetch_add(1, Ordering::Relaxed);
-        self.stream_activity.fetch_add(1, Ordering::Release);
+        self.h2_shared()
+            .stream_activity
+            .fetch_add(1, Ordering::Release);
         self.read_waker.wake();
     }
     pub fn add_stream(&self) {
         self.active_streams.fetch_add(1, Ordering::Relaxed);
-        self.stream_activity.fetch_add(1, Ordering::Release);
+        self.h2_shared()
+            .stream_activity
+            .fetch_add(1, Ordering::Release);
         self.read_waker.wake();
     }
     pub fn finish_stream(&self, keepalive: Duration) {
@@ -333,7 +422,9 @@ impl Connection {
             Ordering::Relaxed,
         );
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
-        self.stream_activity.fetch_add(1, Ordering::Release);
+        self.h2_shared()
+            .stream_activity
+            .fetch_add(1, Ordering::Release);
         self.read_waker.wake();
     }
     pub fn set_tunnel(&self, task: tokio::task::JoinHandle<()>) {
@@ -635,8 +726,118 @@ impl Deadline {
     }
 }
 
+enum TrackedStream {
+    Direct(super::tls::Stream),
+    H2(Box<super::h2_headers::HeaderIo<super::tls::Stream>>),
+}
+
+impl TrackedStream {
+    #[inline]
+    fn inner(&self) -> &super::tls::Stream {
+        match self {
+            Self::Direct(s) => s,
+            Self::H2(h) => &h.inner,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    #[inline]
+    fn inner_mut(&mut self) -> &mut super::tls::Stream {
+        match self {
+            Self::Direct(s) => s,
+            Self::H2(h) => &mut h.inner,
+        }
+    }
+
+    #[inline]
+    fn is_h2(&self) -> bool {
+        matches!(self, Self::H2(h) if h.is_h2())
+    }
+
+    #[inline]
+    fn in_header_block(&self) -> bool {
+        matches!(self, Self::H2(h) if h.in_header_block())
+    }
+
+    #[inline]
+    fn take_completed_header_block(&mut self) -> bool {
+        match self {
+            Self::Direct(_) => false,
+            Self::H2(h) => h.take_completed_header_block(),
+        }
+    }
+
+    #[inline]
+    fn is_disabled(&self) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::H2(h) => h.is_disabled(),
+        }
+    }
+}
+
+impl AsyncRead for TrackedStream {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(s) => Pin::new(s).poll_read(cx, buf),
+            Self::H2(h) => Pin::new(h.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TrackedStream {
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Direct(s) => s.is_write_vectored(),
+            Self::H2(h) => h.is_write_vectored(),
+        }
+    }
+    #[inline]
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Direct(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::H2(h) => Pin::new(h.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Direct(s) => Pin::new(s).poll_write(cx, buf),
+            Self::H2(h) => Pin::new(h.as_mut()).poll_write(cx, buf),
+        }
+    }
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(s) => Pin::new(s).poll_flush(cx),
+            Self::H2(h) => Pin::new(h.as_mut()).poll_flush(cx),
+        }
+    }
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct(s) => Pin::new(s).poll_shutdown(cx),
+            Self::H2(h) => Pin::new(h.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 pub(super) struct TrackedIo {
-    stream: super::h2_headers::HeaderIo<super::tls::Stream>,
+    stream: TrackedStream,
     state: Arc<Connection>,
     read: Deadline,
     write: Deadline,
@@ -651,10 +852,18 @@ impl TrackedIo {
         h2_inspect: bool,
     ) -> Self {
         let h2_only = stream.h2();
-        let seen_stream_activity = state.stream_activity.load(Ordering::Acquire);
-        let failure = h2_inspect.then(|| state.failure.clone());
+        let seen_stream_activity = state.stream_activity_load();
+        let stream = if h2_inspect {
+            TrackedStream::H2(Box::new(super::h2_headers::HeaderIo::new(
+                stream,
+                header_timeout,
+                Some(state.failure.clone()),
+            )))
+        } else {
+            TrackedStream::Direct(stream)
+        };
         Self {
-            stream: super::h2_headers::HeaderIo::new(stream, header_timeout, failure),
+            stream,
             state,
             read: Deadline::default(),
             write: Deadline::default(),
@@ -700,7 +909,7 @@ impl AsyncRead for TrackedIo {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.state.check_delivery(cx)?;
-        let activity = self.state.stream_activity.load(Ordering::Acquire);
+        let activity = self.state.stream_activity_load();
         if activity != self.seen_stream_activity {
             self.seen_stream_activity = activity;
             self.read.clear();
@@ -720,10 +929,7 @@ impl AsyncRead for TrackedIo {
                     self.read.clear();
                     return Poll::Pending;
                 }
-                if is_h2
-                    && (self.stream.in_header_block()
-                        || self.state.h2_header_block.load(Ordering::Relaxed))
-                {
+                if is_h2 && (self.stream.in_header_block() || self.state.h2_header_block_load()) {
                     // HeaderIo enforces client_header_timeout on in-progress HEADERS/CONTINUATION.
                     return Poll::Pending;
                 }
@@ -746,14 +952,13 @@ impl AsyncRead for TrackedIo {
                     let completed_headers = self.stream.take_completed_header_block();
                     if self.state.active_streams.load(Ordering::Relaxed) > 0
                         || completed_headers
-                        || self.state.h2_header_block.load(Ordering::Relaxed)
+                        || self.state.h2_header_block_load()
                     {
                         self.read.clear();
                     } else if matches!(ready, Poll::Ready(Ok(())))
                         && buf.filled().len() > before
                         && !self.stream.in_header_block()
-                        && (!self.stream.is_disabled()
-                            || self.state.h2_non_header_seen.load(Ordering::Relaxed))
+                        && (!self.stream.is_disabled() || self.state.h2_non_header_seen_load())
                     {
                         // Drive H2 idle/header expiry from application stream activity rather
                         // than raw TCP control/PING reads, and expire even under PING floods.
@@ -816,7 +1021,7 @@ impl AsyncWrite for TrackedIo {
 impl Drop for TrackedIo {
     fn drop(&mut self) {
         if self.state.failure.load(Ordering::Relaxed) == DELIVERY_TIMEOUT {
-            self.stream.inner.reset_on_drop();
+            self.stream.inner().reset_on_drop();
         }
         self.state.closed();
     }
@@ -870,13 +1075,13 @@ impl hyper::rt::Write for TrackedIo {
         use std::os::fd::AsRawFd;
         self.state.check_delivery(cx)?;
         #[cfg(feature = "io-uring")]
-        if matches!(self.stream.inner, super::tls::Stream::PlainUring(_)) {
+        if matches!(self.stream.inner(), super::tls::Stream::PlainUring(_)) {
             let mut off: libc::off_t = offset
                 .try_into()
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             loop {
                 let flush_or_poll = {
-                    let super::tls::Stream::PlainUring(socket) = &mut self.stream.inner else {
+                    let super::tls::Stream::PlainUring(socket) = self.stream.inner_mut() else {
                         unreachable!()
                     };
                     socket.poll_flush_inflight(cx)
@@ -887,7 +1092,7 @@ impl hyper::rt::Write for TrackedIo {
                     Poll::Ready(Ok(())) => {}
                 }
                 let sock_fd = {
-                    let super::tls::Stream::PlainUring(socket) = &self.stream.inner else {
+                    let super::tls::Stream::PlainUring(socket) = self.stream.inner() else {
                         unreachable!()
                     };
                     socket.as_raw_fd()
@@ -904,7 +1109,7 @@ impl hyper::rt::Write for TrackedIo {
                 }
                 if err.kind() == io::ErrorKind::WouldBlock {
                     let wait = {
-                        let super::tls::Stream::PlainUring(socket) = &mut self.stream.inner else {
+                        let super::tls::Stream::PlainUring(socket) = self.stream.inner_mut() else {
                             unreachable!()
                         };
                         socket.poll_write_ready(cx)
@@ -920,7 +1125,7 @@ impl hyper::rt::Write for TrackedIo {
         }
         loop {
             let ready = {
-                let super::tls::Stream::Plain(socket) = &self.stream.inner else {
+                let super::tls::Stream::Plain(socket) = self.stream.inner() else {
                     return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
                 };
                 socket.poll_write_ready(cx)
@@ -931,7 +1136,7 @@ impl hyper::rt::Write for TrackedIo {
                 Poll::Ready(Ok(())) => {}
             }
             let result = {
-                let super::tls::Stream::Plain(socket) = &self.stream.inner else {
+                let super::tls::Stream::Plain(socket) = self.stream.inner() else {
                     return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
                 };
                 socket.try_io(tokio::io::Interest::WRITABLE, || {

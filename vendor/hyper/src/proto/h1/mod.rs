@@ -34,6 +34,14 @@ pub(crate) trait Http1Transaction {
     const LOG: &'static str;
     fn parse(bytes: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<Self::Incoming>;
     fn encode(enc: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder>;
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    fn encode_pre_encoded(
+        _enc: Encode<'_, Self::Outgoing>,
+        _pre: &crate::ext::PreEncodedHead,
+        _dst: &mut Vec<u8>,
+    ) -> Option<crate::Result<Encoder>> {
+        None
+    }
 
     fn on_error(err: &crate::Error) -> Option<MessageHead<Self::Outgoing>>;
 

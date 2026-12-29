@@ -108,15 +108,11 @@ pub(crate) fn serve_h1(
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
     }
-    if let Some(selected) = super::plain::select(
-        listener,
-        &request,
-        connection.tls,
-        connection.sni.as_deref(),
-    ) && let Some(permit_shard) = listener
-        .shared
-        .requests
-        .try_acquire_worker_shard(listener.worker)
+    if let Some(selected) = super::plain::select(listener, &request, peer, connection)
+        && let Some(permit_shard) = listener
+            .shared
+            .requests
+            .try_acquire_worker_shard(listener.worker)
     {
         return super::plain::serve_h1(listener, request, peer, connection, selected, permit_shard);
     }
@@ -159,15 +155,11 @@ pub(crate) async fn serve(
     ) {
         connection.request_active.store(true, Ordering::Relaxed);
     }
-    if let Some(selected) = super::plain::select(
-        listener,
-        &request,
-        connection.tls,
-        connection.sni.as_deref(),
-    ) && let Some(permit_shard) = listener
-        .shared
-        .requests
-        .try_acquire_worker_shard(listener.worker)
+    if let Some(selected) = super::plain::select(listener, &request, peer, &connection)
+        && let Some(permit_shard) = listener
+            .shared
+            .requests
+            .try_acquire_worker_shard(listener.worker)
     {
         return Ok(super::plain::serve(
             listener,

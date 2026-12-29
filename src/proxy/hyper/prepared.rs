@@ -19,12 +19,14 @@ use std::{
 pub(crate) struct Prepared {
     zones: HashMap<std::path::PathBuf, (Arc<crate::cache::Zone>, crate::cache::ZoneConfig)>,
     pub(super) all_zones: Box<[Arc<crate::cache::Zone>]>,
-    pub acceptors: HashMap<SocketAddr, openssl::ssl::SslAcceptor>,
+    pub acceptors: HashMap<SocketAddr, super::tls::ServerAcceptor>,
     #[cfg(feature = "http3")]
     pub quic: HashMap<SocketAddr, quinn::ServerConfig>,
     #[cfg(feature = "http3")]
     pub http3_all: bool,
     pub has_plain: bool,
+    pub(super) has_defense: bool,
+    pub(super) cache_id: u64,
     pub slash_redirects: bool,
     pub(super) slash_redirect_paths: std::collections::HashSet<String>,
     pub pool_size: usize,
@@ -39,7 +41,6 @@ pub(crate) struct Prepared {
     pub(super) routes: Vec<PreparedRoute>,
     clients: HashMap<ClientKey, Arc<Clients>>,
     tls_keys: HashMap<SocketAddr, [u8; 32]>,
-    worker_caches: Vec<std::sync::Mutex<super::plain::WorkerCache>>,
 }
 
 pub(super) struct PreparedRoute {
@@ -53,6 +54,7 @@ pub(super) struct PreparedRoute {
     pub plain_blocked_trailers: Arc<Vec<HeaderName>>,
     pub full_blocked_trailers: Arc<Vec<HeaderName>>,
     pub cors: Option<crate::cors::CompiledCors>,
+    pub defense_metrics: Option<crate::telemetry::DefenseRouteMetrics>,
     // Dynamic templates retain the complete original view; fixed routes capture
     // only fields read by policy and completion, before outbound header edits.
     pub original_headers: Option<Vec<HeaderName>>,
@@ -431,7 +433,7 @@ impl Prepared {
                     .request_headers
                     .iter()
                     .map(|(name, value)| Ok((name.parse()?, Value::new(value)?)))
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let mut plain_blocked: Vec<HeaderName> = request_headers
                     .iter()
                     .map(|(name, _)| name.clone())
@@ -489,7 +491,7 @@ impl Prepared {
                             header.always,
                         ))
                     })
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let backend = match &route.action {
                     Action::Proxy { backend, .. } => Some(
                         backends
@@ -508,6 +510,7 @@ impl Prepared {
                     },
                     &targets,
                     cache.as_ref(),
+                    &response_headers,
                     workers,
                 )?;
                 let fast_scripts: Box<[Arc<crate::script::fast::FastRequestPlan>]> = route
@@ -527,6 +530,18 @@ impl Prepared {
                     .as_ref()
                     .map(crate::cors::CorsPolicy::compile)
                     .transpose()?;
+                let defense_metrics =
+                    settings
+                        .defense
+                        .as_deref()
+                        .filter(|d| d.is_active())
+                        .map(|d| {
+                            crate::telemetry::DefenseRouteMetrics::new(
+                                telemetry,
+                                &route.id,
+                                d.policy.mode,
+                            )
+                        });
                 routes.push(PreparedRoute {
                     cache,
                     route: route.clone(),
@@ -538,6 +553,7 @@ impl Prepared {
                     plain_blocked_trailers,
                     full_blocked_trailers,
                     cors,
+                    defense_metrics,
                     original_headers,
                 });
             }
@@ -579,7 +595,7 @@ impl Prepared {
             let prior = previous.filter(|p| p.tls_keys.get(&listener.address) == Some(&key));
             let acceptor = match prior.and_then(|p| p.acceptors.get(&listener.address)) {
                 Some(acceptor) => acceptor.clone(),
-                None => super::tls::acceptor(
+                None => super::tls::server_acceptor(
                     certificates.clone(),
                     listener,
                     snapshot.acme_state.clone(),
@@ -617,6 +633,9 @@ impl Prepared {
             })
             .collect();
         let slash_redirects = !slash_redirect_paths.is_empty();
+        static NEXT_PREPARED_CACHE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let cache_id = NEXT_PREPARED_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             zones,
             all_zones,
@@ -626,6 +645,8 @@ impl Prepared {
             #[cfg(feature = "http3")]
             http3_all,
             has_plain: routes.iter().any(|r| r.plain.is_some()),
+            has_defense: routes.iter().any(|r| r.defense_metrics.is_some()),
+            cache_id,
             slash_redirects,
             slash_redirect_paths,
             pool_size,
@@ -637,17 +658,7 @@ impl Prepared {
             worker_siblings,
             clients,
             tls_keys,
-            worker_caches: (0..workers.max(1))
-                .map(|_| std::sync::Mutex::new(super::plain::WorkerCache::default()))
-                .collect(),
         })
-    }
-
-    pub(super) fn worker_cache(
-        &self,
-        worker: usize,
-    ) -> &std::sync::Mutex<super::plain::WorkerCache> {
-        &self.worker_caches[worker_slot(self.worker_caches.len(), worker)]
     }
 
     pub(in crate::proxy) fn backend_metrics(
@@ -726,6 +737,7 @@ fn original_headers(route: &Route, backend: Option<&PreparedBackend>) -> Option<
         || route.rollout.is_some()
         || settings.gateway.is_some()
         || settings.experiment.declarative.is_some()
+        || settings.defense.as_ref().is_some_and(|d| d.is_active())
         || settings.security.jwt.is_some()
         || settings.security.external.is_some()
         || settings.compression.gzip > 0

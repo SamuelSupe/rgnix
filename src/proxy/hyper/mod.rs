@@ -451,19 +451,121 @@ impl BackgroundService for Listener {
                                         log::error!("Hyper TLS listener received non-tokio stream");
                                         return;
                                     };
-                                    match tls::accept(acceptor, stream, tls::handshake_timeout(header_timeout)).await {
-                                        Ok(stream) => {
-                                            let ssl = stream.ssl();
-                                            let sni = ssl
-                                                .servername(openssl::ssl::NameType::HOST_NAME)
-                                                .unwrap_or("");
+                                    let hs_timeout = tls::handshake_timeout(header_timeout);
+                                    let accepted = match acceptor {
+                                        tls::ServerAcceptor::OpenSsl(acc) => {
+                                            let active = listener
+                                                .shared
+                                                .telemetry
+                                                .traffic
+                                                .hyper_connections
+                                                .get()
+                                                .max(0) as usize;
+                                            tls::accept_with_release_buffers(
+                                                acc,
+                                                stream,
+                                                hs_timeout,
+                                                tls::should_release_buffers(active),
+                                            )
+                                            .await
+                                            .map(|s| {
+                                                let ssl = s.ssl();
+                                                let sni = ssl
+                                                    .servername(openssl::ssl::NameType::HOST_NAME)
+                                                    .unwrap_or("")
+                                                    .to_owned();
+                                                let client_cert =
+                                                    crate::security::mtls::peer(ssl);
+                                                let ver =
+                                                    crate::tls_policy::openssl_version_label(ssl);
+                                                let ver_short =
+                                                    crate::tls_policy::openssl_version_short(ssl);
+                                                let cipher =
+                                                    crate::tls_policy::openssl_cipher_label(ssl);
+                                                let group =
+                                                    crate::tls_policy::openssl_negotiated_group(ssl);
+                                                let proto = if ssl.selected_alpn_protocol()
+                                                    == Some(b"h2")
+                                                {
+                                                    "h2"
+                                                } else {
+                                                    "h1"
+                                                };
+                                                (
+                                                    tls::Stream::Tls(Box::new(s)),
+                                                    sni,
+                                                    client_cert,
+                                                    ver,
+                                                    ver_short,
+                                                    cipher,
+                                                    group,
+                                                    proto,
+                                                )
+                                            })
+                                        }
+                                        tls::ServerAcceptor::Rustls(cfg) => {
+                                            tls::accept_rustls(cfg.clone(), stream, hs_timeout)
+                                                .await
+                                                .map(|s| {
+                                                    let c = s.conn();
+                                                    let sni =
+                                                        c.server_name().unwrap_or("").to_owned();
+                                                    let ver =
+                                                        crate::tls_policy::rustls_version_label(
+                                                            c.protocol_version(),
+                                                        );
+                                                    let ver_short =
+                                                        crate::tls_policy::rustls_version_short(
+                                                            c.protocol_version(),
+                                                        );
+                                                    let cipher =
+                                                        crate::tls_policy::rustls_cipher_label(
+                                                            c.negotiated_cipher_suite(),
+                                                        );
+                                                    let group = c
+                                                        .negotiated_key_exchange_group()
+                                                        .map(|g| {
+                                                            crate::tls_policy::rustls_group_label(
+                                                                g.name(),
+                                                            )
+                                                        });
+                                                    let proto =
+                                                        if c.alpn_protocol() == Some(b"h2") {
+                                                            "h2"
+                                                        } else {
+                                                            "h1"
+                                                        };
+                                                    (
+                                                        tls::Stream::Rustls(Box::new(s)),
+                                                        sni,
+                                                        None,
+                                                        ver,
+                                                        ver_short,
+                                                        cipher,
+                                                        group,
+                                                        proto,
+                                                    )
+                                                })
+                                        }
+                                    };
+                                    match accepted {
+                                        Ok((
+                                            tls_stream,
+                                            sni,
+                                            client_cert,
+                                            tls_protocol,
+                                            ver_short,
+                                            tls_cipher,
+                                            tls_group,
+                                            proto,
+                                        )) => {
                                             state.sni = Some(
-                                                crate::certificates::normalize_sni(sni)
+                                                crate::certificates::normalize_sni(&sni)
                                                     .into_owned(),
                                             );
                                             let live = listener.shared.snapshot.load();
                                             let cert_ok = live
-                                                .indexed_tls_host(listener.address, sni)
+                                                .indexed_tls_host(listener.address, &sni)
                                                 .and_then(|h| h.certificate.as_ref())
                                                 .is_some_and(|c| c.valid_time().is_ok());
                                             if !cert_ok {
@@ -471,22 +573,17 @@ impl BackgroundService for Listener {
                                                 log::debug!("Hyper TLS certificate expired or withdrawn on active snapshot");
                                                 return;
                                             }
-                                            state.client_certificate = crate::security::mtls::peer(ssl);
-                                            state.tls_protocol = Some(crate::tls_policy::openssl_version_label(ssl));
-                                            state.tls_cipher = Some(crate::tls_policy::openssl_cipher_label(ssl));
-                                            state.tls_group = crate::tls_policy::openssl_negotiated_group(ssl);
-                                            let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
-                                                "h2"
-                                            } else {
-                                                "h1"
-                                            };
+                                            state.client_certificate = client_cert;
+                                            state.tls_protocol = Some(tls_protocol);
+                                            state.tls_cipher = Some(tls_cipher);
+                                            state.tls_group = tls_group;
                                             listener.shared.telemetry.record_tls_handshake(
                                                 "downstream",
                                                 proto,
-                                                crate::tls_policy::openssl_version_short(ssl),
+                                                ver_short,
                                                 state.tls_group,
                                             );
-                                            tls::Stream::Tls(Box::new(stream))
+                                            tls_stream
                                         }
                                         Err(error) => {
                                             listener.shared.telemetry.traffic.hyper_handshake_errors.inc();

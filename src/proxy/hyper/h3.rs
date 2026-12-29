@@ -928,11 +928,7 @@ async fn h3_build_times_out_under_uni_stream_starvation_and_releases_handshake_s
     let cert_der = rustls::pki_types::CertificateDer::from(cert.to_der()?);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der)?;
-    let model_cert = model::Certificate {
-        leaf: cert,
-        chain: vec![],
-        key,
-    };
+    let model_cert = model::Certificate::from_parts(cert, vec![], key);
     let addr: std::net::SocketAddr = "127.0.0.1:443".parse()?;
     let listener_cfg = model::Listener {
         address: addr,

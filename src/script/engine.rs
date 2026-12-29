@@ -59,7 +59,8 @@ fn register_epoch_engine(engine: &Arc<Engine>) {
 pub struct Compiler {
     pub(crate) changed: tokio::sync::Notify,
     pub(crate) generation: std::sync::atomic::AtomicU64,
-    engine: Arc<Engine>,
+    pool_capacity: Option<u32>,
+    engine: OnceLock<Arc<Engine>>,
     cache: Mutex<HashMap<[u8; 32], Cached>>,
     build_lock: Mutex<()>,
     queue: OnceLock<Arc<queue::Queue>>,
@@ -152,6 +153,20 @@ impl Compiler {
         Self::with_pool(Some(max_plugin_instances as u32 + 3))
     }
     fn with_pool(capacity: Option<u32>) -> Result<Self> {
+        Ok(Self {
+            changed: tokio::sync::Notify::new(),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            pool_capacity: capacity,
+            engine: OnceLock::new(),
+            cache: Mutex::new(HashMap::new()),
+            build_lock: Mutex::new(()),
+            queue: OnceLock::new(),
+            warm: Mutex::new(VecDeque::new()),
+            reusable: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn init_engine(capacity: Option<u32>) -> Result<Arc<Engine>> {
         let mut config = Config::new();
         config
             .strategy(Strategy::Cranelift)
@@ -176,16 +191,18 @@ impl Compiler {
         }
         let engine = Arc::new(Engine::new(&config)?);
         register_epoch_engine(&engine);
-        Ok(Self {
-            changed: tokio::sync::Notify::new(),
-            generation: std::sync::atomic::AtomicU64::new(0),
-            engine,
-            cache: Mutex::new(HashMap::new()),
-            build_lock: Mutex::new(()),
-            queue: OnceLock::new(),
-            warm: Mutex::new(VecDeque::new()),
-            reusable: Arc::new(Mutex::new(Vec::new())),
-        })
+        Ok(engine)
+    }
+
+    /// Lazily initializes the Wasmtime engine and pooling allocator on first actual
+    /// plugin compilation so script-free deployments pay zero Wasmtime memory or thread cost.
+    fn engine(&self) -> Result<&Arc<Engine>> {
+        if let Some(engine) = self.engine.get() {
+            return Ok(engine);
+        }
+        let built = Self::init_engine(self.pool_capacity)?;
+        let _ = self.engine.set(built);
+        Ok(self.engine.get().expect("wasmtime engine initialized"))
     }
     pub fn load(&self, path: &Path) -> Result<Arc<CompiledScript>> {
         let bytes = read_input(path, 2 * 1024 * 1024)?;
@@ -417,7 +434,8 @@ impl Compiler {
                     && inspection.exported_mutable_globals.is_empty()
             }
         };
-        let module = Module::from_binary(&self.engine, &compiled_binary)?;
+        let engine = self.engine()?;
+        let module = Module::from_binary(engine, &compiled_binary)?;
         for import in module.imports() {
             match abi {
                 PluginAbi::V1 => {
@@ -447,13 +465,13 @@ impl Compiler {
             PluginAbi::V2 => module.imports().len() > 0,
         };
         let linker = match abi {
-            PluginAbi::V1 => make_linker(&self.engine)?,
-            PluginAbi::V2 => v2::make_linker(&self.engine)?,
+            PluginAbi::V1 => make_linker(engine)?,
+            PluginAbi::V2 => v2::make_linker(engine)?,
         };
         let instance_pre = linker.instantiate_pre(&module)?;
         let reuse_template = if can_try_reuse {
             let dummy_host = Host::new_empty(constants.clone().unwrap_or_default(), abi);
-            let mut probe_store = Store::new(&self.engine, dummy_host);
+            let mut probe_store = Store::new(engine, dummy_host);
             probe_store.limiter(|h| &mut h.limits);
             probe_store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
             probe_store.set_fuel(match abi {
@@ -543,7 +561,7 @@ impl Compiler {
             has_response_hook,
             uses_backend_health,
             fast_request,
-            engine: self.engine.clone(),
+            engine: engine.clone(),
             instance_pre,
             constants: constants.unwrap_or_default(),
             requires_memory,

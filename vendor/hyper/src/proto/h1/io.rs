@@ -14,6 +14,11 @@ use crate::common::buf::BufList;
 /// The initial buffer size allocated before trying to read from IO.
 pub(crate) const INIT_BUFFER_SIZE: usize = 8192;
 
+/// Initial capacity for the per-connection HTTP/1 response/request header write buffer.
+/// 2 KiB is an exact allocator size class that fits typical headers + 1 KiB bodies via
+/// `flatten_small` without reallocation while saving 6 KiB per idle/active connection.
+const INIT_WRITE_HEADERS_CAPACITY: usize = 2048;
+
 /// The minimum value that can be set to max buffer size.
 pub(crate) const MINIMUM_MAX_BUFFER_SIZE: usize = INIT_BUFFER_SIZE;
 
@@ -124,6 +129,25 @@ where
     #[cfg(feature = "rgnix-extensions")]
     pub(crate) fn set_read_idle(&mut self, cx: &mut Context<'_>, idle: bool) {
         Pin::new(&mut self.io).set_read_idle(cx, idle);
+    }
+
+    #[cfg(feature = "rgnix-extensions")]
+    pub(crate) fn shrink_idle_buffers(&mut self, read_cap_limit: usize) {
+        if self.read_buf.is_empty() && self.read_buf.capacity() > read_cap_limit {
+            self.read_buf = BytesMut::new();
+            if let ReadStrategy::Adaptive {
+                decrease_now, next, ..
+            } = &mut self.read_buf_strategy
+            {
+                *decrease_now = false;
+                *next = INIT_BUFFER_SIZE;
+            }
+        }
+        if self.write_buf.remaining() == 0
+            && self.write_buf.headers.bytes.capacity() > INIT_WRITE_HEADERS_CAPACITY * 2
+        {
+            self.write_buf.headers = Cursor::new(Vec::with_capacity(INIT_WRITE_HEADERS_CAPACITY));
+        }
     }
 
     #[cfg(test)]
@@ -639,7 +663,7 @@ pub(super) struct WriteBuf<B> {
 impl<B: Buf> WriteBuf<B> {
     fn new(strategy: WriteStrategy) -> WriteBuf<B> {
         WriteBuf {
-            headers: Cursor::new(Vec::with_capacity(INIT_BUFFER_SIZE)),
+            headers: Cursor::new(Vec::with_capacity(INIT_WRITE_HEADERS_CAPACITY)),
             max_buf_size: DEFAULT_MAX_BUFFER_SIZE,
             queue: BufList::new(),
             strategy,
@@ -1073,7 +1097,10 @@ mod tests {
 
         assert_eq!(write_buf.chunk(), b", ");
         assert_eq!(write_buf.headers.pos, 11);
-        assert_eq!(write_buf.headers.bytes.capacity(), INIT_BUFFER_SIZE);
+        assert_eq!(
+            write_buf.headers.bytes.capacity(),
+            INIT_WRITE_HEADERS_CAPACITY
+        );
 
         // there's still room in the headers buffer, so just push on the end
         write_buf.buffer(b("it's hyper!"));

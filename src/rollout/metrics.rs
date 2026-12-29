@@ -682,7 +682,7 @@ impl Poller {
         let names: Vec<_> = state.metrics.gates.keys().cloned().collect();
         let mut checks = stream::iter(names.into_iter().map(|name| {
             let state = state.clone();
-            let client = self.0.auth_client.clone();
+            let client = self.0.auth_client().clone();
             async move {
                 let passed = state.metrics.evaluate(&name, &client).await;
                 (name, passed, Instant::now())

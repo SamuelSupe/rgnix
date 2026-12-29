@@ -129,6 +129,10 @@ where
         self.dispatch.response.take()
     }
 
+    pub(crate) fn shrink_idle_buffers(&mut self, read_cap_limit: usize) {
+        self.conn.shrink_idle_buffers(read_cap_limit);
+    }
+
     pub(crate) fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Dispatched>>
     where
         B::Data: Send,

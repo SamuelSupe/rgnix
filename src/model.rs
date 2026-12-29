@@ -1610,6 +1610,8 @@ pub struct Certificate {
     pub leaf: openssl::x509::X509,
     pub chain: Vec<openssl::x509::X509>,
     pub key: openssl::pkey::PKey<openssl::pkey::Private>,
+    pub(crate) not_before_unix: Option<i64>,
+    pub(crate) not_after_unix: Option<i64>,
 }
 
 #[derive(Clone)]

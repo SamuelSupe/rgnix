@@ -404,7 +404,17 @@ where
                 && self.conn.can_write_head()
                 && self.dispatch.should_poll()
             {
+                #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+                if T::is_server() {
+                    crate::ext::clear_pending_pre_encoded_head();
+                }
                 let message = Pin::new(&mut self.dispatch).poll_msg(cx);
+                #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+                let pre_encoded = if T::is_server() && message.is_ready() {
+                    crate::ext::take_pending_pre_encoded_head()
+                } else {
+                    None
+                };
                 #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
                 if (self.dispatch.informational_needs_waker() && !message.is_ready())
                     || self.dispatch.has_queued_informational()
@@ -447,6 +457,13 @@ where
                         self.body_rx.set(Some(body));
                         btype
                     };
+                    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+                    if let Some(pre) = pre_encoded {
+                        self.conn.write_head_pre_encoded(head, body_type, pre);
+                    } else {
+                        self.conn.write_head(head, body_type);
+                    }
+                    #[cfg(not(all(feature = "server", feature = "rgnix-extensions")))]
                     self.conn.write_head(head, body_type);
                     #[cfg(feature = "client")]
                     if let Some(info) = self.dispatch.take_on_informational() {

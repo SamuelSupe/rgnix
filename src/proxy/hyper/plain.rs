@@ -97,11 +97,137 @@ struct CachedDigest {
 }
 
 #[derive(Default)]
-pub(super) struct WorkerCache {
+struct TlPlainCache {
+    cache_id: u64,
     static_dirs: HashMap<PathBuf, Arc<CachedDir>>,
     static_files: Vec<Option<BoundedMap<StaticEntry>>>,
     cache_digests: Vec<Option<BoundedMap<CachedDigest>>>,
     route_cache_hits: Vec<Option<BoundedMap<HotCacheHit>>>,
+}
+
+impl TlPlainCache {
+    #[inline]
+    fn for_prepared(&mut self, cache_id: u64) -> &mut Self {
+        if self.cache_id != cache_id {
+            self.static_dirs.clear();
+            self.static_files.clear();
+            self.cache_digests.clear();
+            self.route_cache_hits.clear();
+            self.cache_id = cache_id;
+        }
+        self
+    }
+}
+
+thread_local! {
+    static TL_PLAIN_CACHE: std::cell::RefCell<TlPlainCache> =
+        std::cell::RefCell::new(TlPlainCache::default());
+}
+
+#[inline]
+fn fmt_u64(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
+/// Pre-serialize an HTTP/1.1 status line and fixed headers (excluding `connection:` and
+/// `date:` if absent, leaving the trailing blank line to Hyper's `encode_pre_encoded`).
+/// Returns `None` when any header needs Hyper's full merge/framing logic (`connection`,
+/// `transfer-encoding`, `trailer`, duplicate/mismatched `content-length`, or `1xx`).
+fn encode_wire_head_prefix<'a>(
+    status: http::StatusCode,
+    base_headers: impl Iterator<Item = (&'a http::HeaderName, &'a http::HeaderValue)>,
+    route_headers: &[(http::HeaderName, Value, bool)],
+    is_cache_hit: bool,
+    body_len: u64,
+    skip_age: bool,
+) -> Option<(Bytes, bool)> {
+    if status.is_informational() {
+        return None;
+    }
+    let status_u16 = status.as_u16();
+    let no_body_status = matches!(
+        status,
+        http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
+    );
+    let mut out = Vec::with_capacity(256);
+    if status == http::StatusCode::OK {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    } else {
+        out.extend_from_slice(b"HTTP/1.1 ");
+        out.extend_from_slice(status.as_str().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(status.canonical_reason().unwrap_or("<none>").as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    let mut has_date = false;
+    let mut has_content_length = false;
+    let mut ibuf = [0u8; 20];
+    let len_bytes = fmt_u64(body_len, &mut ibuf);
+    let mut push_hdr = |name: &http::HeaderName, val: &http::HeaderValue| -> Option<()> {
+        if *name == header::CONNECTION
+            || *name == header::TRANSFER_ENCODING
+            || *name == header::TRAILER
+        {
+            return None;
+        }
+        if skip_age && *name == header::AGE {
+            return Some(());
+        }
+        if *name == header::CONTENT_LENGTH {
+            if has_content_length || no_body_status || val.as_bytes() != len_bytes {
+                return None;
+            }
+            has_content_length = true;
+        } else if *name == header::DATE {
+            has_date = true;
+        }
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(val.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        Some(())
+    };
+    for (name, val) in base_headers {
+        push_hdr(name, val)?;
+    }
+    let ok_status = crate::proxy::ADD_HEADER_STATUSES.contains(&status_u16);
+    for (name, val, always) in route_headers {
+        if *always || ok_status {
+            match val {
+                Value::Constant(v) if !v.is_empty() => push_hdr(name, v)?,
+                Value::CacheStatus if is_cache_hit => {
+                    push_hdr(name, &http::HeaderValue::from_static("HIT"))?;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_content_length && !no_body_status {
+        out.extend_from_slice(b"content-length: ");
+        out.extend_from_slice(len_bytes);
+        out.extend_from_slice(b"\r\n");
+    }
+    Some((Bytes::from(out), has_date))
+}
+
+#[inline]
+fn build_cache_wire_head(prefix: &[u8], age: u64) -> Bytes {
+    let mut ibuf = [0u8; 20];
+    let age_bytes = fmt_u64(age, &mut ibuf);
+    let mut out = Vec::with_capacity(prefix.len() + 7 + age_bytes.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b"age: ");
+    out.extend_from_slice(age_bytes);
+    out.extend_from_slice(b"\r\n");
+    Bytes::from(out)
 }
 
 struct StaticEntry {
@@ -118,7 +244,8 @@ struct StaticEntry {
     len: u64,
     modified: SystemTime,
     status: http::StatusCode,
-    headers: http::HeaderMap,
+    headers: Arc<[(http::HeaderName, http::HeaderValue)]>,
+    wire_head: Option<(Bytes, bool)>,
     body: Bytes,
 }
 
@@ -135,7 +262,11 @@ struct HotCacheHit {
     digest: Box<str>,
     tls: bool,
     generation: u64,
-    headers: http::HeaderMap,
+    headers: Arc<[(http::HeaderName, http::HeaderValue)]>,
+    wire_prefix: Option<(Bytes, bool)>,
+    wire_age: u64,
+    wire_head: Bytes,
+    body_len: u64,
     initial_age: u64,
     stored: u64,
     expires: u64,
@@ -149,6 +280,7 @@ struct HotCacheHit {
 #[repr(align(128))]
 pub(super) struct ReplyWorker {
     headers: Box<[(http::HeaderName, http::HeaderValue)]>,
+    pre_head: Option<(Bytes, bool)>,
     body: Bytes,
 }
 
@@ -157,12 +289,51 @@ pub(super) enum Action {
     CacheProxy {
         target: PreparedTarget,
         zone: Arc<Zone>,
+        outbound_host: Option<Box<str>>,
     },
     Static,
     Reply {
         status: http::StatusCode,
         workers: Box<[ReplyWorker]>,
     },
+}
+
+/// Validates constant `proxy_set_header` entries for `Action::CacheProxy` and
+/// computes the effective lowercased `outbound_host` override matching
+/// `cache::expand_default_key`. Returns `None` if any header can bypass caching
+/// or clear `Host` (which depends on the client request host).
+fn plain_cache_outbound_host(
+    request_headers: &[(String, String)],
+    proxy_host: &str,
+) -> Option<Option<Box<str>>> {
+    let mut host_override: Option<&str> = None;
+    for (name, value) in request_headers {
+        let lower = name.as_str();
+        if lower.eq_ignore_ascii_case("authorization")
+            || lower.eq_ignore_ascii_case("cookie")
+            || lower.eq_ignore_ascii_case("range")
+            || lower.eq_ignore_ascii_case("if-range")
+            || lower.eq_ignore_ascii_case("if-none-match")
+            || lower.eq_ignore_ascii_case("if-modified-since")
+            || lower.eq_ignore_ascii_case("if-match")
+            || lower.eq_ignore_ascii_case("if-unmodified-since")
+            || lower.eq_ignore_ascii_case("cache-control")
+            || lower.eq_ignore_ascii_case("pragma")
+            || lower.eq_ignore_ascii_case("connection")
+        {
+            return None;
+        }
+        if lower.eq_ignore_ascii_case("host") {
+            if value.is_empty() {
+                return None;
+            }
+            host_override = Some(value.as_str());
+        }
+    }
+    let outbound_host = host_override
+        .filter(|h| !h.eq_ignore_ascii_case(proxy_host))
+        .map(|h| h.to_ascii_lowercase().into_boxed_str());
+    Some(outbound_host)
 }
 
 fn target_eligible(target: &PreparedTarget, s: &crate::model::Settings) -> bool {
@@ -186,6 +357,7 @@ impl Action {
         target: Option<&PreparedTarget>,
         targets: &HashMap<String, PreparedTarget>,
         cache: Option<&Arc<Zone>>,
+        response_headers: &[(http::HeaderName, Value, bool)],
         workers: usize,
     ) -> anyhow::Result<Option<Self>> {
         let s = &route.settings;
@@ -213,7 +385,6 @@ impl Action {
             || s.gateway.is_some()
             || s.experiment.declarative.is_some()
             || s.cors.is_some()
-            || s.defense.as_ref().is_some_and(|d| d.is_active())
             || (route.script.is_some() && s.access_log.is_some())
             || !s.identity.trusted.is_empty()
             || !s.identity.access.is_empty()
@@ -264,14 +435,19 @@ impl Action {
                 if target.is_some_and(|b| target_eligible(b, s)) =>
             {
                 if s.proxy.cache.is_some() {
+                    let t = target.unwrap();
                     if let Some(zone) = cache
                         && s.proxy.bypass.is_empty()
-                        && s.request_headers.is_empty()
                         && s.proxy.key == "$scheme$proxy_host$request_uri"
+                        && let Some(outbound_host) = plain_cache_outbound_host(
+                            &s.request_headers,
+                            &t.backend.backend.host_header,
+                        )
                     {
                         Some(Self::CacheProxy {
-                            target: target.unwrap().clone(),
+                            target: t.clone(),
                             zone: zone.clone(),
+                            outbound_host,
                         })
                     } else {
                         None
@@ -312,6 +488,14 @@ impl Action {
                     text.as_bytes()
                 };
                 let worker_count = workers.max(1);
+                let pre_head_template = encode_wire_head_prefix(
+                    parts.status,
+                    parts.headers.iter(),
+                    response_headers,
+                    false,
+                    body_bytes.len() as u64,
+                    false,
+                );
                 let workers: Box<[ReplyWorker]> = (0..worker_count)
                     .map(|_| {
                         let headers: Box<[(http::HeaderName, http::HeaderValue)]> = parts
@@ -327,8 +511,12 @@ impl Action {
                             })
                             .collect::<Vec<_>>()
                             .into_boxed_slice();
+                        let pre_head = pre_head_template
+                            .as_ref()
+                            .map(|(b, has_date)| (Bytes::copy_from_slice(b), *has_date));
                         ReplyWorker {
                             headers,
+                            pre_head,
                             body: if body_bytes.is_empty() {
                                 Bytes::new()
                             } else {
@@ -350,16 +538,16 @@ impl Action {
 
 pub(super) struct CacheHitData {
     pub status: http::StatusCode,
-    pub headers: http::HeaderMap,
-    pub initial_age: u64,
-    pub stored: u64,
-    pub now_ms: u64,
+    pub wire_head: Option<(Bytes, u64, bool)>,
+    pub fallback_headers: Arc<[(http::HeaderName, http::HeaderValue)]>,
+    pub age: u64,
     pub body: Bytes,
 }
 
 pub(super) struct StaticHitData {
     pub status: http::StatusCode,
-    pub headers: http::HeaderMap,
+    pub wire_head: Option<(Bytes, u64, bool)>,
+    pub fallback_headers: Arc<[(http::HeaderName, http::HeaderValue)]>,
     pub body: Bytes,
 }
 
@@ -370,6 +558,7 @@ pub(super) struct Selected {
     path: String,
     cache_hit: Option<CacheHitData>,
     static_hit: Option<StaticHitData>,
+    defense_eval_ns: Option<u64>,
 }
 
 fn has_custom_connection_tokens(headers: &http::HeaderMap) -> bool {
@@ -421,16 +610,18 @@ fn vary_matches(vary: &[(String, Vec<Vec<u8>>)], headers: &http::HeaderMap) -> b
 
 #[allow(clippy::too_many_arguments)]
 fn try_cache_hit(
-    listener: &Listener,
     request: &Request<Payload>,
     prepared: &super::prepared::Prepared,
     prepared_route: usize,
     target: &PreparedTarget,
     zone: &Arc<Zone>,
+    outbound_host: Option<&str>,
     tls: bool,
     req_flags: Option<u8>,
 ) -> Option<CacheHitData> {
-    if cache_request_bypass(request, req_flags) {
+    if cache_request_bypass(request, req_flags)
+        || crate::proxy::path_needs_canonicalization(request.uri().path())
+    {
         return None;
     }
     let orig_uri = request.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -439,78 +630,109 @@ fn try_cache_hit(
     if orig_uri.len() > 8000 {
         return None;
     }
-    let now_ms = crate::cache::now();
-    let mut cache = prepared
-        .worker_cache(listener.worker)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(rmap) = cache
-        .route_cache_hits
-        .get_mut(prepared_route)
-        .and_then(|o| o.as_mut())
-        && let Some(hit) = rmap.get_mut(orig_uri)
-        && hit.tls == tls
-        && hit.generation == zone.generation()
-        && now_ms < hit.expires
-        && vary_matches(&hit.vary, request.headers())
-        && hit.access.touch(now_ms, zone.inactive_ms())
-    {
-        let bucket = now_ms / 5000;
-        let still_live = if hit.last_touch_bucket != bucket {
-            hit.last_touch_bucket = bucket;
-            zone.touch_in_memory(&hit.digest, request.headers())
+    let now_ms = super::io::coarse_unix_millis();
+    let cache_id = prepared.cache_id;
+    let lookup = TL_PLAIN_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = guard.for_prepared(cache_id);
+        if let Some(rmap) = cache
+            .route_cache_hits
+            .get_mut(prepared_route)
+            .and_then(|o| o.as_mut())
+            && let Some(hit) = rmap.get_mut(orig_uri)
+            && hit.tls == tls
+            && hit.generation == zone.generation()
+            && now_ms < hit.expires
+            && vary_matches(&hit.vary, request.headers())
+            && hit.access.touch(now_ms, zone.inactive_ms())
+        {
+            let bucket = now_ms / 5000;
+            let still_live = if hit.last_touch_bucket != bucket {
+                hit.last_touch_bucket = bucket;
+                zone.touch_in_memory(&hit.digest, request.headers())
+            } else {
+                true
+            };
+            if still_live {
+                let age = hit
+                    .initial_age
+                    .saturating_add(now_ms.saturating_sub(hit.stored) / 1000);
+                let wire_head = hit.wire_prefix.as_ref().map(|(prefix, has_date)| {
+                    if hit.wire_age != age {
+                        hit.wire_head = build_cache_wire_head(prefix, age);
+                        hit.wire_age = age;
+                    }
+                    (hit.wire_head.clone(), hit.body_len, *has_date)
+                });
+                return Ok(CacheHitData {
+                    status: hit.status,
+                    wire_head,
+                    fallback_headers: hit.headers.clone(),
+                    age,
+                    body: hit.body.clone(),
+                });
+            }
+            rmap.remove(orig_uri);
+        }
+        let route = &prepared.routes[prepared_route].route;
+        let digest: Box<str> = if let Some(entry) = cache
+            .cache_digests
+            .get(prepared_route)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.get(orig_uri))
+            && entry.tls == tls
+        {
+            entry.digest.clone()
         } else {
-            true
+            let scheme = if tls { "https" } else { "http" };
+            let proxy_host = target.backend.backend.host_header.as_str();
+            // Mirror `cache::expand_default_key` + `cache::scope_cache_key` verbatim so
+            // custom constant `proxy_set_header Host` and namespaced Ingress routes use
+            // identical cache digests as `serve_full`.
+            let raw = match outbound_host {
+                Some(host) => format!("{scheme}\0{proxy_host}\0{host}{orig_uri}"),
+                None => format!("{scheme}\0{proxy_host}{orig_uri}"),
+            };
+            let key = match route.namespace.as_deref() {
+                Some(ns) => format!("tenant\0{ns}\0{raw}"),
+                None => raw,
+            };
+            if key.is_empty() || key.len() > 8192 {
+                return Err(None);
+            }
+            let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
+            let map = route_slot(&mut cache.cache_digests, prepared_route);
+            map.insert_bounded(
+                orig_uri.into(),
+                CachedDigest {
+                    tls,
+                    digest: d.clone(),
+                },
+                WORKER_CACHE_LIMIT,
+            );
+            d
         };
-        if still_live {
-            return Some(CacheHitData {
-                status: hit.status,
-                headers: hit.headers.clone(),
-                initial_age: hit.initial_age,
-                stored: hit.stored,
-                now_ms,
-                body: hit.body.clone(),
-            });
-        }
-        rmap.remove(orig_uri);
-    }
-    let route = &prepared.routes[prepared_route].route;
-    let digest: Box<str> = if let Some(entry) = cache
-        .cache_digests
-        .get(prepared_route)
-        .and_then(|o| o.as_ref())
-        .and_then(|m| m.get(orig_uri))
-        && entry.tls == tls
-    {
-        entry.digest.clone()
-    } else {
-        let scheme = if tls { "https" } else { "http" };
-        // Mirror `cache::scope_cache_key` so namespaced Ingress routes never share
-        // unscoped cache entries across namespaces.
-        let key = match route.namespace.as_deref() {
-            Some(ns) => format!(
-                "tenant\0{ns}\0{scheme}\0{}{orig_uri}",
-                target.backend.backend.host_header
-            ),
-            None => format!("{scheme}\0{}{orig_uri}", target.backend.backend.host_header),
-        };
-        if key.is_empty() || key.len() > 8192 {
-            return None;
-        }
-        let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
-        let map = route_slot(&mut cache.cache_digests, prepared_route);
-        map.insert_bounded(
-            orig_uri.into(),
-            CachedDigest {
-                tls,
-                digest: d.clone(),
-            },
-            WORKER_CACHE_LIMIT,
-        );
-        d
+        Err(Some(digest))
+    });
+    let digest = match lookup {
+        Ok(hit) => return Some(hit),
+        Err(Some(d)) => d,
+        Err(None) => return None,
     };
-    drop(cache);
     let (mem_gen, mem_hit) = zone.lookup_in_memory(&digest, request.headers())?;
+    let req_hdr_edits = &prepared.routes[prepared_route]
+        .route
+        .settings
+        .request_headers;
+    if !req_hdr_edits.is_empty()
+        && mem_hit
+            .metadata
+            .vary
+            .iter()
+            .any(|(v, _)| req_hdr_edits.iter().any(|(k, _)| k.eq_ignore_ascii_case(v)))
+    {
+        return None;
+    }
     let status = http::StatusCode::from_u16(mem_hit.metadata.status).ok()?;
     let mut clean_headers = (*mem_hit.headers).clone();
     let initial_age = super::cache::sanitize_cached_headers_base(
@@ -518,11 +740,36 @@ fn try_cache_hit(
         mem_hit.metadata.length,
         mem_hit.metadata.stored,
     );
+    let age = initial_age.saturating_add(now_ms.saturating_sub(mem_hit.metadata.stored) / 1000);
+    let route_headers = &prepared.routes[prepared_route].response_headers;
+    let wire_prefix = encode_wire_head_prefix(
+        status,
+        clean_headers.iter(),
+        route_headers,
+        true,
+        mem_hit.metadata.length,
+        true,
+    );
+    let wire_head_bytes = wire_prefix
+        .as_ref()
+        .map_or_else(Bytes::new, |(pfx, _)| build_cache_wire_head(pfx, age));
+    let flat_headers: Arc<[(http::HeaderName, http::HeaderValue)]> = clean_headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<Vec<_>>()
+        .into();
+    let wire_head = wire_prefix
+        .as_ref()
+        .map(|(_, has_date)| (wire_head_bytes.clone(), mem_hit.metadata.length, *has_date));
     let hot = HotCacheHit {
         digest,
         tls,
         generation: mem_gen,
-        headers: clean_headers.clone(),
+        headers: flat_headers.clone(),
+        wire_prefix,
+        wire_age: age,
+        wire_head: wire_head_bytes,
+        body_len: mem_hit.metadata.length,
         initial_age,
         stored: mem_hit.metadata.stored,
         expires: mem_hit.metadata.expires,
@@ -532,18 +779,17 @@ fn try_cache_hit(
         access: mem_hit.access,
         last_touch_bucket: now_ms / 5000,
     };
-    let mut cache = prepared
-        .worker_cache(listener.worker)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let rmap = route_slot(&mut cache.route_cache_hits, prepared_route);
-    rmap.insert_bounded(orig_uri.into(), hot, WORKER_CACHE_LIMIT);
+    TL_PLAIN_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = guard.for_prepared(cache_id);
+        let rmap = route_slot(&mut cache.route_cache_hits, prepared_route);
+        rmap.insert_bounded(orig_uri.into(), hot, WORKER_CACHE_LIMIT);
+    });
     Some(CacheHitData {
         status,
-        headers: clean_headers,
-        initial_age,
-        stored: mem_hit.metadata.stored,
-        now_ms,
+        wire_head,
+        fallback_headers: flat_headers,
+        age,
         body: mem_hit.body,
     })
 }
@@ -554,28 +800,53 @@ pub(crate) fn selected_for_test(
     request: &Request<Payload>,
     tls: bool,
 ) -> bool {
-    select(listener, request, tls, None).is_some()
+    let mut conn = Connection::default();
+    conn.tls = tls;
+    select(
+        listener,
+        request,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &conn,
+    )
+    .is_some()
+}
+
+thread_local! {
+    static DEFENSE_SAMPLE: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 75)) };
 }
 
 pub(super) fn select(
     listener: &Listener,
     request: &Request<Payload>,
-    tls: bool,
-    sni: Option<&str>,
+    peer: SocketAddr,
+    connection: &Connection,
 ) -> Option<Selected> {
+    let tls = connection.tls;
+    let sni = connection.sni.as_deref();
     if request.version() != http::Version::HTTP_11
         || request.method() == http::Method::CONNECT
         || listener.shared.telemetry.trace_ratio.is_some()
     {
         return None;
     }
+    let snapshot = listener.shared.worker_snapshot();
+    let prepared = snapshot.hyper.as_ref()?;
+    if snapshot.gateway.is_some() || !prepared.has_plain {
+        return None;
+    }
+    let scan_waf = prepared.has_defense;
     let mut req_flags: Option<u8> = None;
+    let mut waf_pre_scan: Option<u8> = None;
     let host = if request.headers().len() <= 16 {
         let mut host_field: Option<&http::HeaderValue> = None;
         let mut multiple_hosts = false;
         let mut flags = 0u8;
+        let mut waf_flags = 0u8;
         let mut first_content_type = true;
         for (name, value) in request.headers().iter() {
+            if scan_waf {
+                waf_flags |= crate::defense::scan_http_header_flag(name, value);
+            }
             if *name == TRACEPARENT || *name == header::UPGRADE || *name == header::EXPECT {
                 return None;
             }
@@ -617,6 +888,9 @@ pub(super) fn select(
             crate::proxy::validate_connection_header(request.headers()).ok()?;
         }
         req_flags = Some(flags);
+        if scan_waf {
+            waf_pre_scan = Some(waf_flags);
+        }
         crate::proxy::request_host_from_field(
             host_field,
             multiple_hosts,
@@ -644,25 +918,40 @@ pub(super) fn select(
             .ok()?
     };
     let started = Instant::now();
-    let snapshot = listener.shared.worker_snapshot();
     if tls {
-        if let Some(sni) = sni
-            && !crate::proxy::tls_sni_matches_host(&snapshot, listener.address, sni, &host, true)
-        {
-            return None;
-        }
-        // Enforce host-level mTLS (e.g., multi-Ingress where another Ingress owns the
-        // host TLS/mTLS policy) by deferring to `serve_full` for per-request authorization.
-        if snapshot
+        if let Some(sni) = sni {
+            let now_unix = super::io::coarse_unix_secs();
+            if host.as_ref() == sni && connection.tls_fast_seq.load(Ordering::Acquire) == snapshot.1
+            {
+                let nb = connection.tls_fast_not_before.load(Ordering::Relaxed);
+                let na = connection.tls_fast_not_after.load(Ordering::Relaxed);
+                if nb
+                    > now_unix
+                        .saturating_add(crate::model::Certificate::NOT_BEFORE_SKEW_LEEWAY_SECS)
+                    || na <= now_unix
+                {
+                    return None;
+                }
+            } else {
+                let (nb, na) = crate::proxy::tls_plain_verify_host(
+                    &snapshot,
+                    listener.address,
+                    sni,
+                    &host,
+                    now_unix,
+                )?;
+                if host.as_ref() == sni {
+                    connection.tls_fast_not_before.store(nb, Ordering::Relaxed);
+                    connection.tls_fast_not_after.store(na, Ordering::Relaxed);
+                    connection.tls_fast_seq.store(snapshot.1, Ordering::Release);
+                }
+            }
+        } else if snapshot
             .indexed_tls_host(listener.address, &host)
             .is_some_and(|h| h.client_auth.mode != crate::security::mtls::Mode::Off)
         {
             return None;
         }
-    }
-    let prepared = snapshot.hyper.as_ref()?;
-    if snapshot.gateway.is_some() || !prepared.has_plain {
-        return None;
     }
     if !prepared.all_zones.is_empty()
         && !matches!(
@@ -697,6 +986,69 @@ pub(super) fn select(
         return None;
     }
     let action = prepared.routes[prepared_route].plain.as_ref()?;
+    let mut defense_eval_ns: Option<u64> = None;
+    if let Some(defense) = route.settings.defense.as_deref().filter(|d| d.is_active()) {
+        // Any request carrying a body when body inspection is enabled falls back to `serve_full`
+        // for shared single-pass body buffering/inspection; URI/Header-only policies or empty-body
+        // requests (GET/HEAD/etc.) stay on the zero-copy `plain.rs` fast path.
+        if defense.body_inspection != crate::body::Inspection::Off
+            && !request.body().is_end_stream()
+        {
+            return None;
+        }
+        if defense.policy.freshness.on_stale == crate::defense::StaleAction::FailClosed {
+            let now_unix = super::io::coarse_unix_secs();
+            if listener
+                .shared
+                .telemetry
+                .controller
+                .security_stale_seconds(now_unix)
+                >= defense.policy.freshness.max_stale_seconds
+            {
+                return None;
+            }
+        }
+        let remote_ip =
+            crate::identity::canonical_ip(connection.proxy_address.unwrap_or(peer).ip());
+        let view = crate::defense::HttpDefenseView {
+            path: path.as_ref(),
+            raw_uri: request.uri().path_and_query().map(|p| p.as_str()),
+            query: request.uri().query().unwrap_or(""),
+            host: host.as_ref(),
+            remote_ip,
+            headers: request.headers(),
+            pre_scan: waf_pre_scan,
+        };
+        let route_hash = prepared.routes[prepared_route]
+            .defense_metrics
+            .as_ref()
+            .map_or(0, |m| m.route_hash);
+        let (tick, cached_ns) = DEFENSE_SAMPLE.with(|c| c.get());
+        let sample_clock = (tick & 63) == 0;
+        let t0 = sample_clock.then(Instant::now);
+        let outcome = crate::defense::try_fast_allow_http(
+            defense,
+            route_hash,
+            &view,
+            &listener.shared.taint,
+            started,
+        );
+        if outcome != crate::defense::FastDefenseOutcome::CleanAllow {
+            return None;
+        }
+        let measured_ns = match t0 {
+            Some(t0) => {
+                let ns = (t0.elapsed().as_nanos().min(u64::MAX as u128) as u64).max(1);
+                DEFENSE_SAMPLE.with(|c| c.set((tick.wrapping_add(1), ns)));
+                ns
+            }
+            None => {
+                DEFENSE_SAMPLE.with(|c| c.set((tick.wrapping_add(1), cached_ns)));
+                cached_ns
+            }
+        };
+        defense_eval_ns = Some(measured_ns);
+    }
     let mut static_hit = None;
     let cache_hit = match action {
         Action::Static => {
@@ -717,18 +1069,22 @@ pub(super) fn select(
                 return None;
             }
             if route.script.is_none() {
-                static_hit = lookup_static_cache(listener.worker, prepared, prepared_route, &path);
+                static_hit = lookup_static_cache(prepared, prepared_route, &path);
             }
             None
         }
-        Action::CacheProxy { target, zone } => {
+        Action::CacheProxy {
+            target,
+            zone,
+            outbound_host,
+        } => {
             let hit = try_cache_hit(
-                listener,
                 request,
                 prepared,
                 prepared_route,
                 target,
                 zone,
+                outbound_host.as_deref(),
                 tls,
                 req_flags,
             )?;
@@ -765,7 +1121,14 @@ pub(super) fn select(
         path: path_owned,
         cache_hit,
         static_hit,
+        defense_eval_ns,
     })
+}
+
+struct PlainDefenseFeedback {
+    ip: std::net::IpAddr,
+    disc: u64,
+    cookie_only: bool,
 }
 
 pub(crate) struct Guard {
@@ -784,6 +1147,7 @@ pub(crate) struct Guard {
     pub lease: Option<crate::backend::Lease>,
     pub error: Option<Box<crate::error::Error>>,
     access: Option<Box<crate::proxy::completion::PlainAccessInfo>>,
+    feedback: Option<Box<PlainDefenseFeedback>>,
     pub status: u16,
     finished: bool,
 }
@@ -906,6 +1270,20 @@ impl Guard {
                 self.snapshot.version
             );
         }
+        if let Some(fb) = &self.feedback
+            && matches!(self.status, 401 | 403 | 404)
+            && let Some(defense) = route.settings.defense.as_deref().filter(|d| d.is_active())
+        {
+            crate::proxy::completion::record_defense_response_feedback(
+                self.shared(),
+                &route.id,
+                defense,
+                Some(fb.ip),
+                fb.disc,
+                fb.cookie_only,
+                self.status,
+            );
+        }
         if let (Some(access), Some(path)) = (&self.access, route.settings.access_log.as_deref()) {
             crate::proxy::completion::log_plain_access(
                 telemetry,
@@ -948,6 +1326,10 @@ pub(crate) struct PlainFuture {
 #[allow(clippy::large_enum_variant)]
 enum PlainFutureState {
     Ready(Option<Response<ResponseBody>>),
+    PreEncoded {
+        resp: Option<Response<ResponseBody>>,
+        head: Option<hyper::ext::PreEncodedHead>,
+    },
     Proxy {
         guard: Option<Guard>,
         connection: Option<Arc<Connection>>,
@@ -961,6 +1343,16 @@ impl PlainFuture {
     pub(super) fn ready(response: Response<ResponseBody>) -> Self {
         Self {
             state: PlainFutureState::Ready(Some(response)),
+        }
+    }
+
+    #[inline]
+    fn pre_encoded(response: Response<ResponseBody>, head: hyper::ext::PreEncodedHead) -> Self {
+        Self {
+            state: PlainFutureState::PreEncoded {
+                resp: Some(response),
+                head: Some(head),
+            },
         }
     }
 
@@ -982,6 +1374,12 @@ impl std::future::Future for PlainFuture {
     ) -> std::task::Poll<Self::Output> {
         match &mut self.state {
             PlainFutureState::Ready(resp) => std::task::Poll::Ready(Ok(resp.take().unwrap())),
+            PlainFutureState::PreEncoded { resp, head } => {
+                if let Some(h) = head.take() {
+                    hyper::ext::set_pending_pre_encoded_head(h);
+                }
+                std::task::Poll::Ready(Ok(resp.take().unwrap()))
+            }
             PlainFutureState::Proxy {
                 guard,
                 connection,
@@ -1068,6 +1466,46 @@ fn finish_response(
         parts.extensions.insert(file.clone());
     }
     Response::from_parts(parts, ResponseBody::plain(body, guard, connection))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ready_pre_encoded(
+    mut guard: Guard,
+    connection: &Arc<Connection>,
+    status: http::StatusCode,
+    body: Bytes,
+    body_len: u64,
+    wire_head: Bytes,
+    has_date: bool,
+    head: bool,
+    mut recycled_headers: http::HeaderMap,
+) -> PlainFuture {
+    guard.status = status.as_u16();
+    let close = guard.error.is_some()
+        || guard.shared().telemetry.draining.get() != 0
+        || guard.route().settings.keepalive.is_zero();
+    recycled_headers.clear();
+    let payload = if head || body.is_empty() || [204, 304].contains(&guard.status) {
+        Payload::Full(Full::new(Bytes::new()))
+    } else {
+        Payload::Full(Full::new(body))
+    };
+    let mut resp = Response::new(payload);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = recycled_headers;
+    let (parts, body) = resp.into_parts();
+    let resp = Response::from_parts(parts, ResponseBody::plain(body, guard, connection.clone()));
+    PlainFuture::pre_encoded(
+        resp,
+        hyper::ext::PreEncodedHead {
+            bytes: wire_head,
+            body_len,
+            status: status.as_u16(),
+            has_date,
+            close,
+        },
+    )
 }
 
 #[inline]
@@ -1359,19 +1797,74 @@ fn eval_plain_script<'a>(
 
 pub(super) fn serve_h1(
     listener: &Listener,
+    request: Request<Payload>,
+    peer: SocketAddr,
+    connection: &Arc<Connection>,
+    selected: Selected,
+    permit_shard: usize,
+) -> PlainFuture {
+    serve_h1_inner(
+        listener,
+        request,
+        peer,
+        connection,
+        selected,
+        permit_shard,
+        true,
+    )
+}
+
+fn serve_h1_inner(
+    listener: &Listener,
     mut request: Request<Payload>,
     peer: SocketAddr,
     connection: &Arc<Connection>,
     mut selected: Selected,
     permit_shard: usize,
+    allow_pre_encoded: bool,
 ) -> PlainFuture {
     let cache_hit = selected.cache_hit.take();
     let static_hit = selected.static_hit.take();
     let static_path = std::mem::take(&mut selected.path);
-    let access = {
-        let route =
-            &selected.snapshot.hyper.as_ref().unwrap().routes[selected.prepared_route].route;
-        route.settings.access_log.is_some().then(|| {
+    let defense_eval_ns = selected.defense_eval_ns.take();
+    let (access, feedback) = {
+        let prepared_route_ref =
+            &selected.snapshot.hyper.as_ref().unwrap().routes[selected.prepared_route];
+        let route = &prepared_route_ref.route;
+        if let Some(ns) = defense_eval_ns
+            && let Some(metrics) = &prepared_route_ref.defense_metrics
+        {
+            metrics.record_fast_allow(
+                &listener.shared.telemetry,
+                listener.worker,
+                std::time::Duration::from_nanos(ns),
+            );
+        }
+        let feedback = route
+            .settings
+            .defense
+            .as_deref()
+            .filter(|d| {
+                d.is_active()
+                    && d.policy.mode == crate::defense::DefenseMode::Enforce
+                    && d.policy.taint.enabled
+                    && d.policy.taint.response_feedback.enabled
+            })
+            .map(|defense| {
+                let ip =
+                    crate::identity::canonical_ip(connection.proxy_address.unwrap_or(peer).ip());
+                let (disc, cookie_only) = if defense.has_composite_taint_key {
+                    crate::defense::extract_taint_discriminator_http(defense, request.headers())
+                } else {
+                    (0, false)
+                };
+                Box::new(PlainDefenseFeedback {
+                    ip,
+                    disc,
+                    cookie_only,
+                })
+            });
+        let access = route.settings.access_log.is_some().then(|| {
             let policy = &route.settings.log_policy;
             let uri: Box<str> = request
                 .uri()
@@ -1402,7 +1895,8 @@ pub(super) fn serve_h1(
                 tls_cipher: connection.tls_cipher,
                 tls_group: connection.tls_group,
             })
-        })
+        });
+        (access, feedback)
     };
     let mut guard = Guard {
         worker_shared: listener.worker_shared.clone(),
@@ -1420,6 +1914,7 @@ pub(super) fn serve_h1(
         lease: None,
         error: None,
         access,
+        feedback,
         status: 499,
         finished: false,
     };
@@ -1427,17 +1922,32 @@ pub(super) fn serve_h1(
     connection.set_timeouts(settings.client_body_timeout, settings.send_timeout);
     let head = request.method() == http::Method::HEAD;
     if let Some(hit) = cache_hit {
+        let mut resp_headers = std::mem::take(request.headers_mut());
+        if allow_pre_encoded && let Some((wire_head, body_len, has_date)) = hit.wire_head {
+            return ready_pre_encoded(
+                guard,
+                connection,
+                hit.status,
+                hit.body,
+                body_len,
+                wire_head,
+                has_date,
+                head,
+                resp_headers,
+            );
+        }
+        resp_headers.clear();
+        for (name, value) in hit.fallback_headers.iter() {
+            resp_headers.append(name.clone(), value.clone());
+        }
+        resp_headers.insert(header::AGE, hit.age.into());
         let mut resp = Response::new(if head || hit.body.is_empty() {
             Payload::Full(Full::new(Bytes::new()))
         } else {
             Payload::Full(Full::new(hit.body))
         });
         *resp.status_mut() = hit.status;
-        *resp.headers_mut() = hit.headers;
-        let age = hit
-            .initial_age
-            .saturating_add(hit.now_ms.saturating_sub(hit.stored) / 1000);
-        resp.headers_mut().insert(header::AGE, age.into());
+        *resp.headers_mut() = resp_headers;
         return ready_response(guard, connection, resp, head, true);
     }
 
@@ -1496,18 +2006,29 @@ pub(super) fn serve_h1(
         } else {
             match prepared.plain.as_ref().unwrap() {
                 Action::Static => {
-                    if let Some(hit) = static_hit {
+                    if let Some(hit) = static_hit.or_else(|| {
+                        lookup_static_cache(
+                            guard.snapshot.hyper.as_ref().unwrap(),
+                            guard.prepared_route,
+                            &static_path,
+                        )
+                    }) {
+                        let recycled = std::mem::take(request.headers_mut());
+                        if allow_pre_encoded
+                            && let Some((wire_head, body_len, has_date)) = hit.wire_head
+                        {
+                            return ready_pre_encoded(
+                                guard, connection, hit.status, hit.body, body_len, wire_head,
+                                has_date, head, recycled,
+                            );
+                        }
                         return ready_response(
                             guard,
                             connection,
-                            build_static_hit_response(hit, head),
+                            build_static_hit_response(hit, head, recycled),
                             head,
                             false,
                         );
-                    }
-                    if let Some(resp) = serve_static_cache_hit(listener, head, &static_path, &guard)
-                    {
-                        return ready_response(guard, connection, resp, head, false);
                     }
                     return serve_h1_rewritten_static(
                         listener,
@@ -1521,6 +2042,24 @@ pub(super) fn serve_h1(
                 Action::Reply { status, workers } => {
                     let w = &workers[listener.worker % workers.len()];
                     let mut resp_headers = std::mem::take(request.headers_mut());
+                    if allow_pre_encoded && let Some((wire_head, has_date)) = &w.pre_head {
+                        let status = *status;
+                        let body = w.body.clone();
+                        let body_len = body.len() as u64;
+                        let wire_head = wire_head.clone();
+                        let has_date = *has_date;
+                        return ready_pre_encoded(
+                            guard,
+                            connection,
+                            status,
+                            body,
+                            body_len,
+                            wire_head,
+                            has_date,
+                            head,
+                            resp_headers,
+                        );
+                    }
                     resp_headers.clear();
                     for (name, value) in &w.headers {
                         resp_headers.append(name.clone(), value.clone());
@@ -1792,9 +2331,17 @@ pub(super) async fn serve(
     selected: Selected,
     permit_shard: usize,
 ) -> Response<ResponseBody> {
-    serve_h1(listener, request, peer, &connection, selected, permit_shard)
-        .await
-        .unwrap()
+    serve_h1_inner(
+        listener,
+        request,
+        peer,
+        &connection,
+        selected,
+        permit_shard,
+        false,
+    )
+    .await
+    .unwrap()
 }
 
 fn static_entry_valid_in_dir(entry: &StaticEntry) -> bool {
@@ -1878,71 +2425,73 @@ fn no_symlink_components(dir: &Dir, rel: &str) -> bool {
 }
 
 fn lookup_static_cache(
-    worker: usize,
     prepared: &super::prepared::Prepared,
     prepared_route: usize,
     path: &str,
 ) -> Option<StaticHitData> {
-    let mut cache = prepared
-        .worker_cache(worker)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let stale_dir = {
-        let slot = cache.static_files.get_mut(prepared_route)?.as_mut()?;
-        let entry = slot.get(path)?;
-        if !entry.dir.is_current() {
-            let stale = entry.dir.clone();
-            slot.retain(|_, e| !Arc::ptr_eq(&e.dir, &stale));
-            Some(stale)
-        } else if static_entry_valid_in_dir(entry) {
-            return Some(StaticHitData {
-                status: entry.status,
-                headers: entry.headers.clone(),
-                body: entry.body.clone(),
-            });
-        } else {
-            slot.remove(path);
-            None
+    let cache_id = prepared.cache_id;
+    TL_PLAIN_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = guard.for_prepared(cache_id);
+        let stale_dir = {
+            let slot = cache.static_files.get_mut(prepared_route)?.as_mut()?;
+            let entry = slot.get(path)?;
+            if !entry.dir.is_current() {
+                let stale = entry.dir.clone();
+                slot.retain(|_, e| !Arc::ptr_eq(&e.dir, &stale));
+                Some(stale)
+            } else if static_entry_valid_in_dir(entry) {
+                let wire_head = entry
+                    .wire_head
+                    .as_ref()
+                    .map(|(wire, has_date)| (wire.clone(), entry.len, *has_date));
+                return Some(StaticHitData {
+                    status: entry.status,
+                    wire_head,
+                    fallback_headers: entry.headers.clone(),
+                    body: entry.body.clone(),
+                });
+            } else {
+                slot.remove(path);
+                None
+            }
+        };
+        if let Some(stale) = stale_dir
+            && cache
+                .static_dirs
+                .get(&stale.root)
+                .is_some_and(|d| Arc::ptr_eq(d, &stale))
+        {
+            cache.static_dirs.remove(&stale.root);
         }
-    };
-    if let Some(stale) = stale_dir
-        && cache
-            .static_dirs
-            .get(&stale.root)
-            .is_some_and(|d| Arc::ptr_eq(d, &stale))
-    {
-        cache.static_dirs.remove(&stale.root);
-    }
-    None
+        None
+    })
 }
 
 #[inline]
-fn build_static_hit_response(hit: StaticHitData, head: bool) -> Response<Payload> {
+fn build_static_hit_response(
+    hit: StaticHitData,
+    head: bool,
+    mut resp_headers: http::HeaderMap,
+) -> Response<Payload> {
+    resp_headers.clear();
+    for (name, value) in hit.fallback_headers.iter() {
+        resp_headers.append(name.clone(), value.clone());
+    }
     let mut response = Response::new(if head {
         Payload::Full(Full::new(Bytes::new()))
     } else {
         Payload::Full(Full::new(hit.body))
     });
     *response.status_mut() = hit.status;
-    *response.headers_mut() = hit.headers;
+    *response.headers_mut() = resp_headers;
     response
-}
-
-fn serve_static_cache_hit(
-    listener: &Listener,
-    head: bool,
-    path: &str,
-    guard: &Guard,
-) -> Option<Response<Payload>> {
-    let prepared = guard.snapshot.hyper.as_ref().unwrap();
-    lookup_static_cache(listener.worker, prepared, guard.prepared_route, path)
-        .map(|hit| build_static_hit_response(hit, head))
 }
 
 #[cold]
 #[inline(never)]
 fn serve_static_plain<'a>(
-    listener: &'a Listener,
+    _listener: &'a Listener,
     head: bool,
     query: Option<String>,
     path: String,
@@ -1964,11 +2513,10 @@ fn serve_static_plain<'a>(
             .alias
             .as_ref()
             .unwrap_or(&route.settings.root);
-        let cached_dir = {
-            let mut cache = prepared
-                .worker_cache(listener.worker)
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        let cache_id = prepared.cache_id;
+        let cached_dir = TL_PLAIN_CACHE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let cache = guard.for_prepared(cache_id);
             let dir = cache.static_dirs.get(dir_lookup_key).cloned();
             match dir {
                 Some(d) if d.is_current() => Some(d),
@@ -1978,7 +2526,7 @@ fn serve_static_plain<'a>(
                 }
                 None => None,
             }
-        };
+        });
         let (opened, initial, opened_dir, resolved_rel, no_symlink, dev_ino) =
             tokio::task::spawn_blocking(move || {
                 let mut opened = static_files::open_route(
@@ -2077,42 +2625,57 @@ fn serve_static_plain<'a>(
             && let (Some(bytes), Some(dir), Some((dev, ino, ctime))) =
                 (initial.clone(), opened_dir, dev_ino)
         {
-            let mut cache = prepared
-                .worker_cache(listener.worker)
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache.static_dirs.contains_key(&dir.root)
-                || cache.static_dirs.len() < WORKER_CACHE_LIMIT
-            {
-                cache.static_dirs.insert(dir.root.clone(), dir.clone());
-            }
+            let route_headers = &prepared.routes[prepared_route].response_headers;
+            let wire_head = encode_wire_head_prefix(
+                status,
+                headers.iter(),
+                route_headers,
+                false,
+                file.length,
+                false,
+            );
+            let flat_headers: Arc<[(http::HeaderName, http::HeaderValue)]> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+                .into();
             let rel = resolved_rel;
             #[cfg(target_os = "linux")]
             let rel_cstr = (!rel.is_empty() && !rel.contains('/') && rel != "." && rel != "..")
                 .then(|| std::ffi::CString::new(rel.as_str()).ok())
                 .flatten();
-            let rmap = route_slot(&mut cache.static_files, prepared_route);
-            rmap.insert_bounded(
-                path.into(),
-                StaticEntry {
-                    dir,
-                    rel,
-                    #[cfg(target_os = "linux")]
-                    rel_cstr,
-                    #[cfg(unix)]
-                    dev,
-                    #[cfg(unix)]
-                    ino,
-                    #[cfg(unix)]
-                    ctime,
-                    len: file.length,
-                    modified: file.modified,
-                    status,
-                    headers: headers.clone(),
-                    body: bytes,
-                },
-                WORKER_CACHE_LIMIT,
-            );
+            TL_PLAIN_CACHE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let cache = guard.for_prepared(cache_id);
+                if cache.static_dirs.contains_key(&dir.root)
+                    || cache.static_dirs.len() < WORKER_CACHE_LIMIT
+                {
+                    cache.static_dirs.insert(dir.root.clone(), dir.clone());
+                }
+                let rmap = route_slot(&mut cache.static_files, prepared_route);
+                rmap.insert_bounded(
+                    path.into(),
+                    StaticEntry {
+                        dir,
+                        rel,
+                        #[cfg(target_os = "linux")]
+                        rel_cstr,
+                        #[cfg(unix)]
+                        dev,
+                        #[cfg(unix)]
+                        ino,
+                        #[cfg(unix)]
+                        ctime,
+                        len: file.length,
+                        modified: file.modified,
+                        status,
+                        headers: flat_headers,
+                        wire_head,
+                        body: bytes,
+                    },
+                    WORKER_CACHE_LIMIT,
+                );
+            });
         }
 
         let empty = head || selected.length == 0;

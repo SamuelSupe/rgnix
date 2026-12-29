@@ -45,6 +45,45 @@ impl BackendMetrics {
     }
 }
 
+/// Pre-resolved per-route defense fast-path metrics: avoids per-request label
+/// hashing / `ArcSwap` lookups and samples exact `Instant::now()` 1-in-64 while
+/// keeping Prometheus `_count`, bucket counts, and `_sum` accurate.
+pub(crate) struct DefenseRouteMetrics {
+    pub route_hash: u64,
+    allow_counter: IntCounter,
+}
+
+impl DefenseRouteMetrics {
+    pub(crate) fn new(
+        telemetry: &Telemetry,
+        route_id: &str,
+        mode: crate::defense::DefenseMode,
+    ) -> Self {
+        let rlbl = telemetry.label("route", route_id);
+        let allow_counter =
+            telemetry
+                .defense_evaluations
+                .with_label_values(&[rlbl, mode.as_str(), "allow"]);
+        Self {
+            route_hash: crate::defense::taint::route_hash(route_id),
+            allow_counter,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_fast_allow(
+        &self,
+        telemetry: &Telemetry,
+        worker: usize,
+        elapsed: std::time::Duration,
+    ) {
+        telemetry
+            .defense_eval_duration
+            .observe_duration_at(worker, elapsed);
+        self.allow_counter.inc_at(worker);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RouteMetrics {
     label: String,

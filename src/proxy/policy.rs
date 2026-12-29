@@ -555,7 +555,7 @@ impl Proxy {
             let traces = self.shared.telemetry.traces.as_ref();
             let hdrs = auth
                 .authorize(
-                    &self.shared.auth_client,
+                    self.shared.auth_client(),
                     &ctx.request,
                     &uri,
                     ctx.trace.as_deref(),

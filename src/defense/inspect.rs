@@ -1994,6 +1994,320 @@ pub(crate) fn extract_taint_discriminator(c: &CompiledDefense, req: &RequestData
     }
 }
 
+/// Bitflags produced during `plain::select`'s single-pass request header scan
+/// so `try_fast_allow_http` can skip redundant `HeaderMap` iteration on clean requests.
+pub(crate) const WAF_PRE_FALLBACK: u8 = 1 << 0;
+pub(crate) const WAF_PRE_HAS_INSPECTED: u8 = 1 << 1;
+pub(crate) const WAF_PRE_HAS_COOKIE: u8 = 1 << 2;
+pub(crate) const WAF_PRE_HAS_HOST: u8 = 1 << 3;
+
+#[inline(always)]
+pub(crate) fn scan_http_header_flag(name: &http::HeaderName, value: &http::HeaderValue) -> u8 {
+    let Ok(val) = value.to_str() else {
+        return WAF_PRE_FALLBACK;
+    };
+    let s = name.as_str();
+    let nb = s.as_bytes();
+    if nb.len() >= 8 && &nb[..8] == b"x-rgnix-" {
+        return WAF_PRE_FALLBACK;
+    }
+    if *name == http::header::HOST {
+        return WAF_PRE_HAS_HOST;
+    }
+    if *name == http::header::COOKIE {
+        return WAF_PRE_HAS_COOKIE | WAF_PRE_HAS_INSPECTED;
+    }
+    if *name == http::header::CONTENT_ENCODING {
+        return if val.is_empty() || val.trim().eq_ignore_ascii_case("identity") {
+            0
+        } else {
+            WAF_PRE_FALLBACK
+        };
+    }
+    if waf::is_default_inspected_header(s) {
+        WAF_PRE_HAS_INSPECTED
+    } else {
+        0
+    }
+}
+
+/// Zero-copy borrowed HTTP request view for L1 WAF fast-path evaluation in `plain.rs`
+/// (zero `String` allocations, zero `HeaderMap::clone`, direct `IpAddr` without format/parse).
+pub(crate) struct HttpDefenseView<'a> {
+    pub path: &'a str,
+    pub raw_uri: Option<&'a str>,
+    pub query: &'a str,
+    pub host: &'a str,
+    pub remote_ip: IpAddr,
+    pub headers: &'a http::HeaderMap,
+    pub pre_scan: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastDefenseOutcome {
+    /// Guaranteed semantically identical to full `evaluate()` returning `DefenseAction::Allow`
+    /// with zero hits, zero taint mutations, zero forensic events, and zero redirects/decoys.
+    CleanAllow,
+    /// Suspicious prefilter hit, decoy/canary candidate, tainted IP, non-UTF-8/spoofed header,
+    /// or overflow -> caller must fall back to full `serve_full` evaluation.
+    FallbackSlow,
+}
+
+#[inline]
+fn has_canary_cookie_candidate_http(c: &CompiledDefense, headers: &http::HeaderMap) -> bool {
+    !c.canary_cookie_names.is_empty()
+        && headers.get_all(http::header::COOKIE).iter().any(|v| {
+            v.to_str()
+                .map_or(true, |s| s.contains(gossip::CANARY_PREFIX))
+        })
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn extract_taint_discriminator_http(
+    c: &CompiledDefense,
+    headers: &http::HeaderMap,
+) -> (u64, bool) {
+    let last_utf8 = |name: &str| -> Option<&str> {
+        let mut last = None;
+        for v in headers.get_all(name) {
+            if let Ok(s) = v.to_str() {
+                last = Some(s);
+            }
+        }
+        last.filter(|s| !s.is_empty())
+    };
+    match c.policy.taint.key_mode {
+        taint::TaintKeyMode::Ip => (0, false),
+        taint::TaintKeyMode::IpUa => (
+            last_utf8("user-agent").map_or(0, taint::discriminator_hash),
+            false,
+        ),
+        taint::TaintKeyMode::IpHeader => (
+            c.key_header_lower
+                .as_deref()
+                .and_then(last_utf8)
+                .map_or(0, taint::discriminator_hash),
+            false,
+        ),
+        taint::TaintKeyMode::Cookie => {
+            if let Some(ck) = c.policy.taint.key_cookie.as_deref() {
+                let needle = ck.as_bytes();
+                for h in headers.get_all(http::header::COOKIE) {
+                    for part in h.as_bytes().split(|&b| b == b';') {
+                        let trimmed = part.trim_ascii();
+                        if let Some(eq) = trimmed.iter().position(|&b| b == b'=')
+                            && trimmed[..eq].trim_ascii_end() == needle
+                            && let Ok(val) =
+                                std::str::from_utf8(trimmed[eq + 1..].trim_ascii_start())
+                            && !val.is_empty()
+                        {
+                            return (taint::discriminator_hash(val), true);
+                        }
+                    }
+                }
+            }
+            (0, false)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn fast_check_clean_http(c: &CompiledDefense, view: &HttpDefenseView<'_>) -> bool {
+    if !c.custom_rules.is_empty() && c.custom_prefilter.is_none() {
+        return false;
+    }
+    if let Some(pre) = view.pre_scan
+        && (pre & WAF_PRE_FALLBACK) != 0
+    {
+        return false;
+    }
+    let mut fields: [std::mem::MaybeUninit<(&[u8], CleanMode)>; 16] =
+        [const { std::mem::MaybeUninit::uninit() }; 16];
+    let mut cats = [0u8; 16];
+    let (mut nf, mut ovf) = (0usize, false);
+    macro_rules! push_f {
+        ($b:expr, $m:expr, $cat:expr) => {
+            if nf < 16 {
+                fields[nf].write(($b, $m));
+                cats[nf] = $cat;
+                nf += 1;
+            } else {
+                ovf = true;
+            }
+        };
+    }
+    let pb = view.path.as_bytes();
+    push_f!(pb, CleanMode::Plain, 1 << 0);
+    if let Some(raw) = view.raw_uri {
+        let rb = raw.as_bytes();
+        let same = rb.len() >= pb.len()
+            && &rb[..pb.len()] == pb
+            && rb.get(pb.len()).is_none_or(|&x| x == b'?');
+        if !same {
+            let rp = raw.split_once('?').map_or(raw, |(p, _)| p);
+            if !rp.is_empty() {
+                push_f!(rp.as_bytes(), CleanMode::Plain, 1 << 0);
+            }
+        }
+    }
+    if !view.query.is_empty() {
+        push_f!(view.query.as_bytes(), CleanMode::Query, 1 << 1);
+    }
+    let (mut ct_hdr, mut ua_chk, mut saw_host_hdr): (Option<&str>, Option<&[u8]>, bool) = (
+        None,
+        None,
+        view.pre_scan.is_some_and(|p| (p & WAF_PRE_HAS_HOST) != 0),
+    );
+    let (chk_s, has_ex, has_canary) = (
+        c.enabled_rulesets.has_bit(RulesetMask::SCANNER),
+        !c.extra_headers_lower.is_empty(),
+        !c.canary_cookie_names.is_empty(),
+    );
+    let skip_headers = !has_ex
+        && view
+            .pre_scan
+            .is_some_and(|p| (p & WAF_PRE_HAS_INSPECTED) == 0);
+    if !skip_headers {
+        for (hname, hval) in view.headers.iter() {
+            let Ok(val) = hval.to_str() else {
+                return false;
+            };
+            let name = hname.as_str();
+            let nb = name.as_bytes();
+            // Any spoofed internal `x-rgnix-*` header must go through `serve_full` stripping first.
+            if nb.len() >= 8 && &nb[..8] == b"x-rgnix-" {
+                return false;
+            }
+            if nb.len() == 4 && name == "host" {
+                saw_host_hdr = true;
+            }
+            if val.is_empty() {
+                if nb.len() == 12 && name == "content-type" {
+                    if ct_hdr.is_some() {
+                        return false;
+                    }
+                    ct_hdr = Some(val);
+                }
+                continue;
+            }
+            let m = match (nb.len(), nb.first().copied().unwrap_or(0)) {
+                (6, b'c') if name == "cookie" => {
+                    if has_canary && val.contains(gossip::CANARY_PREFIX) {
+                        return false;
+                    }
+                    Some((CleanMode::Cookie, 1u8 << 3))
+                }
+                (7, b'r') if name == "referer" => Some((CleanMode::Header, 1u8 << 2)),
+                (10, b'u') if name == "user-agent" => {
+                    if chk_s {
+                        if ua_chk.is_some() {
+                            return false;
+                        }
+                        ua_chk = Some(val.as_bytes());
+                    }
+                    Some((CleanMode::Header, 1u8 << 2))
+                }
+                (12, b'c') if name == "content-type" => {
+                    if ct_hdr.is_some() {
+                        return false;
+                    }
+                    ct_hdr = Some(val);
+                    Some((CleanMode::Header, 1u8 << 2))
+                }
+                (16, b'c') if name == "content-encoding" => {
+                    if !val.trim().eq_ignore_ascii_case("identity") {
+                        return false;
+                    }
+                    None
+                }
+                _ if waf::is_default_inspected_header(name)
+                    || (has_ex && c.extra_headers_lower.iter().any(|h| h == name)) =>
+                {
+                    Some((CleanMode::Header, 1u8 << 2))
+                }
+                _ => None,
+            };
+            if let Some((cm, cat)) = m {
+                push_f!(val.as_bytes(), cm, cat);
+            }
+        }
+    }
+    if !saw_host_hdr
+        && !view.host.is_empty()
+        && has_ex
+        && c.extra_headers_lower.iter().any(|h| h == "host")
+    {
+        push_f!(view.host.as_bytes(), CleanMode::Header, 1 << 2);
+    }
+    if ovf {
+        return false;
+    }
+    let slice =
+        unsafe { std::slice::from_raw_parts(fields.as_ptr().cast::<(&[u8], CleanMode)>(), nf) };
+    if !waf::fast_scan_request(slice, ua_chk, BuiltinEngine::global()) {
+        return false;
+    }
+    if let Some(cp) = &c.custom_prefilter {
+        return cp.check_clean(slice, &cats[..nf]);
+    }
+    true
+}
+
+/// Zero-copy URI/Header fast-path gate for `plain.rs`.
+/// Returns `CleanAllow` ONLY when full `evaluate()` is guaranteed to return `Allow` with zero side effects.
+#[inline(always)]
+pub(crate) fn try_fast_allow_http(
+    c: &CompiledDefense,
+    route_hash: u64,
+    view: &HttpDefenseView<'_>,
+    tt: &taint::TaintTable,
+    now: Instant,
+) -> FastDefenseOutcome {
+    let (mode, scope) = (c.policy.mode, c.policy.taint.scope);
+    if mode == DefenseMode::Off {
+        return FastDefenseOutcome::CleanAllow;
+    }
+    if !c.bypass_cidrs.is_empty() && c.is_bypass_ip(view.remote_ip) {
+        return FastDefenseOutcome::CleanAllow;
+    }
+    let inh = c.policy.taint.inherit_gateway_taint;
+    if c.policy.taint.enabled && !tt.is_empty_for(scope, inh) {
+        let rh = if scope == taint::TaintScope::Route {
+            route_hash
+        } else {
+            0
+        };
+        let rec = if c.has_composite_taint_key {
+            let (disc, cookie_only) = extract_taint_discriminator_http(c, view.headers);
+            tt.lookup_composite(Some(view.remote_ip), disc, cookie_only, rh, scope, inh, now)
+        } else {
+            tt.lookup(view.remote_ip, rh, scope, inh, now)
+        };
+        if rec.is_some() {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+    }
+    let pre_has_cookie = view.pre_scan.map(|p| (p & WAF_PRE_HAS_COOKIE) != 0);
+    if c.decoy_index
+        .might_match_http(view.path, view.query, view.headers, pre_has_cookie)
+    {
+        return FastDefenseOutcome::FallbackSlow;
+    }
+    let has_waf = !c.enabled_rulesets.is_empty() || !c.custom_rules.is_empty();
+    if !has_waf {
+        if pre_has_cookie != Some(false) && has_canary_cookie_candidate_http(c, view.headers) {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+        return FastDefenseOutcome::CleanAllow;
+    }
+    if fast_check_clean_http(c, view) {
+        FastDefenseOutcome::CleanAllow
+    } else {
+        FastDefenseOutcome::FallbackSlow
+    }
+}
+
 /// Evaluates L1 defense (zero heap allocations & 32-byte register return on clean requests).
 pub fn evaluate(
     c: &CompiledDefense,

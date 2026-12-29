@@ -317,7 +317,8 @@ pub struct TaintEntryView {
 
 #[repr(align(64))]
 struct ShardFilter {
-    words: Box<[AtomicU64]>,
+    words: OnceLock<Box<[AtomicU64]>>,
+    count: usize,
     mask: usize,
 }
 impl ShardFilter {
@@ -330,11 +331,20 @@ impl ShardFilter {
     }
     fn new(per_shard_cap: usize) -> Self {
         let count = Self::words_for_capacity(per_shard_cap);
-        let words: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
         Self {
-            words: words.into_boxed_slice(),
+            words: OnceLock::new(),
+            count,
             mask: count - 1,
         }
+    }
+    #[inline]
+    fn words_init(&self) -> &[AtomicU64] {
+        self.words.get_or_init(|| {
+            (0..self.count)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
     }
     #[inline]
     fn word_index(&self, h: u64) -> usize {
@@ -355,22 +365,35 @@ impl ShardFilter {
     }
     #[inline]
     fn might_contain(&self, h: u64) -> bool {
+        let Some(words) = self.words.get() else {
+            return false;
+        };
         let (w, m) = self.wm(h);
-        (self.words[w].load(Ordering::Acquire) & m) == m
+        (words[w].load(Ordering::Acquire) & m) == m
     }
     #[inline]
     fn insert(&self, h: u64) {
+        let words = self.words_init();
         let (w, m) = self.wm(h);
-        self.words[w].fetch_or(m, Ordering::Release);
+        words[w].fetch_or(m, Ordering::Release);
     }
     #[inline]
     fn store_word_if_changed(&self, word_idx: usize, val: u64) {
-        let dst = &self.words[word_idx];
+        let Some(words) = self.words.get() else {
+            return;
+        };
+        let dst = &words[word_idx];
         if dst.load(Ordering::Relaxed) != val {
             dst.store(val, Ordering::Release);
         }
     }
-    fn rebuild_from_hashes(&self, scratch: &mut [u64], hashes: impl Iterator<Item = u64>) {
+    fn rebuild_from_hashes(&self, scratch: &mut Vec<u64>, hashes: impl Iterator<Item = u64>) {
+        if self.words.get().is_none() {
+            return;
+        }
+        if scratch.len() != self.count {
+            scratch.resize(self.count, 0);
+        }
         scratch.fill(0);
         for h in hashes {
             let (i, m) = self.wm(h);
@@ -381,7 +404,10 @@ impl ShardFilter {
         }
     }
     fn clear_all(&self) {
-        for dst in &self.words {
+        let Some(words) = self.words.get() else {
+            return;
+        };
+        for dst in words {
             if dst.load(Ordering::Relaxed) != 0 {
                 dst.store(0, Ordering::Release);
             }
@@ -392,17 +418,17 @@ impl ShardFilter {
 struct Shard {
     entries: HashMap<TaintKey, TaintEntry>,
     route_counts: HashMap<u64, usize>,
-    filter_scratch: Box<[u64]>,
+    filter_scratch: Vec<u64>,
     max_entries: usize,
     max_per_route: usize,
 }
 impl Shard {
-    fn new(max: usize, filter_words: usize) -> Self {
+    fn new(max: usize, _filter_words: usize) -> Self {
         let m = max.max(1);
         Self {
             entries: HashMap::new(),
             route_counts: HashMap::new(),
-            filter_scratch: vec![0u64; filter_words].into_boxed_slice(),
+            filter_scratch: Vec::new(),
             max_entries: m,
             max_per_route: (m / 4).max(1),
         }
@@ -593,7 +619,7 @@ impl TaintTable {
                 ));
             }
             let f = &self.filters[idx];
-            let mut expected_words = vec![0u64; f.words.len()];
+            let mut expected_words = vec![0u64; f.count];
             let mut route_tally: HashMap<u64, usize> = HashMap::new();
             for (&k, e) in &s.entries {
                 let h = k.mix();
@@ -621,7 +647,10 @@ impl TaintTable {
                 }
             }
             for (wi, &exp) in expected_words.iter().enumerate() {
-                let got = f.words[wi].load(Ordering::Acquire);
+                let got = f
+                    .words
+                    .get()
+                    .map_or(0, |words| words[wi].load(Ordering::Acquire));
                 if got != exp {
                     return Err(format!(
                         "shard {idx} Bloom word {wi} drifted: got {got:#x}, expected {exp:#x}"
@@ -1299,15 +1328,12 @@ mod tests {
     fn shard_bloom_filter_scales_with_capacity_and_keeps_low_fp_rate_at_default_65536() {
         let tt = TaintTable::new(DEFAULT_TAINT_CAPACITY);
         assert!(
-            tt.filters[0].words.len() >= 256 && tt.filters[0].words.len().is_power_of_two(),
+            tt.filters[0].count >= 256 && tt.filters[0].count.is_power_of_two(),
             "expected >= 256 words (>= 16 bits/entry) per shard at default 65536 capacity, got {}",
-            tt.filters[0].words.len()
+            tt.filters[0].count
         );
         let max_tt = TaintTable::new(MAX_TAINT_CAPACITY);
-        assert!(
-            max_tt.filters[0].words.len() >= 4096
-                && max_tt.filters[0].words.len().is_power_of_two()
-        );
+        assert!(max_tt.filters[0].count >= 4096 && max_tt.filters[0].count.is_power_of_two());
 
         let now = Instant::now();
         // Fill 1024 entries directly into shards to test real saturation at default capacity.

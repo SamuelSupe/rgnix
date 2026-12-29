@@ -584,6 +584,52 @@ impl Http1Transaction for Server {
         ret.map(|()| encoder)
     }
 
+    #[cfg(feature = "rgnix-extensions")]
+    #[inline]
+    fn encode_pre_encoded(
+        msg: Encode<'_, Self::Outgoing>,
+        pre: &crate::ext::PreEncodedHead,
+        dst: &mut Vec<u8>,
+    ) -> Option<crate::Result<Encoder>> {
+        if msg.head.version != Version::HTTP_11
+            || msg.head.subject.as_u16() != pre.status
+            || !msg.head.headers.is_empty()
+            || msg.req_method == &Some(Method::CONNECT)
+            || msg.title_case_headers
+            || !msg.head.extensions.is_empty()
+        {
+            return None;
+        }
+        let is_last = !msg.keep_alive || pre.close;
+        let body_len = if !Server::can_have_body(msg.req_method.as_ref(), msg.head.subject) {
+            0
+        } else {
+            pre.body_len
+        };
+        let need_date = !pre.has_date && msg.date_header;
+        dst.reserve(
+            pre.bytes.len()
+                + if is_last { 19 } else { 0 }
+                + if need_date {
+                    date::DATE_VALUE_LENGTH + 8
+                } else {
+                    2
+                },
+        );
+        extend(dst, &pre.bytes);
+        if is_last {
+            extend(dst, b"connection: close\r\n");
+        }
+        if need_date {
+            extend(dst, b"date: ");
+            date::extend(dst);
+            extend(dst, b"\r\n\r\n");
+        } else {
+            extend(dst, b"\r\n");
+        }
+        Some(Ok(Encoder::length(body_len).set_last(is_last)))
+    }
+
     fn on_error(err: &crate::Error) -> Option<MessageHead<Self::Outgoing>> {
         use crate::error::Kind;
         let status = match *err.kind() {

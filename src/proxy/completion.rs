@@ -235,82 +235,20 @@ impl Proxy {
             && defense.policy.taint.response_feedback.enabled
         {
             let ip_opt = crate::defense::taint::parse_ip_fast(&ctx.request.remote_addr);
-            if !ip_opt.is_some_and(|ip| defense.is_bypass_ip(ip)) {
-                let rf = &defense.policy.taint.response_feedback;
-                let scope = defense.policy.taint.scope;
-                let rh = if scope == crate::defense::taint::TaintScope::Route {
-                    crate::defense::taint::route_hash(&route.id)
-                } else {
-                    0
-                };
-                let (disc, cookie_only) = if defense.has_composite_taint_key {
-                    crate::defense::extract_taint_discriminator(defense, &ctx.request)
-                } else {
-                    (0, false)
-                };
-                let now = Instant::now();
-                if let Some(trigger) = self.shared.response_feedback.observe_composite(
-                    scope,
-                    rh,
-                    ip_opt,
-                    disc,
-                    cookie_only,
-                    status,
-                    std::time::Duration::from_secs(rf.window_secs),
-                    rf.not_found_threshold,
-                    rf.auth_fail_threshold,
-                    now,
-                ) {
-                    let t = &defense.policy.taint;
-                    let upd = self.shared.taint.record_composite(
-                        ip_opt,
-                        disc,
-                        cookie_only,
-                        rh,
-                        scope,
-                        rf.taint_points,
-                        crate::defense::taint::TaintLevel::Suspicious,
-                        t.trap_score,
-                        t.ban_score,
-                        defense.taint_ttl,
-                        trigger.reason(),
-                        now,
-                    );
-                    let rlbl = self.shared.telemetry.label("route", &route.id);
-                    self.shared
-                        .telemetry
-                        .defense_response_feedback
-                        .with_label_values(&[rlbl, trigger.reason()])
-                        .inc();
-                    let ts = self.shared.taint.stats();
-                    self.shared
-                        .telemetry
-                        .defense_taint_entries
-                        .with_label_values(&["gateway"])
-                        .set(ts.gateway_entries as i64);
-                    self.shared
-                        .telemetry
-                        .defense_taint_entries
-                        .with_label_values(&["route"])
-                        .set(ts.route_entries as i64);
-                    if upd.should_emit_xdp_ban
-                        && t.xdp_ban.enabled
-                        && scope == crate::defense::taint::TaintScope::Gateway
-                        && let Some(ip) = ip_opt
-                        && !defense.is_no_xdp_ban_ip(ip)
-                    {
-                        let reason = format!("defense:{}", trigger.reason());
-                        self.shared
-                            .ban_client
-                            .ban_ip(ip, defense.xdp_ban_ttl.as_secs(), &reason);
-                        self.shared
-                            .telemetry
-                            .defense_xdp_bans
-                            .with_label_values(&[trigger.reason()])
-                            .inc();
-                    }
-                }
-            }
+            let (disc, cookie_only) = if defense.has_composite_taint_key {
+                crate::defense::extract_taint_discriminator(defense, &ctx.request)
+            } else {
+                (0, false)
+            };
+            record_defense_response_feedback(
+                &self.shared,
+                &route.id,
+                defense,
+                ip_opt,
+                disc,
+                cookie_only,
+                status,
+            );
         }
         if let Some(variant) = ctx.staining.variant.as_deref() {
             let route_label = self.shared.telemetry.label("route", route_id);
@@ -497,6 +435,89 @@ impl Proxy {
                 },
             );
             self.shared.telemetry.access(path.to_path_buf(), line);
+        }
+    }
+}
+
+pub(crate) fn record_defense_response_feedback(
+    shared: &crate::runtime::Shared,
+    route_id: &str,
+    defense: &crate::defense::CompiledDefense,
+    ip_opt: Option<std::net::IpAddr>,
+    disc: u64,
+    cookie_only: bool,
+    status: u16,
+) {
+    if ip_opt.is_some_and(|ip| defense.is_bypass_ip(ip)) {
+        return;
+    }
+    let rf = &defense.policy.taint.response_feedback;
+    let scope = defense.policy.taint.scope;
+    let rh = if scope == crate::defense::taint::TaintScope::Route {
+        crate::defense::taint::route_hash(route_id)
+    } else {
+        0
+    };
+    let now = Instant::now();
+    if let Some(trigger) = shared.response_feedback.observe_composite(
+        scope,
+        rh,
+        ip_opt,
+        disc,
+        cookie_only,
+        status,
+        std::time::Duration::from_secs(rf.window_secs),
+        rf.not_found_threshold,
+        rf.auth_fail_threshold,
+        now,
+    ) {
+        let t = &defense.policy.taint;
+        let upd = shared.taint.record_composite(
+            ip_opt,
+            disc,
+            cookie_only,
+            rh,
+            scope,
+            rf.taint_points,
+            crate::defense::taint::TaintLevel::Suspicious,
+            t.trap_score,
+            t.ban_score,
+            defense.taint_ttl,
+            trigger.reason(),
+            now,
+        );
+        let rlbl = shared.telemetry.label("route", route_id);
+        shared
+            .telemetry
+            .defense_response_feedback
+            .with_label_values(&[rlbl, trigger.reason()])
+            .inc();
+        let ts = shared.taint.stats();
+        shared
+            .telemetry
+            .defense_taint_entries
+            .with_label_values(&["gateway"])
+            .set(ts.gateway_entries as i64);
+        shared
+            .telemetry
+            .defense_taint_entries
+            .with_label_values(&["route"])
+            .set(ts.route_entries as i64);
+        if upd.should_emit_xdp_ban
+            && t.xdp_ban.enabled
+            && scope == crate::defense::taint::TaintScope::Gateway
+            && let Some(ip) = ip_opt
+            && !defense.is_no_xdp_ban_ip(ip)
+        {
+            let reason = format!("defense:{}", trigger.reason());
+            shared
+                .ban_client
+                .ban_ip(ip, defense.xdp_ban_ttl.as_secs(), &reason);
+            shared
+                .telemetry
+                .defense_xdp_bans
+                .with_label_values(&[trigger.reason()])
+                .inc();
         }
     }
 }

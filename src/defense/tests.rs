@@ -1540,3 +1540,166 @@ fn bench_decoy_packs_and_custom_rules_fast_path() {
         iters as f64 / dt.as_secs_f64()
     );
 }
+
+#[test]
+fn differential_http_fast_allow_never_has_false_negatives_vs_full_evaluate() {
+    use crate::defense::{FastDefenseOutcome, HttpDefenseView, try_fast_allow_http};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let mut p = owasp_policy();
+    p.waf.body_inspect.mode = "off".into();
+    p.waf.extra_headers = vec!["x-custom-id".into(), "host".into()];
+    p.waf.custom_rules.push(waf::CustomRuleSpec {
+        id: "CUSTOM-001".into(),
+        targets: vec!["path".into(), "header:x-custom-id".into()],
+        pattern: "(?i)evil-token".into(),
+        score: 10,
+        action: Some("block".into()),
+        ..Default::default()
+    });
+    p.deception.decoy_packs = vec!["k8s-secrets".into(), "git-devops".into()];
+    p.deception.decoys.push(deception::DecoySpec {
+        name: "canary-admin".into(),
+        match_paths: vec!["/secret-admin".into()],
+        canary_cookie: Some("rgnix_c".into()),
+        ..Default::default()
+    });
+    p.bypass_cidrs = vec!["10.99.0.0/16".into()];
+    let compiled = p.compile(None, None).unwrap();
+    let tt = taint::TaintTable::new(1024);
+    let now = Instant::now();
+    let tainted_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77));
+    tt.record(
+        tainted_ip,
+        0,
+        taint::TaintScope::Gateway,
+        25,
+        taint::TaintLevel::Banned,
+        10,
+        25,
+        std::time::Duration::from_secs(600),
+        "sqli",
+        now,
+    );
+
+    let paths = [
+        "/api/v1/items",
+        "/api/v1/users/42",
+        "/secret-admin",
+        "/.git/config",
+        "/api/evil-token/x",
+        "/search",
+        "/%2e%2e/etc/passwd",
+    ];
+    let queries = [
+        "",
+        "page=1&limit=20",
+        "id=1' OR '1'='1",
+        "q=<script>alert(1)</script>",
+    ];
+    let header_cases: Vec<Vec<(&str, Vec<u8>)>> = vec![
+        vec![("user-agent", b"Mozilla/5.0 Chrome/124".to_vec())],
+        vec![("user-agent", b"sqlmap/1.8".to_vec())],
+        vec![("cookie", b"session=abc123".to_vec())],
+        vec![("cookie", b"rgnix_c=cnry_fake".to_vec())],
+        vec![("cookie", b"s=' UNION SELECT 1--".to_vec())],
+        vec![("x-custom-id", b"safe-123".to_vec())],
+        vec![("x-custom-id", b"prefix-evil-token".to_vec())],
+        vec![("x-rgnix-defense-action", b"allow".to_vec())],
+        vec![("referer", vec![0xff, 0xfe, b'a'])],
+        vec![("content-encoding", b"gzip".to_vec())],
+        vec![
+            ("user-agent", b"Mozilla/5.0".to_vec()),
+            ("user-agent", b"sqlmap".to_vec()),
+        ],
+    ];
+    let ips = [
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+        tainted_ip,
+        IpAddr::V4(Ipv4Addr::new(10, 99, 1, 2)),
+    ];
+
+    let route_id = "diff-route";
+    let rh = taint::route_hash(route_id);
+    let mut fast_allows = 0usize;
+    let mut fallbacks = 0usize;
+
+    for &ip in &ips {
+        for &path in &paths {
+            for &query in &queries {
+                for hlist in &header_cases {
+                    let mut hm = http::HeaderMap::new();
+                    for (k, v) in hlist {
+                        let name = http::header::HeaderName::from_bytes(k.as_bytes()).unwrap();
+                        let val = http::header::HeaderValue::from_bytes(v).unwrap();
+                        hm.append(name, val);
+                    }
+                    let raw_uri = if query.is_empty() {
+                        path.to_owned()
+                    } else {
+                        format!("{path}?{query}")
+                    };
+                    let mut pre_flags = 0u8;
+                    for (k, v) in hm.iter() {
+                        pre_flags |= scan_http_header_flag(k, v);
+                    }
+                    let view = HttpDefenseView {
+                        path,
+                        raw_uri: Some(&raw_uri),
+                        query,
+                        host: "example.test",
+                        remote_ip: ip,
+                        headers: &hm,
+                        pre_scan: None,
+                    };
+                    let view_pre = HttpDefenseView {
+                        path,
+                        raw_uri: Some(&raw_uri),
+                        query,
+                        host: "example.test",
+                        remote_ip: ip,
+                        headers: &hm,
+                        pre_scan: Some(pre_flags),
+                    };
+                    let fast = try_fast_allow_http(&compiled, rh, &view, &tt, now);
+                    let fast_pre = try_fast_allow_http(&compiled, rh, &view_pre, &tt, now);
+                    assert_eq!(
+                        fast, fast_pre,
+                        "pre_scan mismatch on path={path:?} query={query:?} headers={hlist:?}"
+                    );
+                    let req = crate::script::RequestData {
+                        method: "GET".into(),
+                        path: path.into(),
+                        query: query.into(),
+                        host: "example.test".into(),
+                        remote_addr: ip.to_string(),
+                        headers: crate::script::RequestHeaders::from_http(&hm),
+                        ..Default::default()
+                    };
+                    let full = evaluate(&compiled, route_id, &req, Some(&raw_uri), &tt, now);
+                    if fast == FastDefenseOutcome::CleanAllow {
+                        fast_allows += 1;
+                        assert_eq!(
+                            full.effective_action,
+                            DefenseAction::Allow,
+                            "FALSE NEGATIVE: fast_allow returned CleanAllow on path={path:?} query={query:?} ip={ip} headers={hlist:?}, full={full:?}"
+                        );
+                        assert!(full.hits.is_empty(), "hits on fast allow: {full:?}");
+                        assert!(!full.forensic_triggered);
+                        assert!(!full.should_emit_xdp_ban);
+                        assert!(!full.was_trapped);
+                        assert_eq!(full.request_score, 0);
+                        assert_eq!(full.taint_boost, 0);
+                    } else {
+                        fallbacks += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(fast_allows > 20, "expected clean requests to hit fast path");
+    assert!(
+        fallbacks > 50,
+        "expected dirty/tainted/decoy requests to fall back"
+    );
+}

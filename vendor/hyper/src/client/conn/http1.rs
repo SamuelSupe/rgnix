@@ -359,6 +359,13 @@ where
         self.closed
     }
 
+    /// Release oversized empty read/write buffers on an idle pooled connection.
+    pub fn shrink_idle_buffers(&mut self, read_cap_limit: usize) {
+        if !self.closed {
+            self.inner.shrink_idle_buffers(read_cap_limit);
+        }
+    }
+
     /// Check an idle connection for EOF or unsolicited bytes through the same
     /// buffered IO/TLS reader. Busy connections and EOF retain normal driving
     /// and shutdown. Pending alone does not promise request readiness; also

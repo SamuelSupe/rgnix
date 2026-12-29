@@ -490,6 +490,11 @@ where
         !self.is_read_closed() && !self.is_mid_message() && !self.has_buffered_write()
     }
 
+    #[cfg(feature = "rgnix-extensions")]
+    pub(crate) fn shrink_idle_buffers(&mut self, read_cap_limit: usize) {
+        self.io.shrink_idle_buffers(read_cap_limit);
+    }
+
     // This will check to make sure the io object read is empty.
     //
     // This should only be called for Clients wanting to enter the idle
@@ -695,6 +700,70 @@ where
                 Writing::KeepAlive
             };
         }
+    }
+
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    pub(crate) fn write_head_pre_encoded(
+        &mut self,
+        head: MessageHead<T::Outgoing>,
+        body: Option<BodyLength>,
+        pre: crate::ext::PreEncodedHead,
+    ) {
+        if let Some(encoder) = self.encode_head_pre_encoded(head, body, pre) {
+            self.state.writing = if !encoder.is_eof() {
+                Writing::Body(encoder)
+            } else if encoder.is_last() {
+                Writing::Closed
+            } else {
+                Writing::KeepAlive
+            };
+        }
+    }
+
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    fn encode_head_pre_encoded(
+        &mut self,
+        mut head: MessageHead<T::Outgoing>,
+        body: Option<BodyLength>,
+        pre: crate::ext::PreEncodedHead,
+    ) -> Option<Encoder> {
+        debug_assert!(self.can_write_head());
+        if T::is_server()
+            && self.state.version == Version::HTTP_11
+            && head.version == Version::HTTP_11
+        {
+            if pre.close {
+                self.state.disable_keep_alive();
+            }
+            let buf = self.io.headers_buf();
+            if let Some(res) = T::encode_pre_encoded(
+                Encode {
+                    head: &mut head,
+                    body: None,
+                    keep_alive: self.state.wants_keep_alive(),
+                    req_method: &mut self.state.method,
+                    title_case_headers: self.state.title_case_headers,
+                    date_header: self.state.date_header,
+                },
+                &pre,
+                buf,
+            ) {
+                return match res {
+                    Ok(encoder) => {
+                        debug_assert!(self.state.cached_headers.is_none());
+                        debug_assert!(head.headers.is_empty());
+                        self.state.cached_headers = Some(head.headers);
+                        Some(encoder)
+                    }
+                    Err(err) => {
+                        self.state.error = Some(err);
+                        self.state.writing = Writing::Closed;
+                        None
+                    }
+                };
+            }
+        }
+        self.encode_head(head, body)
     }
 
     #[cfg(all(feature = "rgnix-extensions", target_os = "linux"))]

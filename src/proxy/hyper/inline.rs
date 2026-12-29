@@ -126,12 +126,18 @@ impl IdleBuckets {
             Self::Small(v) => {
                 for (_, entries) in v.iter_mut() {
                     entries.retain(|e| e.expires > now);
+                    for entry in entries.iter_mut() {
+                        entry.exchange.connection.shrink_idle_buffers(16 * 1024);
+                    }
                 }
                 v.retain(|(_, entries)| !entries.is_empty());
             }
             Self::Large(m) => {
                 for entries in m.values_mut() {
                     entries.retain(|e| e.expires > now);
+                    for entry in entries.iter_mut() {
+                        entry.exchange.connection.shrink_idle_buffers(16 * 1024);
+                    }
                 }
                 m.retain(|_, entries| !entries.is_empty());
             }
@@ -299,7 +305,10 @@ impl Client {
         Box::pin(async move {
             let dial_started = Instant::now();
             let io = connector.connect(address).await.map_err(Failure::connect)?;
-            let (sender, connection) = http1::handshake(io)
+            let mut builder = http1::Builder::new();
+            builder.max_buf_size(65536);
+            let (sender, connection) = builder
+                .handshake(io)
                 .await
                 .map_err(|e| Failure::connect(e.into()))?;
             let connection = connection.into_inline();
@@ -352,10 +361,13 @@ impl Client {
         false
     }
 
-    fn put(&self, exchange: Exchange, finished: Instant) {
+    fn put(&self, mut exchange: Exchange, finished: Instant) {
         if self.maximum == 0 || self.keepalive.is_zero() || !exchange.connection.is_ready() {
             return;
         }
+        // Cap idle upstream buffers at 32 KiB so hot 16 KiB streaming connections avoid
+        // reallocating while oversized spikes never remain pinned in the idle pool.
+        exchange.connection.shrink_idle_buffers(32 * 1024);
         let Some(expires) = finished.checked_add(self.keepalive) else {
             return;
         };

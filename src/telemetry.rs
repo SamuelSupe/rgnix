@@ -5,6 +5,7 @@ mod request;
 mod runtime;
 pub mod sharded;
 pub(crate) use request::BackendMetrics;
+pub(crate) use request::DefenseRouteMetrics;
 pub(crate) use request::RouteMetrics;
 pub(crate) mod traffic;
 use anyhow::Result;
