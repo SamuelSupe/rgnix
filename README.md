@@ -3,6 +3,10 @@
 </p>
 
 <p align="center">
+  <img src="docs/assets/agent-rgnix-flow.en.png" alt="rgnix AutoLoop architecture. V1 responds to users while rgnix mirrors requests to V2 and V3. Only the release controller can shift live traffic." width="100%">
+</p>
+
+<p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="https://samuelsupe.github.io/rgnix/">Website</a> ·
   <a href="#quick-start">Quick&nbsp;start</a> ·
@@ -118,11 +122,7 @@ A coding agent proposes a routing rule. rgnix mirrors matching requests to the c
 [Experiment guide](docs/agent-gateway.md) · [Example manifest](examples/agent-experiment-gateway.yaml) · [Traffic experiment plugin](.agents/plugins/rgnix-traffic-experiment/README.md)
 
 <details>
-<summary><strong>Architecture, traffic mirroring, and release controls</strong></summary>
-
-<p align="center">
-  <img src="docs/assets/agent-rgnix-flow.en.png" alt="rgnix AutoLoop architecture. V1 responds to users while rgnix mirrors requests to V2 and V3. Only the release controller can shift live traffic." width="100%">
-</p>
+<summary><strong>Traffic mirroring and release controls</strong></summary>
 
 1. **Full-traffic auto-staining (even without RGL)** — Automatically reads Kubernetes `Service` labels (`rgnix.io/variant`, `app.kubernetes.io/version`, `rgnix.io/git-sha`), strips client-spoofed `x-rgnix-*` headers & `rgnix.*` W3C `baggage`, and injects authoritative `X-Rgnix-*` headers, `baggage`, and OTLP trace/log attributes (`rgnix.exp.id`, `rgnix.variant`, `rgnix.pair_id`, `rgnix.warmup`) while keeping Prometheus metrics strictly low-cardinality.
 2. **Guardrailed non-blocking multi-candidate shadowing (`MirrorGuard` + platform `mirrorBaseline`)** — Mirror production traffic asynchronously to up to 4 candidates (`V2`, `V3`, …) under platform-owned confidentiality & destination governance (`allowedTargetNamespaces`/`allowedTargetServices`, `mandatoryStripHeaders`, `redactQueryKeys`, fail-closed `redactJsonPointers`, `omitBody`, `X-Rgnix-Mirror-Classification`), fail-closed `allowHeaders` allowlists, `replaceHeaderFromSecret` read-only credential substitution, `allowedMethods` / `allowedPathPrefixes`, anti-self-mirror loop guards (`X-Rgnix-Mirror: true`), `X-Rgnix-Mirror-ReadOnly: true`, `warmup_until` cold-start staining, mandatory `expires_at` TTLs, and `budgetScope: cluster` QPS/concurrency caps. Slow or failing shadow backends **never** block primary responses (downstream shadow workloads remain responsible for independent read-only DB/IAM isolation).

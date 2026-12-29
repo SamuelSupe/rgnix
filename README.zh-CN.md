@@ -3,6 +3,10 @@
 </p>
 
 <p align="center">
+  <img src="docs/assets/agent-rgnix-flow.png" alt="rgnix AutoLoop 流量实验架构。镜像期间，V1 响应用户请求，rgnix 将请求异步复制给 V2 和 V3。只有发布控制器能调整线上流量权重。" width="100%">
+</p>
+
+<p align="center">
   <a href="README.md">English</a> ·
   <a href="https://samuelsupe.github.io/rgnix/zh/">官网</a> ·
   <a href="#3-分钟快速上手">快速上手</a> ·
@@ -119,11 +123,7 @@ curl --fail http://localhost:8080/health
 [实验指南](docs/agent-gateway.zh-CN.md) · [部署清单](examples/agent-experiment-gateway.yaml) · [流量实验插件](.agents/plugins/rgnix-traffic-experiment/README.md)
 
 <details>
-<summary><strong>架构图、流量镜像和发布控制</strong></summary>
-
-<p align="center">
-  <img src="docs/assets/agent-rgnix-flow.png" alt="rgnix AutoLoop 流量实验架构。镜像期间，V1 响应用户请求，rgnix 将请求异步复制给 V2 和 V3。只有发布控制器能调整线上流量权重。" width="100%">
-</p>
+<summary><strong>流量镜像和发布控制</strong></summary>
 
 1. **全流量自动染色（无需 RGL 即可生效）** — 自动从 Kubernetes `Service` 标签读取版本元数据（`rgnix.io/variant`、`app.kubernetes.io/version`、`rgnix.io/git-sha`），剥离客户端伪造的 `x-rgnix-*` 头与 `baggage` 中的 `rgnix.*` 键，权威注入 `X-Rgnix-*` 头、W3C `baggage` 与 OTLP 链路/日志属性（`rgnix.exp.id`、`rgnix.variant`、`rgnix.pair_id`、`rgnix.warmup`），同时保证 Prometheus 指标严格低基数。
 2. **硬护栏非阻塞多候选异步镜像（`MirrorGuard` + 平台 `mirrorBaseline`）** — 同时向最多 4 个候选版本（`V2`、`V3`…）异步复制生产流量，内置平台级目标白名单（`allowedTargetNamespaces`/`allowedTargetServices`）、强制敏感头剥离（`mandatoryStripHeaders`）、查询参数与 JSON 指针 fail-closed 脱敏（`redactQueryKeys`/`redactJsonPointers`）、`omitBody`、`X-Rgnix-Mirror-Classification`、fail-closed `allowHeaders` 白名单、`replaceHeaderFromSecret` 只读凭证替换、`allowedMethods` / `allowedPathPrefixes`、防自镜像环路（`X-Rgnix-Mirror: true`）、`X-Rgnix-Mirror-ReadOnly: true`、`warmup_until` 预热期隔离、强制 `expires_at` TTL 以及按副本分摊的 `budgetScope: cluster` QPS/并发上限。慢镜像或故障候选**绝不**阻塞主请求（下游影子服务仍须配合独立只读 DB/IAM 隔离）。
