@@ -1577,6 +1577,49 @@ pub struct Route {
     pub allowed_backends: BTreeMap<String, String>,
 }
 
+impl Route {
+    pub(crate) fn experiment_id(&self) -> Option<&str> {
+        self.plugin_config
+            .as_ref()
+            .and_then(|c| c.lookup("experiment_id"))
+            .or(self.settings.experiment.experiment_id.as_deref())
+            .or_else(|| self.rollout.as_ref()?.policy.experiment_id.as_deref())
+    }
+
+    pub(crate) fn is_canary_backend(&self, selected: &str) -> bool {
+        self.rollout
+            .as_ref()
+            .and_then(|r| r.fallback_backend())
+            .or_else(|| {
+                self.settings
+                    .gateway
+                    .as_ref()?
+                    .backends
+                    .iter()
+                    .filter_map(|(b, w)| b.as_deref().map(|k| (k, *w)))
+                    .max_by_key(|(_, w)| *w)
+                    .map(|(k, _)| k)
+            })
+            .is_some_and(|b| !b.is_empty() && b != selected)
+    }
+
+    pub(crate) fn experiment_bypassed(&self) -> bool {
+        if self.settings.experiment.experiments_disabled
+            || self.settings.experiment.is_expired_now()
+            || self
+                .rollout
+                .as_ref()
+                .is_some_and(|r| r.is_expired() || r.rolled_back())
+        {
+            return true;
+        }
+        self.plugin_config.as_ref().is_some_and(|c| {
+            c.lookup("enabled")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+        })
+    }
+}
+
 #[cfg(test)]
 impl Route {
     pub(crate) fn for_test(id: &str, matcher: PathMatch) -> Self {

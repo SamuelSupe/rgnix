@@ -294,9 +294,15 @@ fn static_subs() -> &'static [Value; 6] {
     static SUBS: OnceLock<[Value; 6]> = OnceLock::new();
     SUBS.get_or_init(|| {
         let env = |n: &str, f: &str| j!({"name": n, "valueFrom": {"fieldRef": {"fieldPath": f}}});
+        let mut pod_env = vec![env("POD_NAME", "metadata.name"), env("POD_IP", "status.podIP")];
+        for name in crate::telemetry::experiments::ENV {
+            if let Ok(value) = std::env::var(name) {
+                pod_env.push(j!({"name": name, "value": value}));
+            }
+        }
         let prb = |p: &str, i: u8, d: u8| j!({"httpGet": {"path": p, "port": 9090u16}, "initialDelaySeconds": i, "periodSeconds": d});
         [
-            j!([(env("POD_NAME", "metadata.name")), (env("POD_IP", "status.podIP"))]),
+            Value::Array(pod_env),
             j!({"limits": {"memory": "512Mi"}, "requests": {"cpu": "100m", "memory": "128Mi"}}),
             j!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true}),
             j!({"runAsNonRoot": true, "seccompProfile": {"type": "RuntimeDefault"}}),
@@ -397,7 +403,7 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
 
     let shutdown_cfg = cfg.and_then(|c| c.shutdown.as_ref()).filter(|s| s.enabled);
     if let Some(sh) = shutdown_cfg {
-        args.push("--drain-file=/var/run/rgnix/drain".into());
+        args.push(format!("--drain-file={}", sh.effective_drain_file()).into());
         args.push(format!("--shutdown-grace-seconds={}", sh.grace_seconds).into());
         args.push(format!("--shutdown-timeout-seconds={}", sh.timeout_seconds).into());
     }
@@ -452,13 +458,15 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     cont.insert("resources".into(), resources_val);
     cont.insert("securityContext".into(), csc.clone());
     if let Some(sh) = shutdown_cfg {
+        let drain_file = sh.effective_drain_file();
+        let drain_dir = sh.drain_mount_dir();
         cont.insert(
             "lifecycle".into(),
-            j!({"preStop": {"exec": {"command": ["/bin/sh", "-c", (format!("touch /var/run/rgnix/drain; sleep {}", sh.pre_stop_seconds))]}}}),
+            j!({"preStop": {"exec": {"command": ["rgnix", "drain-wait", "--file", drain_file, "--sleep", (sh.pre_stop_seconds.to_string())]}}} ),
         );
         cont.insert(
             "volumeMounts".into(),
-            j!([{"mountPath": "/var/run/rgnix", "name": "drain"}]),
+            j!([{"mountPath": drain_dir, "name": "drain"}]),
         );
     }
 
@@ -1923,6 +1931,7 @@ mod tests {
                 grace_seconds: 5,
                 timeout_seconds: 30,
                 termination_grace_period_seconds: 65,
+                drain_file: None,
             }),
             service: Some(ServiceConfigSpec {
                 service_type: Some("LoadBalancer".into()),
@@ -1987,6 +1996,46 @@ mod tests {
         assert!(args.contains(&"--drain-file=/var/run/rgnix/drain"));
         assert!(args.contains(&"--shutdown-grace-seconds=5"));
         assert!(args.contains(&"--shutdown-timeout-seconds=30"));
+        assert_eq!(
+            cont["lifecycle"]["preStop"]["exec"]["command"],
+            json!([
+                "rgnix",
+                "drain-wait",
+                "--file",
+                "/var/run/rgnix/drain",
+                "--sleep",
+                "12"
+            ])
+        );
+
+        // Custom drainFile must propagate to args, shell-free preStop, and volumeMounts.
+        let mut custom_cfg = effective.clone();
+        custom_cfg.shutdown.as_mut().unwrap().drain_file = Some("/run/custom-drain/marker".into());
+        custom_cfg.validate().unwrap();
+        let custom_bundle = desired_bundle(&gw, &OperatorOptions::default(), Some(&custom_cfg));
+        let custom_cont = &custom_bundle.deployment["spec"]["template"]["spec"]["containers"][0];
+        let custom_args: Vec<&str> = custom_cont["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(custom_args.contains(&"--drain-file=/run/custom-drain/marker"));
+        assert_eq!(
+            custom_cont["lifecycle"]["preStop"]["exec"]["command"],
+            json!([
+                "rgnix",
+                "drain-wait",
+                "--file",
+                "/run/custom-drain/marker",
+                "--sleep",
+                "12"
+            ])
+        );
+        assert_eq!(
+            custom_cont["volumeMounts"][0]["mountPath"],
+            "/run/custom-drain"
+        );
         assert!(args.contains(&"--threads=4"));
         assert!(args.contains(&"--max-inflight=4096"));
         assert!(args.contains(&"--max-plugin-instances=64"));

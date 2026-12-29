@@ -116,13 +116,15 @@ impl Shared {
             crate::tls_policy::init_crypto_provider();
             let connect_secs =
                 super::env_parse_clamped("RGNIX_AUTH_CONNECT_TIMEOUT_SECS", 3u64, 1, 30);
+            let request_secs =
+                super::env_parse_clamped("RGNIX_AUTH_REQUEST_TIMEOUT_SECS", 30u64, 1, 300);
             let idle_per_host =
                 super::env_parse_clamped("RGNIX_AUTH_POOL_IDLE_PER_HOST", 8usize, 1, 256);
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(connect_secs))
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(request_secs))
                 .pool_max_idle_per_host(idle_per_host)
                 .build()
                 .expect("build auth reqwest client")
@@ -262,6 +264,7 @@ impl Shared {
     }
 
     pub(super) fn new_arc(init: SharedInit<'_>) -> Arc<Self> {
+        init.telemetry.experiments.publish(&init.snapshot);
         Arc::new(Self {
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
             hyper_admission: crate::proxy::hyper::admission::Admission::new(
@@ -513,6 +516,7 @@ impl Shared {
         // Pre-prune retired labels BEFORE exposing the new snapshot so workers serving
         // `committed` never observe a full registry and latch `_overflow` in `OnceLock`.
         self.telemetry.prune_labels_for_snapshot(&committed);
+        self.telemetry.experiments.publish(&committed);
         self.snapshot.store(committed.clone());
         self.snapshot_seq.fetch_add(1, Ordering::Release);
         // Post-prune sweeps any retired label re-inserted by an in-flight request from

@@ -130,6 +130,6 @@ Secret/ConfigMap 位于控制器命名空间。使用系统信任的证书或不
 
 ## 实验 Baggage 透传与成对强制采样（v2.0）
 
-当 Gateway 路由启用 `RoutePolicy.spec.experiment` 时，rgnix 会在入口剥离客户端伪造的 `x-rgnix-*` 头与 `rgnix.*` baggage 项，向上游注入可信的 W3C `baggage`（`rgnix.exp.id`、`rgnix.variant`、`rgnix.traffic_type`、`rgnix.pair_id`、`rgnix.warmup` 等）与 `x-rgnix-*` 请求头，并让基线请求和影子镜像请求共享同一个 `rgnix.pair_id`。当命中镜像且启用 `forceTraceSample: true` 时，rgnix 会将 W3C `traceparent` 的采样位设为 `01`，确保主备链路成对完整采集。详见 [Agent 原生流量实验网关](agent-gateway.md)。
+在 Kubernetes Gateway 上，rgnix 会移除客户端提供的 `x-rgnix-*` 头和 `rgnix.*` baggage 条目。通过 `RoutePolicy.spec.traffic` 配置实验时，W3C `baggage` 中的 `rgnix.exp_id` 对应 Span 属性 `rgnix.exp.id`。每个被镜像的主请求与其影子请求共享 `rgnix.pair_id`，可结合 `rgnix.variant` 和 `rgnix.traffic_type` 配对分析。设置 `forceTraceSample: true` 后，网关对被镜像的请求设置 `traceparent` 采样标志 `01`。链路导出仍受队列和接收端限制。汇总分析见[实验指标](metrics.md#experiment-metrics)。
 
 协议参考：[W3C Trace Context](https://www.w3.org/TR/trace-context/)、[OTLP](https://opentelemetry.io/docs/specs/otlp/)、[HTTP span 状态约定](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)。

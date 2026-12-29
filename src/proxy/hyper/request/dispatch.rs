@@ -8,7 +8,7 @@ use crate::{
         error,
         hyper::{
             Listener,
-            body::{Payload, RequestBody, RequestGuard},
+            body::{Counters, Payload, RequestBody, RequestGuard},
             buffering, cache,
             io::Connection,
             prepared::{PreparedRoute, PreparedTarget},
@@ -19,6 +19,7 @@ use crate::{
         policy::Dispatch,
     },
     script,
+    telemetry::experiments::{Observation, Outcome},
 };
 use bytes::Bytes;
 use http::header;
@@ -386,6 +387,34 @@ fn prepare_upstream_request(
     })
 }
 
+// The outer upload deadline can cancel retry::send without returning a result.
+// Keep the body counters alive until that dispatch has been accounted for.
+struct ExperimentDispatch {
+    observation: Option<Observation>,
+    counts: Arc<Counters>,
+    outcome: Outcome,
+}
+
+impl Drop for ExperimentDispatch {
+    fn drop(&mut self) {
+        if let Some(obs) = self.observation.take() {
+            obs.finish(self.outcome, self.counts.request.load(Ordering::Relaxed));
+        }
+    }
+}
+
+fn is_upstream_timeout(error: &crate::error::Error) -> bool {
+    use crate::error::ErrorType;
+    matches!(
+        error.etype(),
+        ErrorType::HTTPStatus(504)
+            | ErrorType::Custom("UpstreamTimedout")
+            | ErrorType::ConnectTimedout
+            | ErrorType::ReadTimedout
+            | ErrorType::WriteTimedout
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finalize_upstream_response(
     result: crate::error::Result<Response<hyper::body::Incoming>>,
@@ -411,14 +440,7 @@ async fn finalize_upstream_response(
             if operation_expired {
                 return Err(error);
             }
-            let timeout = matches!(
-                error.etype(),
-                crate::error::ErrorType::HTTPStatus(504)
-                    | crate::error::ErrorType::Custom("UpstreamTimedout")
-                    | crate::error::ErrorType::ConnectTimedout
-                    | crate::error::ErrorType::ReadTimedout
-                    | crate::error::ErrorType::WriteTimedout
-            );
+            let timeout = is_upstream_timeout(&error);
             if let Some(session) = cache_session.as_mut()
                 && let Some(response) = session
                     .stale(
@@ -986,6 +1008,38 @@ pub(super) async fn dispatch_request(
             cache::Decision::Forward(session) => session,
         }
     };
+    let metrics = &listener.shared.telemetry.experiments;
+    let mut experiment = if metrics.enabled()
+        && !raw_connect
+        && !ctx.defense_exempt
+        && settings.gateway.is_some()
+        && let Some(id) = route.experiment_id()
+        && !route.experiment_bypassed()
+    {
+        let be = &selected.backend.backend;
+        let variant = be.tags.variant.as_deref().unwrap_or(&be.hostname);
+        let traffic = if route.is_canary_backend(&name) {
+            "canary"
+        } else {
+            "primary"
+        };
+        metrics
+            .start(
+                &route.id,
+                variant,
+                traffic,
+                Some(id),
+                settings.experiment.is_warming_up_now(),
+            )
+            .map(|obs| ExperimentDispatch {
+                observation: Some(obs),
+                counts: guard.counts.clone(),
+                // Selection and preparation errors return before retry::send.
+                outcome: Outcome::Error,
+            })
+    } else {
+        None
+    };
     let backend = match guard.proxy.select_endpoint(ctx) {
         Ok(backend) => backend,
         Err(error) => {
@@ -1033,6 +1087,9 @@ pub(super) async fn dispatch_request(
         websocket,
         extended.is_some(),
     )?;
+    if let Some(dispatch) = &mut experiment {
+        dispatch.outcome = Outcome::Cancelled;
+    }
     let result = retry::send(
         request,
         &upload,
@@ -1042,6 +1099,18 @@ pub(super) async fn dispatch_request(
         informational_sent,
     )
     .await;
+    if let Some(mut dispatch) = experiment {
+        dispatch.outcome = match &result {
+            Ok(response) => Outcome::Http(response.status().as_u16()),
+            Err(e)
+                if is_upstream_timeout(e)
+                    || matches!(e.etype(), crate::error::ErrorType::TLSHandshakeTimedout) =>
+            {
+                Outcome::Timeout
+            }
+            Err(_) => Outcome::Error,
+        };
+    }
     finalize_upstream_response(
         result,
         listener,

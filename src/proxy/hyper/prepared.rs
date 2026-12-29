@@ -74,6 +74,7 @@ struct ClientKey {
     read: std::time::Duration,
     write: std::time::Duration,
     keepalive: std::time::Duration,
+    max_buf_size: usize,
     transport: [u8; 32],
     backend: usize,
 }
@@ -90,6 +91,7 @@ struct Clients {
     worker_siblings: Vec<super::inline::Siblings>,
     maximum: usize,
     keepalive: std::time::Duration,
+    max_buf_size: usize,
 }
 
 #[inline]
@@ -109,6 +111,7 @@ impl PreparedTarget {
                 Some(clients.worker_siblings[idx].clone()),
                 clients.maximum,
                 clients.keepalive,
+                clients.max_buf_size,
             )
         })
     }
@@ -322,6 +325,8 @@ impl Prepared {
                         };
                         (t, d)
                     };
+                    let max_buf_size =
+                        super::upstream_max_header_buf_size(settings.proxy.buffer_size);
                     // A reused backend is the same validated configuration, including
                     // endpoint membership. Changed credentials or transport never share pools.
                     let key = ClientKey {
@@ -331,6 +336,7 @@ impl Prepared {
                         read: settings.read_timeout,
                         write: settings.write_timeout,
                         keepalive: settings.keepalive,
+                        max_buf_size,
                         transport: transport_digest,
                         backend: Arc::as_ptr(&backend.backend) as usize,
                     };
@@ -358,8 +364,9 @@ impl Prepared {
                             .pool_max_idle_per_host(per_worker_pool)
                             .shared_idle_budget(idle_budget.clone())
                             .retry_canceled_requests(false)
+                            .http1_max_buf_size(max_buf_size)
                             .http2_only(transport.protocol == crate::upstream::Protocol::Http2)
-                            .http2_max_header_list_size(65536);
+                            .http2_max_header_list_size(max_buf_size.min(u32::MAX as usize) as u32);
                         let observer_telemetry = telemetry.clone();
                         let label = name.clone();
                         let observed = backend.clone();
@@ -409,6 +416,7 @@ impl Prepared {
                             worker_siblings: worker_siblings[..client_workers].to_vec(),
                             maximum: per_worker_pool,
                             keepalive: settings.keepalive,
+                            max_buf_size,
                             builder,
                             connector,
                             workers: (0..client_workers).map(|_| OnceLock::new()).collect(),

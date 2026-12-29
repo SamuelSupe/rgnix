@@ -36,13 +36,17 @@ fn init_coarse_clock() -> std::time::Instant {
                 COARSE_UNIX_MILLIS.store(millis, Ordering::Relaxed);
             }
         };
+        let tick_ms = crate::runtime::env_parse_clamped("RGNIX_COARSE_CLOCK_TICK_MS", 2u64, 1, 100);
+        let sync_ms =
+            crate::runtime::env_parse_clamped("RGNIX_COARSE_CLOCK_SYNC_MS", 32u64, tick_ms, 1000);
+        let sync_every = (sync_ms / tick_ms).max(1) as u32;
         match std::thread::Builder::new()
             .name("rgnix-clock".into())
             .spawn(move || {
                 let mut tick = 0u32;
                 let mut last_ms = 0u64;
                 loop {
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(tick_ms));
                     let ms = std::time::Instant::now()
                         .saturating_duration_since(origin)
                         .as_millis()
@@ -51,7 +55,8 @@ fn init_coarse_clock() -> std::time::Instant {
                     last_ms = ms;
                     COARSE_OFFSET_MS.store(ms, Ordering::Relaxed);
                     tick = tick.wrapping_add(1);
-                    if (tick & 15) == 0 {
+                    if tick >= sync_every {
+                        tick = 0;
                         publish_date();
                     } else if delta > 0 {
                         COARSE_UNIX_MILLIS.fetch_add(delta, Ordering::Relaxed);

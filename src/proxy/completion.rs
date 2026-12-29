@@ -250,27 +250,21 @@ impl Proxy {
                 status,
             );
         }
-        if let Some(variant) = ctx.staining.variant.as_deref() {
-            let route_label = self.shared.telemetry.label("route", route_id);
-            let variant_label = self.shared.telemetry.label("variant", variant);
-            let traffic_type = if ctx.staining.traffic_type.is_empty() {
-                "primary"
-            } else {
-                ctx.staining.traffic_type
+        // Tagged requests are counted at the upstream header boundary alongside shadows.
+        let tel = &self.shared.telemetry;
+        if let Some(variant) = ctx.staining.variant.as_deref()
+            && (!tel.experiments.enabled() || ctx.staining.experiment_id.is_none())
+        {
+            let traffic = match ctx.staining.traffic_type {
+                "" => "primary",
+                t => t,
             };
-            let status_class = match status {
-                100..=199 => "1xx",
-                200..=299 => "2xx",
-                300..=399 => "3xx",
-                400..=499 => "4xx",
-                500..=599 => "5xx",
-                _ => "other",
-            };
-            self.shared
-                .telemetry
-                .experiment_requests
-                .with_label_values(&[route_label, variant_label, traffic_type, status_class])
-                .inc();
+            tel.experiments.record_legacy(
+                tel.label("route", route_id),
+                tel.label("variant", variant),
+                traffic,
+                status,
+            );
         }
         if let Some(trace) = &mut ctx.trace {
             ctx.staining.for_each_otlp_attr(|k, v| {

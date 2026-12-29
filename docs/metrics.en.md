@@ -117,7 +117,7 @@ Latency and request counts are recorded when each request or stage completes. Fo
 
 Historical route, backend and namespace counters share a limit of 2,048 configured identities. Additional identities merge into `_overflow` and increment the overflow counter. Paths, query parameters, client IPs, header values, bodies, tokens and error strings never become labels. Configured hosts, namespaces and owners can still appear in their respective operational metrics.
 
-Current backend, tenant and rollout metrics each expose up to 2,048 objects. `rgnix_metrics_omitted` counts the excess. The certificate limit remains 2,048 entries, and the external gate configuration allows up to 128 entries. Each scrape reads a current snapshot. Deleted backends and rollouts disappear immediately, while historical counters survive until the process restarts. Old requests or rollout history may retain tenant state. Metric families are sampled independently, so small timing differences can occur under changing load.
+Current backend, tenant and rollout metrics each expose up to 2,048 objects. `rgnix_metrics_omitted` counts the excess. The certificate limit remains 2,048 entries, and the external gate configuration allows up to 128 entries. Each scrape reads a current snapshot. Deleted backends and rollouts disappear immediately. Configuration updates also retire counters for removed routes, backends and experiments. Old requests or rollout history may retain tenant state. Metric families are sampled independently, so small timing differences can occur under changing load.
 
 Scraping starts no DNS queries, health checks or Kubernetes API requests and leaves routes, endpoint health and rollout stages unchanged. Concurrent scrapes use separate current-state samples so they cannot clear each other's GaugeVec. Cardinality limits bound process memory. For long-term Prometheus storage, also configure target labels, retention and sample budgets. See [Prometheus instrumentation practices](https://prometheus.io/docs/practices/instrumentation/).
 
@@ -190,19 +190,63 @@ For ordinary Hyper H1 requests, rgnix records when final headers arrive. This ti
 response header duration and idle expiry for completed connections. Header latency excludes subsequent pool return work.
 Streaming responses start the idle timer when the body actually completes. All precise timeout rules stay the same.
 
-## Agent-Native Experiment & MirrorGuard telemetry (v2.0)
+## Experiment and mirror metrics { #experiment-metrics }
 
-Prometheus metrics on experiment-enabled Gateway routes remain strictly low-cardinality: high-cardinality experiment fields (`rgnix.exp.id`, `rgnix.pair_id`, `rgnix.agent_task_id`, `rgnix.git.commit.sha`) are emitted **only** on OTLP traces/logs and upstream `X-Rgnix-*` / W3C `baggage` headers — never as Prometheus labels. Use the existing bounded operational counters to monitor shadow safety and guardrails:
+Detailed metrics are off by default (`metrics.experiments.enabled=false`). The existing `rgnix_experiment_requests_total{route,variant,traffic_type,status_class}` counts primary and canary requests on Gateway routes with version metadata. Enable detailed metrics to include individual shadow candidates and compare them with live traffic. Add these settings to your Helm values or set `RGNIX_EXPERIMENT_METRICS=true` on the gateway process and restart it. This switch controls telemetry only. Configure mirroring separately in the [experiment guide](agent-gateway.md).
+
+```yaml
+metrics:
+  experiments:
+    enabled: true
+    includeExperimentId: true
+    includeVariant: true
+    includeTrafficType: true
+    includeWarmup: true
+    maxActiveExperiments: 100
+    maxSeriesGroups: 512
+```
+
+The common labels are `route`, `experiment_id`, `variant` (Service label `rgnix.io/variant`, falling back to the Service name), `traffic_type` (`primary`, `canary`, `shadow`) and `warmup` (`true`, `false`). All four `include*` options default to `true`. Set one to `false` to omit that dimension and aggregate its values. The corresponding environment variables use the prefix `RGNIX_EXPERIMENT_METRICS_` with `INCLUDE_EXPERIMENT_ID`, `INCLUDE_VARIANT`, `INCLUDE_TRAFFIC_TYPE` or `INCLUDE_WARMUP`.
+
+Use a stable experiment ID of 1–128 bytes without control characters. The gateway takes it from `params.json` (`experiment_id`) or `RoutePolicy.spec.traffic.experimentId`, which defaults to the policy revision. Request IDs, pair IDs, task IDs and commit hashes stay out of metric labels.
+
+Once enabled, the existing request counter includes shadows. For live traffic totals, keep the `traffic_type` label and filter on `{traffic_type=~"primary|canary"}`. With ID labels enabled, ordinary live requests keep their count under `experiment_id=""`. With `includeExperimentId: false`, the counter covers only experiments with an ID. Detailed metrics cover Gateway upstream requests with a valid experiment ID. Cache hits, local responses before upstream selection, raw CONNECT tunnels and forensic traffic are excluded.
 
 | Metric | Meaning |
 |---|---|
-| `rgnix_mirror_requests_total{result}` | Shadow mirror outcomes (`succeeded`, `failed`, `timeout`, `budget_dropped`, `body_limit`, `loop_blocked`, `policy_blocked`, etc.) |
+| `rgnix_experiment_requests_total` | Common labels plus `status_class`. A live upstream request counts once across retries. Each dispatched shadow counts independently. HTTP 500 counts as `5xx`. An unavailable endpoint or a transport failure counts as `error`. Upstream timeouts use `timeout`. Live requests cancelled while awaiting response headers use `cancelled`. |
+| `rgnix_experiment_request_duration_seconds` | Histogram with common labels. Time from endpoint selection to response headers, failure or cancellation, excluding response body transfer. |
+| `rgnix_experiment_request_bytes_total` | Common labels. Request body bytes read by the end of the timed interval for live traffic or submitted after redaction for shadows. |
+| `rgnix_experiment_inflight` | Common labels. Current upstream requests awaiting headers or failure. |
+| `rgnix_experiment_mirror_dropped_total` | Common labels plus `reason` (`budget`, `body_limit`, `policy`, `protocol`, `loop`, `redaction`, `cancelled`). Counts drops per candidate. Sampling exclusions and forensic traffic are excluded. |
+| `rgnix_experiment_active` | Gauge by `route` and optional `experiment_id`. Reads 1 while active and 0 after expiry or rollback. The next configuration publication removes inactive experiments. |
+| `rgnix_experiment_metrics_overflow_total{reason}` | Counts invalid IDs (`invalid_id`) and excess experiments or routes (`experiments`, `routes`) at configuration publication, and observations exceeding the group limit (`groups`) at request time. The gateway continues processing traffic. |
+
+The per-process defaults are 100 experiment IDs (`MAX_ACTIVE_EXPERIMENTS`, range 1–1024) and 512 distinct combinations of common labels (`MAX_SERIES_GROUPS`, range 1–4096), both using the same environment prefix. The latter also caps the number of experiment routes. With the default labels, a route with one baseline and two shadow versions needs six groups across warm-up and measured traffic. Each combination can emit several status classes, drop reasons and histogram buckets. The gateway retires old series on configuration changes. Prometheus retains the historical samples according to its own retention policy. When the limit is reached, existing groups continue counting and observations for new groups are skipped. The dashboard shows cumulative overflow and mirror drops by reason. These totals may fall after a restart, a replica change or experiment retirement.
+
+Import the [AutoLoop Grafana dashboard](../charts/rgnix/dashboards/autoloop-experiments.json) and select an experiment and route. The default **Measured** filter excludes warmup requests when the `warmup` label is enabled. Set filters for any disabled dimensions to **All**. These PromQL examples use all four optional dimensions and exclude warmup traffic. Replace the example ID with your own. The first query shows requests per second by outcome. The second shows p95 in seconds.
+
+```promql
+sum by (route, variant, traffic_type, status_class) (
+  rate(rgnix_experiment_requests_total{experiment_id="observability-query-opt-001",warmup="false"}[5m])
+)
+```
+
+```promql
+histogram_quantile(0.95, sum by (le, route, variant, traffic_type) (
+  rate(rgnix_experiment_request_duration_seconds_bucket{experiment_id="observability-query-opt-001",warmup="false"}[5m])
+))
+```
+
+For a request-by-request comparison, join spans on `rgnix.pair_id`. Primary counts can include requests outside the mirror sample. The existing operational metrics remain available independently of the detailed metrics switch.
+
+| Metric | Meaning |
+|---|---|
+| `rgnix_mirror_requests_total{result}` | Aggregate delivery outcomes. `sent` includes any HTTP response, even 500. `error` includes timeouts. `skipped` and `budget_dropped` record exclusions and budget limits. |
 | `rgnix_budget_in_use{budget="mirror"}` / `rgnix_budget_limit{budget="mirror"}` | Active in-flight shadow requests versus process mirror concurrency cap |
 | `rgnix_namespace_budget_in_use{resource="mirror"}` / `rgnix_namespace_rejections_total{resource="mirror"}` | Per-namespace mirror concurrency usage and quota rejections |
 | `rgnix_plugin_calls_total`, `rgnix_plugin_errors_total`, `rgnix_plugin_seconds` | RGL hook evaluations, traps/capability violations, and execution latency (zero Wasm calls when using scriptless declarative `params.json` or `enabled: false`) |
 | `rgnix_traffic_rollbacks_total` | Automatic metric-triggered traffic rollbacks surfaced in `RoutePolicy.status.rollbackActive` |
-
-See [Agent-Native Traffic Gateway](agent-gateway.md) for querying paired baseline vs. shadow telemetry via OTLP.
 
 ## Linux `io_uring` metrics { #linux-io-uring-metrics }
 

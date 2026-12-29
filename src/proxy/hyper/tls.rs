@@ -11,6 +11,12 @@ use tokio::{
     net::TcpStream,
 };
 
+/// OpenSSL `<openssl/ssl.h>` ABI constants not exposed by the safe `openssl` crate wrapper.
+const OPENSSL_CTRL_MODE: libc::c_int = 33;
+const OPENSSL_CTRL_CLEAR_MODE: libc::c_int = 78;
+#[cfg(target_os = "linux")]
+const OPENSSL_OP_ENABLE_KTLS: u64 = 1 << 3;
+
 fn tls_release_buffers_mode() -> &'static str {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MODE.get_or_init(|| {
@@ -20,6 +26,35 @@ fn tls_release_buffers_mode() -> &'static str {
             .to_ascii_lowercase()
     })
     .as_str()
+}
+
+fn tls_release_buffers_threshold() -> usize {
+    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_TLS_RELEASE_BUFFERS_THRESHOLD", 512, 1, 1_000_000)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn tls_ktls_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RGNIX_TLS_KTLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    })
+}
+
+fn tls_session_cache_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_TLS_SESSION_CACHE_SIZE", 4096, 0, 1_048_576)
+    })
+}
+
+fn tls_session_tickets() -> usize {
+    static TICKETS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TICKETS.get_or_init(|| crate::runtime::env_parse_clamped("RGNIX_TLS_SESSION_TICKETS", 2, 0, 8))
 }
 
 fn apply_common_openssl_opts(
@@ -34,9 +69,18 @@ fn apply_common_openssl_opts(
         crate::tls_policy::CryptoCapabilities::detect(),
     )?;
     builder.set_read_ahead(true);
-    // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames.
+    // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames by default;
+    // operators can opt into kTLS for large static/streaming workloads via `RGNIX_TLS_KTLS=on`.
     #[cfg(target_os = "linux")]
-    builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(1 << 3));
+    if tls_ktls_enabled() {
+        builder.set_options(openssl::ssl::SslOptions::from_bits_retain(
+            OPENSSL_OP_ENABLE_KTLS,
+        ));
+    } else {
+        builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(
+            OPENSSL_OP_ENABLE_KTLS,
+        ));
+    }
     if tls_release_buffers_mode() == "on" {
         builder.set_mode(openssl::ssl::SslMode::RELEASE_BUFFERS);
     } else {
@@ -388,11 +432,10 @@ fn enable_ssl_release_buffers(ssl: &openssl::ssl::SslRef) {
             parg: *mut libc::c_void,
         ) -> libc::c_long;
     }
-    const SSL_CTRL_MODE: libc::c_int = 33;
     unsafe {
         SSL_ctrl(
             std::ptr::from_ref(ssl).cast_mut().cast(),
-            SSL_CTRL_MODE,
+            OPENSSL_CTRL_MODE,
             openssl::ssl::SslMode::RELEASE_BUFFERS.bits() as libc::c_long,
             std::ptr::null_mut(),
         );
@@ -403,7 +446,7 @@ pub(super) fn should_release_buffers(active_connections: usize) -> bool {
     match tls_release_buffers_mode() {
         "on" => true,
         "off" => false,
-        _ => active_connections >= 512,
+        _ => active_connections >= tls_release_buffers_threshold(),
     }
 }
 
@@ -507,11 +550,16 @@ fn try_rustls_server_config(
             certificates: certificates.clone(),
             keys,
         }));
-    // Multi-SNI listeners disable session resumption tickets unless isolated per-SNI;
-    // single-host listeners use a fresh per-publication ticket key & bounded memory cache.
-    if certificates.hosts.len() == 1 {
-        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
-        tls.send_tls13_tickets = 2;
+    // rustls enforces RFC 6066 / RFC 8446 SNI binding on resumed TLS 1.2 and TLS 1.3 sessions
+    // (`resumedata.sni == client_hello.sni`), each certificate publication owns a fresh
+    // `ServerSessionMemoryCache` (preventing cross-rotation resumption), mTLS listeners already
+    // fall back to OpenSSL with resumption off, and `Listener::start` re-checks active snapshot
+    // certificate expiry after handshake. Session cache capacity and ticket count are tunable.
+    let cache_size = tls_session_cache_size();
+    let tickets = tls_session_tickets();
+    if cache_size > 0 {
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(cache_size);
+        tls.send_tls13_tickets = tickets;
     } else {
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         tls.send_tls13_tickets = 0;
@@ -1436,12 +1484,11 @@ fn disable_release_buffers(builder: &mut openssl::ssl::SslContextBuilder) {
             parg: *mut libc::c_void,
         ) -> libc::c_long;
     }
-    const SSL_CTRL_CLEAR_MODE: libc::c_int = 78;
     // Keep OpenSSL read/write buffers allocated across keepalive requests.
     unsafe {
         SSL_CTX_ctrl(
             builder.as_ptr().cast(),
-            SSL_CTRL_CLEAR_MODE,
+            OPENSSL_CTRL_CLEAR_MODE,
             openssl::ssl::SslMode::RELEASE_BUFFERS.bits() as libc::c_long,
             std::ptr::null_mut(),
         );
@@ -2600,5 +2647,181 @@ mod tests {
             assert_eq!(srv_res.2, Some("X25519MLKEM768"));
         }
         assert_eq!(cli_res, b"HTTP/1.1 200 OK\r\n\r\nhello-rustls-tls");
+    }
+
+    #[tokio::test]
+    async fn rustls_multi_sni_resumption_isolates_hosts_and_rotations() {
+        use openssl::ssl::{SslConnector, SslMethod, SslSession, SslVerifyMode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (cert_a, _, model_a) =
+            crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 1);
+        let (cert_b, _, model_b) =
+            crate::certificates::test_self_signed("b.example.test", &["b.example.test"], &[], 1);
+        let model_a = Arc::new(model_a);
+        let model_b = Arc::new(model_b);
+        let addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let listener = ListenerConfig {
+            address: addr,
+            tls: true,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: crate::tls_policy::TlsPolicy::default(),
+        };
+        let make_cfg = || {
+            let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
+            snap.certificates.push(crate::model::TlsHost {
+                listener: addr,
+                name: "a.example.test".into(),
+                ingress: false,
+                default: true,
+                certificate: Some(model_a.clone()),
+                client_auth: Default::default(),
+            });
+            snap.certificates.push(crate::model::TlsHost {
+                listener: addr,
+                name: "b.example.test".into(),
+                ingress: false,
+                default: false,
+                certificate: Some(model_b.clone()),
+                client_auth: Default::default(),
+            });
+            snap.reindex();
+            try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener)
+                .unwrap()
+                .expect("multi-SNI rustls server config")
+        };
+
+        async fn handshake(
+            cfg: Arc<rustls::ServerConfig>,
+            cli_conn: &SslConnector,
+            captured: &Arc<std::sync::Mutex<Option<SslSession>>>,
+            sni: &str,
+            resume_with: Option<&SslSession>,
+        ) -> (
+            bool,
+            Option<rustls::HandshakeKind>,
+            Option<SslSession>,
+            Vec<u8>,
+        ) {
+            *captured.lock().unwrap() = None;
+            let (srv_tcp, cli_tcp) = tcp_pair().await;
+            let mut ssl = cli_conn.configure().unwrap().into_ssl(sni).unwrap();
+            if let Some(sess) = resume_with {
+                unsafe { ssl.set_session(sess).unwrap() };
+            }
+            let mut cli = SslStream::new(ssl, cli_tcp).unwrap();
+            let (srv_kind, (reused, peer_der)) = tokio::join!(
+                async move {
+                    let mut srv = accept_rustls(cfg, srv_tcp, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    let kind = srv.conn().handshake_kind();
+                    let mut buf = [0u8; 4];
+                    srv.read_exact(&mut buf).await.unwrap();
+                    srv.write_all(b"pong").await.unwrap();
+                    srv.flush().await.unwrap();
+                    srv.shutdown().await.unwrap();
+                    kind
+                },
+                async move {
+                    futures::future::poll_fn(|cx| Pin::new(&mut cli).poll_connect(cx))
+                        .await
+                        .unwrap();
+                    cli.write_all(b"ping").await.unwrap();
+                    cli.flush().await.unwrap();
+                    let mut resp = Vec::new();
+                    cli.read_to_end(&mut resp).await.unwrap();
+                    assert_eq!(resp, b"pong");
+                    let reused = cli.ssl().session_reused();
+                    let peer_der = cli
+                        .ssl()
+                        .peer_certificate()
+                        .map(|c| c.to_der().unwrap())
+                        .unwrap_or_default();
+                    let _ = cli.shutdown().await;
+                    (reused, peer_der)
+                }
+            );
+            let sess = captured.lock().unwrap().take();
+            (reused, srv_kind, sess, peer_der)
+        }
+
+        let der_a = cert_a.to_der().unwrap();
+        let der_b = cert_b.to_der().unwrap();
+
+        for ver in [SslVersion::TLS1_3, SslVersion::TLS1_2] {
+            let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
+            cli_b.set_min_proto_version(Some(ver)).unwrap();
+            cli_b.set_max_proto_version(Some(ver)).unwrap();
+            cli_b.set_verify(SslVerifyMode::PEER);
+            let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
+            store.add_cert(cert_a.clone()).unwrap();
+            store.add_cert(cert_b.clone()).unwrap();
+            cli_b.set_cert_store(store.build());
+            let captured = Arc::new(std::sync::Mutex::new(None::<SslSession>));
+            let cap_clone = captured.clone();
+            cli_b.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::CLIENT);
+            cli_b.set_new_session_callback(move |_, sess| {
+                *cap_clone.lock().unwrap() = Some(sess);
+            });
+            let cli_conn = cli_b.build();
+
+            let cfg1 = make_cfg();
+            let (reused0, kind0, sess_a, peer0) =
+                handshake(cfg1.clone(), &cli_conn, &captured, "a.example.test", None).await;
+            assert!(!reused0);
+            assert_eq!(kind0, Some(rustls::HandshakeKind::Full));
+            assert_eq!(peer0, der_a);
+            let sess_a = sess_a.expect("multi-SNI rustls must issue resumable session");
+
+            // Same SNI on same ServerConfig resumes.
+            let (reused_same, kind_same, sess_a2, _) = handshake(
+                cfg1.clone(),
+                &cli_conn,
+                &captured,
+                "a.example.test",
+                Some(&sess_a),
+            )
+            .await;
+            assert!(
+                reused_same && kind_same == Some(rustls::HandshakeKind::Resumed),
+                "expected same-SNI resumption for {ver:?}: reused={reused_same}, srv_kind={kind_same:?}"
+            );
+
+            // Use a fresh ticket for cross-SNI (TLS 1.3 stateful tickets are single-use in ServerSessionMemoryCache).
+            let sess_cross = sess_a2.unwrap_or(sess_a);
+            // Cross-SNI presentation must NOT resume and must serve B's certificate.
+            let (reused_cross, kind_cross, sess_after_cross, peer_b) = handshake(
+                cfg1.clone(),
+                &cli_conn,
+                &captured,
+                "b.example.test",
+                Some(&sess_cross),
+            )
+            .await;
+            assert!(
+                !reused_cross && kind_cross != Some(rustls::HandshakeKind::Resumed),
+                "cross-SNI resumption must be rejected for {ver:?}"
+            );
+            assert_eq!(peer_b, der_b);
+
+            // Rotated ServerConfig (new publication) must NOT resume prior publication's session.
+            let sess_rot = sess_after_cross.unwrap_or(sess_cross);
+            let cfg2 = make_cfg();
+            let (reused_rot, kind_rot, _, _) = handshake(
+                cfg2,
+                &cli_conn,
+                &captured,
+                "b.example.test",
+                Some(&sess_rot),
+            )
+            .await;
+            assert!(
+                !reused_rot && kind_rot != Some(rustls::HandshakeKind::Resumed),
+                "resumption across rotated ServerConfig must be rejected for {ver:?}"
+            );
+        }
     }
 }

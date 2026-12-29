@@ -14,7 +14,8 @@ local OTLP receiver:
      `X-Rgnix-Mirror-ReadOnly`), anti-self-mirror loop protection, and `RoutePolicy.status`
      convergence via `rgnix_wait_ready`.
   4. Concurrent load stress under slow/500 shadow backend fault injection, mid-flight
-     hot reload (warmup -> post-warmup -> RGL mode), Prometheus low-cardinality audit,
+     hot reload (warmup -> post-warmup -> RGL mode), Prometheus primary/canary/shadow
+     counters, histograms, gauges, drops and low-cardinality audit,
      OTLP trace/log attribute verification, and instant kill switches (`enabled: false`
      and Gateway annotation `rgnix.io/experiments-disabled: "true"`).
 """
@@ -29,7 +30,9 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -83,6 +86,8 @@ class RecorderBackend:
         self.records = []
         self.delay_secs = 0.0
         self.status_code = 200
+        self.release_response = threading.Event()
+        self.release_response.set()
         backend = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -107,6 +112,7 @@ class RecorderBackend:
                             "ts": time.monotonic(),
                         }
                     )
+                backend.release_response.wait(timeout=10)
                 if delay > 0:
                     time.sleep(delay)
                 payload = json.dumps(
@@ -533,6 +539,37 @@ def http_req(port, method, path, headers=None, body=None, timeout=5.0):
         conn.close()
 
 
+def experiment_samples(port, experiment_id):
+    """Index the single-route fixture by exact labels, regardless of exporter label order."""
+    status, _, body = http_req(port, "GET", "/metrics")
+    if status != 200:
+        raise AssertionError(f"metrics returned {status}")
+    samples = {}
+    for name, raw, value in re.findall(r'^rgnix_experiment_(\w+)\{(.+)\} (\S+)$', body.decode(), re.M):
+        labels = dict(re.findall(r'(\w+)="([^"]*)"', raw))
+        if labels.pop("experiment_id", None) != experiment_id:
+            continue
+        route = labels.pop("route", "")
+        key = (name, frozenset(labels.items()))
+        if not route.startswith("observability/query-node") or key in samples:
+            raise AssertionError(f"unexpected or duplicate experiment series {name}{{{raw}}}")
+        samples[key] = float(value)
+    return samples
+
+
+def check_experiment_metrics(name, port, experiment_id, expected):
+    # Shadow deliveries finish independently of the client response and of each other.
+    def matches():
+        samples = experiment_samples(port, experiment_id)
+        for metric, labels, target in expected:
+            actual = samples.get((metric, frozenset(labels.items())))
+            if actual is None or not (target(actual) if callable(target) else actual == target):
+                raise AssertionError(f"{experiment_id}: {metric} {labels} expected {target}, got {actual}")
+        return True
+
+    check(name, wait_for(matches, timeout=5, label=name))
+
+
 def main():
     v1 = RecorderBackend("query-v1")
     v2 = RecorderBackend("query-v2")
@@ -547,8 +584,11 @@ def main():
     try:
         kubeconfig = root / "kubeconfig.json"
         k8s.write_kubeconfig(kubeconfig)
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RGNIX_EXPERIMENT_METRICS_")}
         env["KUBECONFIG"] = str(kubeconfig)
+        env["RGNIX_EXPERIMENT_METRICS"] = "true"
+        # Every ID change below must reclaim the only slot and accept the next experiment.
+        env["RGNIX_EXPERIMENT_METRICS_MAX_ACTIVE_EXPERIMENTS"] = "1"
         env["OTEL_EXPORTER_OTLP_ENDPOINT"] = f"http://127.0.0.1:{otlp.port}"
         env["OTEL_SERVICE_NAME"] = "rgnix-e2e-gateway"
         env["OTEL_TRACES_SAMPLER"] = "always_on"
@@ -723,7 +763,7 @@ end
                             "maxQps": 500,
                             "maxConcurrency": 32,
                             "budgetScope": "cluster",
-                            "maxBodyBytes": 262144,
+                            "maxBodyBytes": 1024,
                             "timeout": "400ms",
                             "newTraceId": False,
                             "allowSelfMirror": False,
@@ -1098,6 +1138,8 @@ end
         v1.clear()
         v2.clear()
         v3.clear()
+        v3.set_fault(status_code=500)
+        query = b'{"query_type":"dql_readonly","sql":"SELECT 1"}'
         status, _, body = http_req(
             http_port,
             "POST",
@@ -1111,7 +1153,7 @@ end
                 "X-Custom-Drop": "not-in-allowlist",
                 "X-Workspace-Uuid": "ws-42",
             },
-            body=b'{"query_type":"dql_readonly","sql":"SELECT 1"}',
+            body=query,
         )
         check("declarative_primary_200", status == 200)
         wait_for(lambda: len(v2.snapshot()) == 1 and len(v3.snapshot()) == 1, timeout=5.0, label="dual shadow delivery")
@@ -1148,6 +1190,38 @@ end
             f"s2={s2}",
         )
         check("shadow_receives_exact_request_body", v2.snapshot()[0]["body"] == '{"query_type":"dql_readonly","sql":"SELECT 1"}')
+
+        # A quick HTTP 500 is a delivered shadow, distinct from the timeout in scenario 4.
+        primary = dict(variant="baseline", traffic_type="primary", warmup="true")
+        shadow2 = dict(variant="candidate-v2", traffic_type="shadow", warmup="true")
+        shadow3 = dict(variant="candidate-v3", traffic_type="shadow", warmup="true")
+        expected = [("active", {}, 1)]
+        for labels, result in [(primary, "2xx"), (shadow2, "2xx"), (shadow3, "5xx")]:
+            expected.extend([
+                ("requests_total", dict(labels, status_class=result), 1),
+                ("request_duration_seconds_count", labels, 1),
+                ("request_duration_seconds_bucket", dict(labels, le="+Inf"), 1),
+                ("request_bytes_total", labels, len(query)),
+                ("inflight", labels, 0),
+            ])
+        check_experiment_metrics("experiment_primary_and_dual_shadow_http_results", admin_port,
+                                 decl_params["experiment_id"], expected)
+        v3.set_fault()
+
+        # The request is within the primary body limit but exceeds both mirrors' limits.
+        large_query = json.dumps({"query_type": "dql_readonly", "padding": "x" * 1500}).encode()
+        st, _, _ = http_req(http_port, "POST", "/api/v1/query",
+                            headers={"Host": "query.observability.test", "Content-Type": "application/json"},
+                            body=large_query)
+        check_experiment_metrics("experiment_body_limit_drops_per_candidate", admin_port,
+                                 decl_params["experiment_id"], [
+            ("mirror_dropped_total", dict(shadow2, reason="body_limit"), 1),
+            ("mirror_dropped_total", dict(shadow3, reason="body_limit"), 1),
+            ("request_bytes_total", primary, len(query) + len(large_query)),
+            ("request_duration_seconds_count", shadow2, 1),
+            ("request_duration_seconds_count", shadow3, 1),
+        ])
+        check("experiment_drop_does_not_affect_primary", st == 200 and len(v2.snapshot()) == len(v3.snapshot()) == 1)
 
         # Untrusted client spoofing `X-Rgnix-Mirror: true` (without valid process hop token)
         # must have the header stripped before reaching primary and must NOT suppress mirroring.
@@ -1276,12 +1350,19 @@ end
             check("post_fault_recovery_primary_200", st == 200)
         wait_for(lambda: len(v2.snapshot()) == 5 and len(v3.snapshot()) == 5, timeout=5.0, label="zero permit leak after shadow timeout storm")
         check("mirror_permits_fully_recovered_after_timeout_storm", True)
+        check_experiment_metrics("experiment_post_warmup_timeout_and_gauge_recovery", admin_port,
+                                 decl_params["experiment_id"], [
+            ("requests_total", dict(primary, warmup="false", status_class="2xx"), lambda n: n >= stress_count),
+            ("requests_total", dict(shadow3, warmup="false", status_class="timeout"), lambda n: n > 0),
+            ("requests_total", dict(shadow3, warmup="false", status_class="2xx"), lambda n: n >= 5),
+            *(("inflight", dict(labels, warmup="false"), 0) for labels in (primary, shadow2, shadow3)),
+        ])
 
         # Switch live from declarative rules to RGL mode (remove `rules`, set `mode: rgl_shadow`)
         rgl_params = {
             "enabled": True,
             "expires_at": exp_ts,
-            "experiment_id": "exp-e2e-200",
+            "experiment_id": "exp-e2e-rgl",
             "mode": "rgl_shadow",
         }
         k8s.upsert(
@@ -1305,6 +1386,14 @@ end
 
         wait_for(rgl_mode_active, timeout=10.0, label="live switch declarative -> RGL")
         check("live_switch_declarative_to_rgl_mode", True)
+        check_experiment_metrics("experiment_new_id_after_configmap_change", admin_port,
+                                 rgl_params["experiment_id"], [
+            ("active", {}, 1),
+            ("requests_total", dict(primary, warmup="false", status_class="2xx"), lambda n: n > 0),
+            ("requests_total", dict(shadow2, warmup="false", status_class="2xx"), lambda n: n > 0),
+        ])
+        check("experiment_retired_id_pruned", wait_for(
+            lambda: not experiment_samples(admin_port, decl_params["experiment_id"]), label="old experiment retired"))
 
         # Check Prometheus `/metrics` low-cardinality invariant + mirror metrics
         m_status, _, m_body = http_req(admin_port, "GET", "/metrics")
@@ -1313,7 +1402,8 @@ end
         check("prometheus_has_mirror_results_metric", "rgnix_mirror_requests_total" in metrics_text)
         check(
             "prometheus_strict_low_cardinality_no_pair_id_or_commit",
-            "pair_id=" not in metrics_text and "git_commit=" not in metrics_text and "a82b37f" not in metrics_text,
+            all(field not in metrics_text for field in ("pair_id=", "git_commit=", "trace_id=", "agent_task_id=",
+                                                       "a82b37f", "spoofed-evil", "fake-pair", pair_id)),
         )
 
         # Check OTLP receiver got real experiment attributes (traces / logs)
@@ -1336,7 +1426,7 @@ end
         k8s.upsert(
             "configmaps",
             "query-scheduler-params",
-            {"data": {"params.json": json.dumps({"enabled": False, "experiment_id": "exp-e2e-200", "mode": "rgl_shadow"})}},
+            {"data": {"params.json": json.dumps({"enabled": False, "experiment_id": rgl_params["experiment_id"], "mode": "rgl_shadow"})}},
             namespace="observability",
         )
         def stop_effective():
@@ -1353,6 +1443,8 @@ end
 
         wait_for(stop_effective, timeout=10.0, label="params enabled=false kill switch")
         check("emergency_stop_params_enabled_false", True)
+        check("experiment_disabled_id_pruned", wait_for(
+            lambda: not experiment_samples(admin_port, rgl_params["experiment_id"]), label="disabled experiment retired"))
 
         # Scenario 5b: Re-enable params.json, then verify Platform Kill Switch on Gateway annotation overrides it!
         k8s.upsert(
@@ -1377,13 +1469,13 @@ end
         del rp["spec"]["script"]
         k8s.upsert("routepolicies", "query-node-policy", rp, namespace="observability")
 
-        def script_removed():
+        def scriptless_converged(generation):
             status = k8s.get("routepolicies", "query-node-policy", namespace="observability")["status"]
             return (any(c["type"] == "rgnix.io/Converged" and c["status"] == "True"
-                        and c["observedGeneration"] == 2 for c in status["ancestors"][0]["conditions"])
+                        and c["observedGeneration"] == generation for c in status["ancestors"][0]["conditions"])
                     and "observedScriptDigest" not in status and "observedParamsDigest" not in status)
 
-        wait_for(script_removed, timeout=12, label="removed script and params cleared from status")
+        wait_for(lambda: scriptless_converged(2), timeout=12, label="removed script and params cleared from status")
         stale_wait = subprocess.run(
             [BINARY, "rgl", "wait", "--k8s-namespace", "observability", "--route-policy",
              "query-node-policy", "--expected-sha256", old_digest, "--timeout-seconds", "1"],
@@ -1427,9 +1519,85 @@ end
               convergence["observed_declared_digest"] == result["apply"]["new_sha256"]
               and convergence["observed_declared_digest"] != convergence["observed_defense_digest"])
 
+        # Move live traffic to V2 without any script. Hold one response to observe
+        # a nonzero gauge deterministically, then verify one completion and release.
+        rp = k8s.get("routepolicies", "query-node-policy", namespace="observability")
+        rp["metadata"]["generation"] = 3
+        rp["spec"]["traffic"].update(
+            # maxExperimentTtl still applies after removing the params ConfigMap.
+            revision="rev-canary", experimentId="exp-canary", expiresAt=exp_ts,
+            backends=[{"service": "query-v1:8080", "weight": 0}, {"service": "query-v2:8080", "weight": 100}],
+            # Without a fallback, the highest-weight backend is the baseline.
+            rollback={"fallback": "query-v1:8080", "minRequests": 100, "errorPercent": 50, "windowSeconds": 60},
+        )
+        k8s.upsert("routepolicies", "query-node-policy", rp, namespace="observability")
+        gw_obj["metadata"]["annotations"].pop("rgnix.io/experiments-disabled")
+        k8s.upsert("gateways", "edge", gw_obj, namespace="edge")
+        canary = dict(variant="candidate-v2", traffic_type="canary", warmup="false")
+
+        def canary_request():
+            return http_req(http_port, "POST", "/api/v1/query", body=query, timeout=10,
+                            headers={"Host": "query.observability.test", "Content-Type": "application/json"})
+
+        def canary_ready():
+            status, _, body = canary_request()
+            if status != 200:
+                route = k8s.get("httproutes", "query-node", namespace="observability")
+                raise AssertionError(f"canary HTTP {status}, route status: {route.get('status')}")
+            response = json.loads(body)
+            return response["backend"] == "query-v2" and response["traffic_type"] == "canary"
+
+        wait_for(canary_ready, label="live V2 canary")
+        v2.set_fault(status_code=503)
+        v2.release_response.clear()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(canary_request)
+            try:
+                check_experiment_metrics("experiment_live_canary_inflight", admin_port, "exp-canary",
+                                         [("inflight", canary, 1)])
+            finally:
+                v2.release_response.set()
+            check("experiment_canary_delivers_candidate_result", pending.result()[0] == 503)
+        check_experiment_metrics("experiment_canary_status_and_release", admin_port, "exp-canary", [
+            ("requests_total", dict(canary, status_class="5xx"), 1),
+            ("inflight", canary, 0),
+        ])
+
+        # Reset the downstream connection while the backend is holding headers.
+        # The dispatch future is dropped instead of returning an HTTP response.
+        v2.set_fault()
+        v2.release_response.clear()
+        client = http.client.HTTPConnection("127.0.0.1", http_port, timeout=5)
+        before_abort = len(v2.snapshot())
+        try:
+            client.request("POST", "/api/v1/query", body=query,
+                           headers={"Host": "query.observability.test", "Content-Type": "application/json"})
+            wait_for(lambda: len(v2.snapshot()) > before_abort, timeout=5, label="canary waiting for headers")
+            client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            client.close()
+            check_experiment_metrics("experiment_cancelled_canary_released_once", admin_port, "exp-canary", [
+                ("requests_total", dict(canary, status_class="cancelled"), 1),
+                ("inflight", canary, 0),
+            ])
+        finally:
+            client.close()
+            v2.release_response.set()
+
+        # Distinguish a real HTTP 503 from failure to select any ready endpoint.
+        ep = k8s.get("endpointslices", "query-v2-ep", namespace="observability")
+        ep["endpoints"] = []
+        k8s.upsert("endpointslices", "query-v2-ep", ep, namespace="observability")
+        wait_for(lambda: canary_request()[0] == 503, label="no ready V2 endpoint")
+        check_experiment_metrics("experiment_canary_no_ready_endpoint", admin_port, "exp-canary", [
+            ("requests_total", dict(canary, status_class="5xx"), 1),
+            ("requests_total", dict(canary, status_class="error"), 1),
+            ("inflight", canary, 0),
+        ])
+
         # Scenario 6: Verify `rgnix_wait_ready` fails fast when RoutePolicy.status reports AutoRollbackActive.
-        # Stop the live gateway first so async status reconciliation from Scenario 5b (or periodic lease ticks)
-        # cannot race with and overwrite the synthetic rollback status injected below.
+        # Readiness ignores stale status. Let the controller publish the canary generation
+        # before stopping it so it cannot overwrite the synthetic rollback below.
+        wait_for(lambda: scriptless_converged(3), label="canary RoutePolicy status")
         gw_proc.terminate()
         try:
             gw_proc.wait(timeout=5)

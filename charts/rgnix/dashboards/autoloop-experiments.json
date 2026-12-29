@@ -1,6 +1,6 @@
 {
-  "annotations": { "list": [] },
-  "description": "rgnix Agent-Native Traffic Experiments (AutoLoop) — Shadow Mirroring, RGL/Declarative Evaluations, Rollbacks, and OTLP Export Health",
+  "annotations": {"list": []},
+  "description": "Compare primary, canary and shadow requests by experiment. Set metrics.experiments.enabled=true on the gateway to expose the comparison panels. The first charts exclude warm-up requests by default. With a label disabled, leave its filter on All. The lower section shows gateway-wide diagnostics.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -8,82 +8,382 @@
   "links": [],
   "panels": [
     {
-      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "id": 8,
+      "title": "Experiment Requests / s",
+      "description": "Enable metrics.experiments.enabled to compare completed upstream attempts, including HTTP failures and transport errors. Select Measured to exclude warm-up when the label is enabled.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_duration_seconds_count{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval]))",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "id": 9,
+      "title": "HTTP 5xx, Timeout & Transport Error Ratio",
+      "description": "Failed attempts divided by completed attempts with the same labels. Zero traffic produces a gap. HTTP 4xx responses and requests dropped before dispatch are excluded from failures.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_requests_total{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\",status_class=~\"5xx|error|timeout\"}[$__rate_interval]) and ignoring(status_class) rate(rgnix_experiment_request_duration_seconds_count{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval])) or 0 * sum by (experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_duration_seconds_count{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval]))) / (sum by (experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_duration_seconds_count{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval])) > 0)",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 8},
+      "id": 10,
+      "title": "P50 Upstream Latency",
+      "description": "Time from upstream dispatch until response headers or failure. Excludes response-body transfer and downstream delivery.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le, experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_duration_seconds_bucket{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval])))",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 8},
+      "id": 11,
+      "title": "P95 Upstream Latency",
+      "description": "Time from upstream dispatch until response headers or failure. Excludes response-body transfer and downstream delivery.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_duration_seconds_bucket{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval])))",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 8},
+      "id": 12,
+      "title": "P99 Upstream Latency",
+      "description": "Time from upstream dispatch until response headers or failure. Excludes response-body transfer and downstream delivery.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_duration_seconds_bucket{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval])))",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "id": 13,
+      "title": "Request Body Throughput",
+      "description": "Payload bytes per second. Shadow payloads reflect any redaction or body omission.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "Bps", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (experiment_id, route, variant, traffic_type) (rate(rgnix_experiment_request_bytes_total{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval]))",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "id": 14,
+      "title": "In-flight Requests",
+      "description": "Outstanding attempts, summed across gateway replicas.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (experiment_id, route, variant, traffic_type) (rgnix_experiment_inflight{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"})",
+          "legendFormat": "{{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "id": 15,
+      "title": "Responses & Failures by Status",
+      "description": "Status classes for dispatched attempts. A 5xx response is a completed transport and is included here as an HTTP failure.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "reqps", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (experiment_id, route, variant, traffic_type, status_class) (rate(rgnix_experiment_requests_total{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval]) and ignoring(status_class) rate(rgnix_experiment_request_duration_seconds_count{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"}[$__rate_interval]))",
+          "legendFormat": "{{status_class}} · {{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "id": 16,
+      "title": "Shadow Drops by Reason · Cumulative",
+      "description": "Total drops since each matching series was created, summed across live replicas. Process restarts and label reclamation reset individual counters. Replica changes can lower the total. Sampling misses are excluded. Select Shadow or All traffic.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (experiment_id, route, variant, traffic_type, reason) (rgnix_experiment_mirror_dropped_total{experiment_id=~\"$experiment\",route=~\"$route\",variant=~\"$variant\",traffic_type=~\"$traffic\",warmup=~\"${warmup:raw}\"})",
+          "legendFormat": "{{reason}} · {{experiment_id}} · {{variant}} · {{traffic_type}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 32},
+      "id": 17,
+      "title": "Active Experiments by Route",
+      "description": "Maximum across replicas. Only the Experiment and Route filters apply.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (experiment_id, route) (rgnix_experiment_active{experiment_id=~\"$experiment\",route=~\"$route\"})",
+          "legendFormat": "{{experiment_id}} · {{route}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 32},
+      "id": 18,
+      "title": "Metric Cardinality Overflow · Cumulative",
+      "description": "Gateway-wide count of rejected metric registrations and updates since each process started. Dashboard filters do not apply. Restarts reset individual counters and replica changes can lower the total. Check for incomplete metrics before comparing experiments. Traffic may still be served.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "min": 0}},
+      "options": {"tooltip": {"mode": "multi", "sort": "desc"}, "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rgnix_experiment_metrics_overflow_total)",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 40},
+      "id": 19,
+      "title": "Gateway Diagnostics · All Experiments and Routes",
+      "type": "row",
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 41},
       "id": 1,
-      "title": "Shadow Mirrors Sent (/s)",
+      "title": "Mirrors with Response Headers / s",
       "type": "stat",
       "targets": [
-        { "expr": "sum(rate(rgnix_mirror_requests_total{result=\"sent\"}[5m]))", "legendFormat": "sent/s" }
-      ]
+        {
+          "expr": "sum(rate(rgnix_mirror_requests_total{result=\"sent\"}[$__rate_interval]))",
+          "legendFormat": "sent/s",
+          "refId": "A"
+        }
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "description": "Gateway-wide delivery counters. Sent includes HTTP 4xx and 5xx responses. Use the experiment panels for candidate status codes."
     },
     {
-      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "gridPos": {"h": 4, "w": 6, "x": 6, "y": 41},
       "id": 2,
-      "title": "Shadow Mirror Errors (/s)",
+      "title": "Mirror Transport Errors / s",
       "type": "stat",
       "targets": [
-        { "expr": "sum(rate(rgnix_mirror_requests_total{result=\"error\"}[5m]))", "legendFormat": "err/s" }
-      ]
+        {
+          "expr": "sum(rate(rgnix_mirror_requests_total{result=\"error\"}[$__rate_interval]))",
+          "legendFormat": "err/s",
+          "refId": "A"
+        }
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "description": "Gateway-wide delivery counters. Sent includes HTTP 4xx and 5xx responses. Use the experiment panels for candidate status codes."
     },
     {
-      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "gridPos": {"h": 4, "w": 6, "x": 12, "y": 41},
       "id": 3,
       "title": "Auto Rollbacks (1h)",
       "type": "stat",
       "targets": [
-        { "expr": "sum(increase(rgnix_traffic_rollbacks_total[1h]))", "legendFormat": "rollbacks" }
-      ]
+        {
+          "expr": "sum(increase(rgnix_traffic_rollbacks_total[1h]))",
+          "legendFormat": "rollbacks",
+          "refId": "A"
+        }
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"}
     },
     {
-      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "gridPos": {"h": 4, "w": 6, "x": 18, "y": 41},
       "id": 4,
       "title": "OTLP Traces Dropped (5m)",
       "type": "stat",
       "targets": [
-        { "expr": "sum(increase(rgnix_otlp_traces_dropped_total[5m]))", "legendFormat": "dropped" }
-      ]
+        {
+          "expr": "sum(increase(rgnix_otlp_traces_dropped_total[5m]))",
+          "legendFormat": "dropped",
+          "refId": "A"
+        }
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"}
     },
     {
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 45},
       "id": 5,
-      "title": "Plugin / Declarative Experiment Decisions",
+      "title": "Plugin / Declarative Decisions",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum by (route, decision) (rate(rgnix_plugin_evaluations_total[5m]))",
-          "legendFormat": "{{route}} · {{decision}}"
+          "expr": "sum by (route, decision) (rate(rgnix_plugin_evaluations_total[$__rate_interval]))",
+          "legendFormat": "{{route}} · {{decision}}",
+          "refId": "A"
         }
-      ]
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"}
     },
     {
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 45},
       "id": 6,
-      "title": "Mirror Outcomes (sent / skipped / error)",
+      "title": "Mirror Transport Outcomes",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum by (result) (rate(rgnix_mirror_requests_total[5m]))",
-          "legendFormat": "{{result}}"
+          "expr": "sum by (result) (rate(rgnix_mirror_requests_total[$__rate_interval]))",
+          "legendFormat": "{{result}}",
+          "refId": "A"
         }
-      ]
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "description": "Gateway-wide delivery counters. Sent includes HTTP 4xx and 5xx responses. Use the experiment panels for candidate status codes."
     },
     {
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 },
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 53},
       "id": 7,
       "title": "OTLP Trace & Log Export Pipeline",
       "type": "timeseries",
       "targets": [
-        { "expr": "sum(rate(rgnix_otlp_traces_exported_total[5m]))", "legendFormat": "traces exported/s" },
-        { "expr": "sum(rate(rgnix_otlp_traces_export_errors_total[5m]))", "legendFormat": "trace errors/s" },
-        { "expr": "sum(rate(rgnix_otlp_logs_exported_total[5m]))", "legendFormat": "logs exported/s" }
-      ]
+        {
+          "expr": "sum(rate(rgnix_otlp_traces_exported_total[$__rate_interval]))",
+          "legendFormat": "traces exported/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(rgnix_otlp_traces_export_errors_total[$__rate_interval]))",
+          "legendFormat": "trace errors/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(rgnix_otlp_logs_exported_total[$__rate_interval]))",
+          "legendFormat": "logs exported/s",
+          "refId": "C"
+        }
+      ],
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"}
     }
   ],
   "refresh": "10s",
   "schemaVersion": 39,
   "tags": ["rgnix", "autoloop", "experiments"],
-  "time": { "from": "now-1h", "to": "now" },
+  "time": {"from": "now-1h", "to": "now"},
   "title": "rgnix — AutoLoop Traffic Experiments",
   "uid": "rgnix-autoloop-experiments",
-  "version": 1
+  "version": 2,
+  "templating": {
+    "list": [
+      {"type": "datasource", "name": "prometheus", "label": "Source", "query": "prometheus"},
+      {
+        "name": "experiment",
+        "label": "Experiment",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "query": "label_values({__name__=~\"rgnix_experiment_(active|inflight|mirror_dropped_total)\"}, experiment_id)"
+      },
+      {
+        "name": "route",
+        "label": "Route",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "query": "label_values({__name__=~\"rgnix_experiment_(active|inflight|mirror_dropped_total)\",experiment_id=~\"$experiment\"}, route)"
+      },
+      {
+        "name": "variant",
+        "label": "Version",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "query": "label_values({__name__=~\"rgnix_experiment_(inflight|mirror_dropped_total)\",experiment_id=~\"$experiment\",route=~\"$route\"}, variant)"
+      },
+      {
+        "name": "traffic",
+        "label": "Traffic",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "query": "label_values({__name__=~\"rgnix_experiment_(inflight|mirror_dropped_total)\",experiment_id=~\"$experiment\",route=~\"$route\"}, traffic_type)"
+      },
+      {
+        "type": "custom",
+        "name": "warmup",
+        "label": "Sample",
+        "query": "Measured : (false)?, Warm-up : true, All : .*",
+        "current": {"text": "Measured", "value": "(false)?"},
+        "allowCustomValue": false
+      }
+    ]
+  }
 }

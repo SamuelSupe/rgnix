@@ -721,6 +721,47 @@ where
     }
 
     #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    #[cold]
+    #[inline(never)]
+    fn restore_headers_from_pre_encoded(
+        pre: &crate::ext::PreEncodedHead,
+        headers: &mut http::HeaderMap,
+    ) {
+        if !headers.is_empty() {
+            return;
+        }
+        let raw = pre.bytes.as_ref();
+        let Some(first_crlf) = raw.windows(2).position(|w| w == b"\r\n") else {
+            return;
+        };
+        let mut rest = &raw[first_crlf + 2..];
+        while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            let line = &rest[..pos];
+            rest = &rest[pos + 2..];
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(colon) = line.iter().position(|&b| b == b':') {
+                let name = &line[..colon];
+                let mut val = &line[colon + 1..];
+                while let Some((&b, tail)) = val.split_first() {
+                    if b == b' ' || b == b'\t' {
+                        val = tail;
+                    } else {
+                        break;
+                    }
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    http::header::HeaderName::from_bytes(name),
+                    http::header::HeaderValue::from_bytes(val),
+                ) {
+                    headers.append(hn, hv);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
     fn encode_head_pre_encoded(
         &mut self,
         mut head: MessageHead<T::Outgoing>,
@@ -728,13 +769,13 @@ where
         pre: crate::ext::PreEncodedHead,
     ) -> Option<Encoder> {
         debug_assert!(self.can_write_head());
+        if pre.close {
+            self.state.disable_keep_alive();
+        }
         if T::is_server()
             && self.state.version == Version::HTTP_11
             && head.version == Version::HTTP_11
         {
-            if pre.close {
-                self.state.disable_keep_alive();
-            }
             let buf = self.io.headers_buf();
             if let Some(res) = T::encode_pre_encoded(
                 Encode {
@@ -763,6 +804,7 @@ where
                 };
             }
         }
+        Self::restore_headers_from_pre_encoded(&pre, &mut head.headers);
         self.encode_head(head, body)
     }
 
@@ -1636,6 +1678,43 @@ mod tests {
         conn.state.writing = Writing::Body(Encoder::chunked());
         conn.write_body(Bytes::from_static(b"headers"));
         conn.end_body().unwrap();
+        tokio_test::task::spawn(()).enter(|cx, _| {
+            assert!(conn.poll_flush(cx).is_ready());
+        });
+    }
+
+    #[cfg(all(feature = "server", feature = "rgnix-extensions"))]
+    #[test]
+    fn pre_encoded_head_restores_headers_on_title_case_fallback() {
+        let io = tokio_test::io::Builder::new()
+            .read(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Cache: HIT\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .build();
+        let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
+        conn.set_title_case_headers();
+        conn.disable_date_header();
+        let _ = ready(poll_head(&mut conn))
+            .expect("request")
+            .expect("valid request");
+        let head = MessageHead {
+            version: Version::HTTP_11,
+            subject: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::new(),
+        };
+        let pre = crate::ext::PreEncodedHead {
+            bytes: Bytes::from_static(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nx-cache: HIT\r\ncontent-length: 2\r\n",
+            ),
+            body_len: 2,
+            status: 200,
+            has_date: false,
+            close: true,
+        };
+        conn.write_head_pre_encoded(head, Some(BodyLength::Known(2)), pre);
+        conn.write_body_and_end(Bytes::from_static(b"ok"));
         tokio_test::task::spawn(()).enter(|cx, _| {
             assert!(conn.poll_flush(cx).is_ready());
         });

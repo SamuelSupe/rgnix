@@ -4,7 +4,7 @@
 
 1. **进程级本地令牌桶（`scope=local`，默认）**。配置后，路由限速和命名空间总速率预算由各进程独立执行。
 2. **零依赖多副本 Gossip 软一致分布式限流（`scope=gossip`、`RGL1`，v2.2+）**。多副本复用带 HMAC-SHA256 认证的 UDP Gossip 网格（`--taint-gossip-listen`、`--taint-gossip-peer`、`--taint-gossip-secret-file`）同步路由令牌消耗增量，无需部署 Redis 或任何外部服务。独立模式使用 `rgnix_limit_rate RPS [burst=N] [key=...] scope=gossip`，Gateway 模式使用 `RoutePolicy.spec.rateLimit.local.scope: gossip`。启用后 `/v1/config.rate_limit_scope` 汇报 `gossip`，自动丢弃伪造 UDP 包，各路由独立隔离，重启节点入网后即时收敛。
-3. **外置强一致分布式路由限流（Envoy RateLimitService gRPC v3）**。rgnix 支持通过明文 HTTP/2（`h2c`、`http://`）或 TLS HTTP/2（`https://`，支持自定义 CA）调用 Envoy v3 `ShouldRateLimit`，并对逗号分隔多端点及 DNS 多记录（如 Kubernetes Headless Service）做逐节点 HTTP/2 轮询负载均衡。多个副本连接同一组限流服务共享精确计数。调用失败时可放行（`open`）、返回 503（`closed`），或回退至本地令牌桶（`local`）。[配置示例](route-policy.md#standard-envoy-ratelimitservice-grpc-v3)
+3. **外置强一致分布式路由限流（Envoy RateLimitService gRPC v3）**。rgnix 支持通过明文 HTTP/2（`h2c`、`http://`）或 TLS HTTP/2（`https://`，支持自定义 CA）调用 Envoy v3 `ShouldRateLimit`，并对逗号分隔多端点及 DNS 多记录（如 Kubernetes Headless Service）做逐节点 HTTP/2 轮询负载均衡。若集群使用非 `cluster.local` 的自定义域名后缀，可设置 `RGNIX_K8S_CLUSTER_DOMAIN`（或 `KUBERNETES_CLUSTER_DOMAIN`）让 Kubernetes Service DNS 与跨命名空间 `ReferenceGrant` 校验适配自定义域名。多个副本连接同一组限流服务共享精确计数。调用失败时可放行（`open`）、返回 503（`closed`），或回退至本地令牌桶（`local`）。[配置示例](route-policy.md#standard-envoy-ratelimitservice-grpc-v3)
 
 路由本地与 Gossip 限流使用 `rgnix_limit_rate` / `rgnix_limit_conn`，外置分布式限流使用 `rgnix_external_rate_limit`（独立模式）、`RoutePolicy.spec.rateLimit.external`（Gateway API CRD）或 `rgnix.io/external-rate-limit`（注解）。命名空间总速率继续由管理员 tenant policy 的 `requests_per_second` / `burst` 配置。详见[产品能力](product-features.md)和[平台策略](platform-policies.zh-CN.md)。
 

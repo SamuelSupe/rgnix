@@ -1,4 +1,6 @@
-{{- $shutdown := mergeOverwrite (dict "enabled" false "preStopSeconds" 10 "graceSeconds" 5 "timeoutSeconds" 25 "terminationGracePeriodSeconds" 60) (default dict .Values.shutdown) }}
+{{- $shutdown := mergeOverwrite (dict "enabled" false "drainFile" "/var/run/rgnix/drain" "preStopSeconds" 10 "graceSeconds" 5 "timeoutSeconds" 25 "terminationGracePeriodSeconds" 60) (default dict .Values.shutdown) }}
+{{- $drainFile := default "/var/run/rgnix/drain" $shutdown.drainFile }}
+{{- $drainDir := dir $drainFile }}
 {{- if dig "secret" "name" "" (default dict .Values.globalRateLimit) }}
 {{- fail "globalRateLimit was removed; remove the Redis configuration and size rate limits per replica" }}
 {{- end }}
@@ -710,7 +712,7 @@ spec:
             - --upstream-keepalive-pool-size={{ .Values.upstreamKeepalivePoolSize }}
             {{- end }}
             {{- if $shutdown.enabled }}
-            - --drain-file=/var/run/rgnix/drain
+            - --drain-file={{ $drainFile }}
             - --shutdown-grace-seconds={{ $shutdown.graceSeconds }}
             - --shutdown-timeout-seconds={{ $shutdown.timeoutSeconds }}
             {{- end }}
@@ -764,6 +766,36 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- with $experiments := .Values.metrics.experiments }}
+            {{- if and (hasKey . "enabled") (not (kindIs "bool" .enabled)) }}
+            {{- fail "metrics.experiments.enabled must be a boolean" }}
+            {{- end }}
+            {{- if .enabled }}
+            - name: RGNIX_EXPERIMENT_METRICS
+              value: "true"
+            {{- /* Upgrades with --reuse-values may only have enabled. Let the process supply missing defaults. */}}
+            {{- range $key := list "includeExperimentId" "includeVariant" "includeTrafficType" "includeWarmup" }}
+            {{- if hasKey $experiments $key }}
+            {{- $value := index $experiments $key }}
+            {{- if not (kindIs "bool" $value) }}
+            {{- fail (printf "metrics.experiments.%s must be a boolean" $key) }}
+            {{- end }}
+            - name: RGNIX_EXPERIMENT_METRICS_{{ $key | snakecase | upper }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $max := dict "maxActiveExperiments" 1024 "maxSeriesGroups" 4096 }}
+            {{- if hasKey $experiments $key }}
+            {{- $value := index $experiments $key | toString }}
+            {{- if or (not (regexMatch "^[1-9][0-9]{0,3}$" $value)) (gt (int $value) $max) }}
+            {{- fail (printf "metrics.experiments.%s must be an integer in 1..%d" $key $max) }}
+            {{- end }}
+            - name: RGNIX_EXPERIMENT_METRICS_{{ $key | snakecase | upper }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if and (ne .Values.mode "operator") (or .Values.otlpLogs.endpoint .Values.otlpTraces.endpoint) }}
             - name: OTEL_SERVICE_NAME
               value: {{ .Values.otlpLogs.serviceName | quote }}
@@ -864,14 +896,14 @@ spec:
             preStop:
               exec:
                 {{- if and (ne .Values.mode "operator") $shutdown.enabled }}
-                command: ["/bin/sh", "-c", {{ printf "touch /var/run/rgnix/drain; sleep %v" $shutdown.preStopSeconds | quote }}]
+                command: ["rgnix", "drain-wait", "--file", {{ $drainFile | quote }}, "--sleep", {{ printf "%v" $shutdown.preStopSeconds | quote }}]
                 {{- else }}
-                command: ["/bin/sleep", "5"]
+                command: ["rgnix", "drain-wait", "--sleep", "5"]
                 {{- end }}
           {{- if ne .Values.mode "operator" }}
           volumeMounts:
             - name: drain
-              mountPath: /var/run/rgnix
+              mountPath: {{ $drainDir | quote }}
             {{- if or $storage.cache.enabled $storage.uploadTemp.enabled $artifacts.cache.enabled }}
             - name: cache-storage
               mountPath: /var/cache/rgnix

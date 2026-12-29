@@ -144,6 +144,8 @@ impl PdbSpec {
     }
 }
 
+pub const DEFAULT_DRAIN_FILE: &str = "/var/run/rgnix/drain";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShutdownSpec {
@@ -156,6 +158,8 @@ pub struct ShutdownSpec {
     pub timeout_seconds: u32,
     #[serde(default = "default_term_grace")]
     pub termination_grace_period_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_file: Option<String>,
 }
 
 fn default_pre_stop() -> u32 {
@@ -179,12 +183,42 @@ impl Default for ShutdownSpec {
             grace_seconds: default_grace(),
             timeout_seconds: default_timeout(),
             termination_grace_period_seconds: default_term_grace(),
+            drain_file: None,
         }
     }
 }
 
 impl ShutdownSpec {
+    pub fn effective_drain_file(&self) -> &str {
+        self.drain_file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_DRAIN_FILE)
+    }
+
+    pub fn drain_mount_dir(&self) -> &str {
+        let p = self.effective_drain_file();
+        match p.rfind('/') {
+            Some(0) | None => "/var/run/rgnix",
+            Some(idx) => &p[..idx],
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.drain_file {
+            ensure!(
+                path.starts_with('/')
+                    && !path.ends_with('/')
+                    && path.len() <= 256
+                    && !path.split('/').any(|seg| seg == ".." || seg == ".")
+                    && !path.bytes().any(|b| b < 0x20 || b == 0x7f),
+                "shutdown.drainFile must be a clean absolute file path"
+            );
+            ensure!(
+                path.rfind('/').is_some_and(|idx| idx > 0),
+                "shutdown.drainFile must reside inside a subdirectory (not root `/`)"
+            );
+        }
         if !self.enabled {
             return Ok(());
         }

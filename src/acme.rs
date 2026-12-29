@@ -5,7 +5,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use openssl::x509::{self, extension::SubjectAlternativeName as San};
-use openssl::{asn1::Asn1Time, bn::*, ec::*, ecdsa::EcdsaSig, hash::MessageDigest, nid::Nid};
+use openssl::{
+    asn1::Asn1Time, bn::*, ec::*, ecdsa::EcdsaSig, hash::MessageDigest, nid::Nid, rsa::Rsa,
+};
 use openssl::{pkey::*, sign::Signer, stack::Stack};
 use reqwest::Client as Http;
 use serde::{Deserialize, Serialize};
@@ -54,12 +56,38 @@ impl ChallengeType {
         pub fn acme_type(self) -> &'static str => ["http-01", "tls-alpn-01", "dns-01"][self as usize];
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CertKeyType {
+    #[default]
+    EcdsaP256,
+    EcdsaP384,
+    Rsa2048,
+    Rsa4096,
+}
+impl CertKeyType {
+    fns! {
+        pub fn parse(raw: &str) -> Result<Self> => match raw.trim().to_ascii_lowercase().as_str() {
+            "ecdsa-p256" | "p256" | "ec256" => Ok(Self::EcdsaP256),
+            "ecdsa-p384" | "p384" | "ec384" => Ok(Self::EcdsaP384),
+            "rsa-2048" | "rsa2048" => Ok(Self::Rsa2048),
+            "rsa-4096" | "rsa4096" => Ok(Self::Rsa4096),
+            o => bail!("unsupported ACME key type `{o}` (expected ecdsa-p256, ecdsa-p384, rsa-2048, or rsa-4096)"),
+        };
+        pub(crate) fn digest(self) -> MessageDigest => match self {
+            Self::EcdsaP384 => MessageDigest::sha384(),
+            Self::EcdsaP256 | Self::Rsa2048 | Self::Rsa4096 => MessageDigest::sha256(),
+        };
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeConfig {
     pub directory: String,
     pub email: Option<String>,
     pub storage_dir: PathBuf,
     pub challenge: ChallengeType,
+    #[serde(default)]
+    pub key_type: CertKeyType,
     pub domains: BTreeSet<String>,
     pub dns_command: Option<PathBuf>,
     pub dns_webhook: Option<String>,
@@ -70,8 +98,8 @@ impl Default for AcmeConfig {
     fns! {
         fn default() -> Self => Self {
             directory: LETS_ENCRYPT_PROD.into(), email: None, storage_dir: "/var/lib/rgnix/acme".into(),
-            challenge: ChallengeType::Http01, domains: BTreeSet::new(), dns_command: None,
-            dns_webhook: None, ca_pem: None, check_interval_secs: 3600,
+            challenge: ChallengeType::Http01, key_type: CertKeyType::EcdsaP256, domains: BTreeSet::new(),
+            dns_command: None, dns_webhook: None, ca_pem: None, check_interval_secs: 3600,
         };
     }
 }
@@ -102,11 +130,18 @@ fns! {
     fn http_url(raw: &str) -> Result<url::Url> => { let u = url::Url::parse(raw)?; let cl = u.username().is_empty() && u.password().is_none() && u.fragment().is_none(); ok(matches!(u.scheme(), "https" | "http") && u.host().is_some() && cl, "bad URL")?; Ok(u) };
     pub(crate) fn base64url(d: &[u8]) -> String => openssl::base64::encode_block(d).trim_end_matches('=').replace('+', "-").replace('/', "_");
     pub(crate) fn generate_p256_key() -> Result<Key> => { let g = EcGroup::from_curve_name(P256)?; Ok(PKey::from_ec_key(EcKey::generate(&g)?)?) };
+    pub(crate) fn generate_cert_key(kt: CertKeyType) -> Result<Key> => match kt {
+        CertKeyType::EcdsaP256 => generate_p256_key(),
+        CertKeyType::EcdsaP384 => { let g = EcGroup::from_curve_name(Nid::SECP384R1)?; Ok(PKey::from_ec_key(EcKey::generate(&g)?)?) }
+        CertKeyType::Rsa2048 => Ok(PKey::from_rsa(Rsa::generate(2048)?)?),
+        CertKeyType::Rsa4096 => Ok(PKey::from_rsa(Rsa::generate(4096)?)?),
+    };
     pub(crate) fn key_authorization(tok: &str, k: &Key) -> Result<String> => { validate_acme_token(tok)?; Ok(format!("{tok}.{}", base64url(&Sha256::digest(jwk_p256(k)?.as_bytes())))) };
     pub(crate) fn dns01_txt_value(ka: &str) -> String => base64url(&Sha256::digest(ka.as_bytes()));
     fn cn(d: &str) -> Result<x509::X509Name> => { let mut n = x509::X509NameBuilder::new()?; n.append_entry_by_text("CN", d)?; Ok(n.build()) };
-    pub(crate) fn build_tls_alpn01_certificate(d: &str, ka: &str) -> Result<Cert> => self_signed(d, 3600, Some(Sha256::digest(ka.as_bytes()).into()));
-    pub fn build_bootstrap_certificate(d: &str) -> Result<Cert> => self_signed(d, 86_400, None);
+    pub(crate) fn build_tls_alpn01_certificate(d: &str, ka: &str) -> Result<Cert> => self_signed(d, 3600, Some(Sha256::digest(ka.as_bytes()).into()), CertKeyType::EcdsaP256);
+    pub fn build_bootstrap_certificate(d: &str) -> Result<Cert> => self_signed(d, 86_400, None, CertKeyType::EcdsaP256);
+    pub fn build_bootstrap_certificate_with_key_type(d: &str, kt: CertKeyType) -> Result<Cert> => self_signed(d, 86_400, None, kt);
     pub(crate) fn cert_needs_renewal_at(nb: i64, na: i64, now: i64) -> bool => { let l = na.saturating_sub(nb); l <= 0 || now < nb || now >= na || na.saturating_sub(now) < (30 * 86_400).min(l / 3) };
     pub(crate) fn validate_acme_url(dir: &url::Url, target: &str) -> Result<url::Url> => {
         let u = http_url(target)?;
@@ -138,9 +173,9 @@ fns! {
         out[32..].copy_from_slice(&s.s().to_vec_padded(32)?);
         Ok(out)
     };
-    fn self_signed(d: &str, ttl: i64, dig: Option<[u8; 32]>) -> Result<Cert> => {
+    fn self_signed(d: &str, ttl: i64, dig: Option<[u8; 32]>, kt: CertKeyType) -> Result<Cert> => {
         validate_acme_domain(d)?;
-        let (k, mut b, nm, t, mut sr) = (generate_p256_key()?, x509::X509Builder::new()?, cn(d)?, now_unix_secs() as i64, rand::random::<[u8; 16]>());
+        let (k, mut b, nm, t, mut sr) = (generate_cert_key(kt)?, x509::X509Builder::new()?, cn(d)?, now_unix_secs() as i64, rand::random::<[u8; 16]>());
         (sr[0], sr[15]) = (sr[0] & 0x7f, sr[15] | 1);
         let (ser, nb, na) = (BigNum::from_slice(&sr)?.to_asn1_integer()?, Asn1Time::from_unix(t - 60)?, Asn1Time::from_unix(t + ttl)?);
         let san = San::new().dns(d).build(&b.x509v3_context(None, None))?;
@@ -150,7 +185,7 @@ fns! {
             #[allow(deprecated)]
             b.append_extension(x509::X509Extension::new(None, Some(&ctx), "1.3.6.1.5.5.7.1.31", &v)?)?;
         }
-        b.sign(&k, MessageDigest::sha256())?;
+        b.sign(&k, kt.digest())?;
         Ok(Arc::new(Certificate::parse(&b.build().to_pem()?, &k.private_key_to_pem_pkcs8()?)?))
     };
     fn write_priv(path: &Path, bytes: &[u8]) -> Result<()> => {
@@ -337,9 +372,9 @@ impl AcmeClient {
                 }
                 r?;
             }
-            let (dk, nm, mut req, mut ex) = (generate_p256_key()?, cn(d)?, x509::X509ReqBuilder::new()?, Stack::new()?);
+            let (dk, nm, mut req, mut ex) = (generate_cert_key(cfg.key_type)?, cn(d)?, x509::X509ReqBuilder::new()?, Stack::new()?);
             let san = San::new().dns(d).build(&req.x509v3_context(None))?;
-            run! { req.set_subject_name(&nm); req.set_pubkey(&dk); ex.push(san); req.add_extensions(&ex); req.sign(&dk, MessageDigest::sha256()); }
+            run! { req.set_subject_name(&nm); req.set_pubkey(&dk); ex.push(san); req.add_extensions(&ex); req.sign(&dk, cfg.key_type.digest()); }
             let (_, mut fin) = s.json(&fin_u, Some(&json!({"csr": base64url(&req.build().to_der()?)}))).await?;
             if let Some(u) = ou.filter(|_| fin["certificate"].as_str().is_none()) { fin = s.poll(&u, |v| v["certificate"].as_str().is_some()).await?; }
             let (cp, kp) = (s.req(&s.u(&fin, "certificate")?, None).await?.2, dk.private_key_to_pem_pkcs8()?);
@@ -608,6 +643,7 @@ mod tests {
                 email: Some("ops@example.test".into()),
                 storage_dir: storage.clone(),
                 challenge,
+                key_type: CertKeyType::EcdsaP256,
                 domains,
                 dns_command: None,
                 dns_webhook: None,
@@ -648,5 +684,38 @@ mod tests {
             }
         }
         Ok(out)
+    }
+
+    #[test]
+    fn acme_leaf_cert_supports_ecdsa_p384_and_rsa_2048() {
+        assert_eq!(
+            CertKeyType::parse("ecdsa-p256").unwrap(),
+            CertKeyType::EcdsaP256
+        );
+        assert_eq!(CertKeyType::parse("p384").unwrap(), CertKeyType::EcdsaP384);
+        assert_eq!(
+            CertKeyType::parse("rsa-2048").unwrap(),
+            CertKeyType::Rsa2048
+        );
+        assert_eq!(
+            CertKeyType::parse("rsa-4096").unwrap(),
+            CertKeyType::Rsa4096
+        );
+        assert!(CertKeyType::parse("ed25519").is_err());
+
+        let c384 =
+            build_bootstrap_certificate_with_key_type("p384.example.test", CertKeyType::EcdsaP384)
+                .unwrap();
+        assert_eq!(
+            c384.key.ec_key().unwrap().group().curve_name(),
+            Some(Nid::SECP384R1)
+        );
+        assert!(c384.matches_name("p384.example.test"));
+
+        let crsa =
+            build_bootstrap_certificate_with_key_type("rsa.example.test", CertKeyType::Rsa2048)
+                .unwrap();
+        assert_eq!(crsa.key.rsa().unwrap().size() * 8, 2048);
+        assert!(crsa.matches_name("rsa.example.test"));
     }
 }

@@ -130,6 +130,6 @@ Keep the Secret and ConfigMap in the controller namespace. Omit the relevant ent
 
 ## Experiment Baggage & Paired Sampling (v2.0)
 
-When `RoutePolicy.spec.experiment` is active on a Gateway route, rgnix strips any client-supplied `x-rgnix-*` headers and `rgnix.*` baggage entries, injects trusted W3C `baggage` (`rgnix.exp.id`, `rgnix.variant`, `rgnix.traffic_type`, `rgnix.pair_id`, `rgnix.warmup`, etc.) alongside upstream `x-rgnix-*` headers, and propagates a shared `rgnix.pair_id` across both the baseline and shadow requests. When `forceTraceSample: true` is enabled on a shadowed request, rgnix sets the W3C `traceparent` sampled flag (`01`) so baseline and shadow spans are captured together for paired comparison. See [Agent-Native Traffic Gateway](agent-gateway.md).
+On Kubernetes Gateway routes, rgnix removes client-supplied `x-rgnix-*` headers and `rgnix.*` baggage entries. For experiments configured through `RoutePolicy.spec.traffic`, W3C `baggage` uses `rgnix.exp_id` and spans use `rgnix.exp.id`. Join primary and shadow spans by `rgnix.pair_id` and compare `rgnix.variant` and `rgnix.traffic_type`. With `forceTraceSample: true`, rgnix sets the `traceparent` sampled flag to `01` on mirrored requests. Export still depends on the queue and receiver. See [experiment metrics](metrics.md#experiment-metrics) for aggregate comparisons.
 
 See [W3C Trace Context](https://www.w3.org/TR/trace-context/), [OTLP](https://opentelemetry.io/docs/specs/otlp/) and [HTTP span status conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/).

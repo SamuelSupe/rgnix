@@ -238,7 +238,7 @@ async fn serve(
     let state = Arc::new(state);
     let mut h3_builder = h3::server::builder();
     h3_builder
-        .max_field_section_size(65536)
+        .max_field_section_size(super::downstream_max_header_buf_size() as u64)
         .enable_extended_connect(true);
     let build_fut = h3_builder.build(h3_quinn::Connection::new(connection.clone()));
     let mut server = tokio::select! {

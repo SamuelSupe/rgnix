@@ -9,6 +9,21 @@ pub(crate) use storage::{
     metadata_with_policy_headers, now,
 };
 
+pub const DEFAULT_CACHE_KEY: &str = "$scheme$proxy_host$request_uri";
+pub(crate) const MAX_CACHE_KEY_LEN: usize = 8192;
+
+pub(crate) fn cache_touch_bucket_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_PLAIN_CACHE_TOUCH_INTERVAL_MS",
+            5000u64,
+            100,
+            60_000,
+        )
+    })
+}
+
 /// A process-owned disk cache zone. Its files are private to rgnix, not NGINX's cache format.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct ZoneConfig {
@@ -50,7 +65,7 @@ impl Default for Policy {
             temp_path: std::env::temp_dir(),
             cache: None,
             zone: None,
-            key: "$scheme$proxy_host$request_uri".into(),
+            key: DEFAULT_CACHE_KEY.into(),
             valid: BTreeMap::new(),
             bypass: vec![],
             no_cache: vec![],

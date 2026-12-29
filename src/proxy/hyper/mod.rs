@@ -35,6 +35,69 @@ macro_rules! delegate_async_write {
 }
 pub(super) use delegate_async_write;
 
+pub(super) const DEFAULT_MAX_HEADER_BUFFER_BYTES: usize = 65536;
+const MIN_MAX_HEADER_BUFFER_BYTES: usize = 8192;
+const MAX_MAX_HEADER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) fn downstream_max_header_buf_size() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_MAX_HEADER_BUFFER_BYTES",
+            DEFAULT_MAX_HEADER_BUFFER_BYTES,
+            MIN_MAX_HEADER_BUFFER_BYTES,
+            MAX_MAX_HEADER_BUFFER_BYTES,
+        )
+    })
+}
+
+pub(super) fn upstream_max_header_buf_size(route_buffer_size: usize) -> usize {
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_UPSTREAM_MAX_HEADER_BUFFER_BYTES",
+            DEFAULT_MAX_HEADER_BUFFER_BYTES,
+            MIN_MAX_HEADER_BUFFER_BYTES,
+            MAX_MAX_HEADER_BUFFER_BYTES,
+        )
+    });
+    base.max(route_buffer_size)
+        .clamp(MIN_MAX_HEADER_BUFFER_BYTES, MAX_MAX_HEADER_BUFFER_BYTES)
+}
+
+fn proxy_protocol_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_millis(crate::runtime::env_parse_clamped(
+            "RGNIX_PROXY_PROTOCOL_TIMEOUT_MS",
+            2000u64,
+            100,
+            30_000,
+        ))
+    })
+}
+
+fn h2_keepalive_interval() -> Option<Duration> {
+    static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let secs =
+            crate::runtime::env_parse_clamped("RGNIX_H2_KEEPALIVE_INTERVAL_SECS", 30u64, 0, 600);
+        (secs > 0).then(|| Duration::from_secs(secs))
+    })
+}
+
+fn h2_keepalive_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_H2_KEEPALIVE_TIMEOUT_SECS",
+            15u64,
+            1,
+            300,
+        ))
+    })
+}
+
 pub(crate) mod admission;
 pub(crate) mod body;
 pub(crate) mod buffering;
@@ -428,7 +491,7 @@ impl BackgroundService for Listener {
                                     }
                                 };
                                 if listener.config.proxy_protocol {
-                                    match tokio::time::timeout(Duration::from_secs(2), crate::proxy_protocol::read(&mut plain_stream)).await {
+                                    match tokio::time::timeout(proxy_protocol_timeout(), crate::proxy_protocol::read(&mut plain_stream)).await {
                                         Ok(Ok(address)) => {
                                             let real_addr = address.map(|a| SocketAddr::new(crate::identity::canonical_ip(a.ip()), a.port()));
                                             if let Some(real_addr) = real_addr
@@ -625,15 +688,16 @@ impl BackgroundService for Listener {
                                             } else { request::serve(&listener, request.map(body::Payload::Incoming), peer, state).await }
                                         }
                                     });
+                                    let max_hdr = downstream_max_header_buf_size();
                                     let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                                    builder.http1().timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
+                                    builder.http1().timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(max_hdr);
                                     builder
                                         .http2()
                                         .timer(io::CoarseHyperTimer)
-                                        .keep_alive_interval(Duration::from_secs(30))
-                                        .keep_alive_timeout(Duration::from_secs(15))
+                                        .keep_alive_interval(h2_keepalive_interval())
+                                        .keep_alive_timeout(h2_keepalive_timeout())
                                         .keep_alive_while_idle(false)
-                                        .max_header_list_size(65536)
+                                        .max_header_list_size(max_hdr.min(u32::MAX as usize) as u32)
                                         .enable_connect_protocol();
                                     let builder = if listener.config.tls { builder.http2_only() } else { builder };
                                     let connection = builder.serve_connection_with_upgrades(stream, service);
@@ -653,7 +717,7 @@ impl BackgroundService for Listener {
                                         request::serve_h1(&request_listener, request.map(body::Payload::Incoming), peer, &request_state)
                                     });
                                     let mut builder = ::hyper::server::conn::http1::Builder::new();
-                                    builder.timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(65536);
+                                    builder.timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(downstream_max_header_buf_size());
                                     let connection = builder.serve_connection_with_informational(stream, service, info_rx).with_upgrades();
                                     tokio::pin!(connection);
                                     if let Err(error) = drive_connection(connection, stop, |c| c.graceful_shutdown()).await {

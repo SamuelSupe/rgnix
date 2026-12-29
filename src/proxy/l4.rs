@@ -8,8 +8,43 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, tcp::*};
 use tokio::time::{Instant, timeout, timeout_at};
 const MAX_CH: usize = 16 * 1024;
-const IDLE: Duration = Duration::from_secs(300);
 const EMPTY: u32 = u32::MAX;
+
+fn idle_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_L4_IDLE_TIMEOUT_SECS",
+            300u64,
+            5,
+            86_400,
+        ))
+    })
+}
+
+fn default_connect_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_L4_CONNECT_TIMEOUT_SECS",
+            10u64,
+            1,
+            300,
+        ))
+    })
+}
+
+fn sni_handshake_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_L4_SNI_TIMEOUT_SECS",
+            5u64,
+            1,
+            60,
+        ))
+    })
+}
 type Bes = Vec<(Option<String>, u32)>;
 type Slots = Box<[(u64, u32, u32, u32)]>;
 type OptU = Option<usize>;
@@ -39,7 +74,7 @@ impl L4Route {
             id,
             hostnames,
             backends,
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: default_connect_timeout(),
         }
     }
     pub fn total_weight(&self) -> u64 {
@@ -335,16 +370,17 @@ impl BackgroundService for Listener {
     }
 }
 async fn relay(mut r: ReadHalf<'_>, mut w: WriteHalf<'_>, act: &AtomicBool) -> Result<(), ()> {
+    let idle = idle_timeout();
     let mut b = vec![0u8; 16 * 1024];
     loop {
-        match timeout(IDLE, r.read(&mut b)).await {
+        match timeout(idle, r.read(&mut b)).await {
             Ok(Ok(0)) => {
                 let _ = w.shutdown().await;
                 return Ok(());
             }
             Ok(Ok(n)) => {
                 act.store(true, Ordering::Relaxed);
-                let ok = matches!(timeout(IDLE, w.write_all(&b[..n])).await, Ok(Ok(())));
+                let ok = matches!(timeout(idle, w.write_all(&b[..n])).await, Ok(Ok(())));
                 ok.then_some(()).ok_or(())?;
             }
             Err(_) if act.swap(false, Ordering::Relaxed) => {}
@@ -365,7 +401,7 @@ async fn handle(
     }
     let (mut init, mut sni) = (vec![], None);
     if m == L4Mode::TlsPassthrough {
-        let (dl, mut tmp) = (Instant::now() + Duration::from_secs(5), [0u8; 2048]);
+        let (dl, mut tmp) = (Instant::now() + sni_handshake_timeout(), [0u8; 2048]);
         sni = loop {
             match extract_client_hello_sni(&init) {
                 Pr::Complete(v) => break v.map(Cow::into_owned),
@@ -390,7 +426,7 @@ async fn handle(
         L4Mode::Tcp => snap.l4.match_tcp(a)?,
         L4Mode::None => return None,
     };
-    let (t, d) = (rt.connect_timeout, Duration::from_secs(10));
+    let (t, d) = (rt.connect_timeout, default_connect_timeout());
     let to = if t.is_zero() { d } else { t };
     let (pri, mut conn) = (rt.select_backend()?, None);
     let alt = |x: &&(Option<String>, u32)| x.1 > 0 && x.0.as_deref() != Some(&pri);

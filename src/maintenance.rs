@@ -74,6 +74,24 @@ impl ActiveTasks {
 const MAX_CONCURRENT_HEALTH_PROBES: usize = 32;
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 
+fn max_concurrent_health_probes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_MAX_CONCURRENT_HEALTH_PROBES",
+        MAX_CONCURRENT_HEALTH_PROBES,
+        1,
+        512,
+    )
+}
+
+fn max_concurrent_dns_lookups() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_MAX_CONCURRENT_DNS_LOOKUPS",
+        MAX_CONCURRENT_DNS_LOOKUPS,
+        1,
+        256,
+    )
+}
+
 pub struct Maintenance(pub Arc<Shared>);
 
 impl Maintenance {
@@ -87,8 +105,10 @@ impl Maintenance {
         let mut jwt_tasks = ActiveTasks::new();
         let mut dns_tasks = ActiveTasks::new();
         let mut health_tasks = ActiveTasks::new();
-        let dns_budget = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS));
-        let health_budget = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HEALTH_PROBES));
+        let dns_limit = max_concurrent_dns_lookups();
+        let health_limit = max_concurrent_health_probes();
+        let dns_budget = Arc::new(tokio::sync::Semaphore::new(dns_limit));
+        let health_budget = Arc::new(tokio::sync::Semaphore::new(health_limit));
         let mut dns_cursor: usize = 0;
         let mut health_cursor: usize = 0;
         loop {
@@ -151,9 +171,8 @@ impl Maintenance {
                     {
                         let offset = dns_cursor % due_dns.len();
                         due_dns.rotate_left(offset);
-                        dns_cursor = dns_cursor.wrapping_add(MAX_CONCURRENT_DNS_LOOKUPS);
-                        let per_backend =
-                            (MAX_CONCURRENT_DNS_LOOKUPS / due_dns.len().max(1)).clamp(1, 16);
+                        dns_cursor = dns_cursor.wrapping_add(dns_limit);
+                        let per_backend = (dns_limit / due_dns.len().max(1)).clamp(1, dns_limit);
                         for (ptr, backend) in due_dns {
                             let resolver = resolver.clone();
                             let budget = dns_budget.clone();
@@ -167,9 +186,9 @@ impl Maintenance {
                     if !due_health.is_empty() {
                         let offset = health_cursor % due_health.len();
                         due_health.rotate_left(offset);
-                        health_cursor = health_cursor.wrapping_add(MAX_CONCURRENT_HEALTH_PROBES);
+                        health_cursor = health_cursor.wrapping_add(health_limit);
                         let per_backend =
-                            (MAX_CONCURRENT_HEALTH_PROBES / due_health.len().max(1)).clamp(1, 8);
+                            (health_limit / due_health.len().max(1)).clamp(1, health_limit.min(8));
                         for (ptr, backend) in due_health {
                             let budget = health_budget.clone();
                             health_tasks.spawn(ptr, async move {

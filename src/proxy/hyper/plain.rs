@@ -29,8 +29,45 @@ use std::{
 };
 
 static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
-const STATIC_CACHE_MAX_BYTES: u64 = 128 * 1024;
-const WORKER_CACHE_LIMIT: usize = 4096;
+const DEFAULT_STATIC_CACHE_MAX_BYTES: u64 = 128 * 1024;
+const DEFAULT_WORKER_CACHE_LIMIT: usize = 4096;
+
+#[inline]
+fn static_cache_max_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_PLAIN_STATIC_CACHE_MAX_BYTES",
+            DEFAULT_STATIC_CACHE_MAX_BYTES,
+            0,
+            16 * 1024 * 1024,
+        )
+    })
+}
+
+#[inline]
+fn worker_cache_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_PLAIN_WORKER_CACHE_LIMIT",
+            DEFAULT_WORKER_CACHE_LIMIT,
+            64,
+            1_048_576,
+        )
+    })
+}
+
+#[inline]
+fn waf_duration_sample_mask() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let rate =
+            crate::runtime::env_parse_clamped("RGNIX_WAF_DURATION_SAMPLE_RATE", 64u32, 1, 1024);
+        let pow2 = rate.next_power_of_two().min(1024);
+        pow2 - 1
+    })
+}
 
 use static_files::CachedRootDir as CachedDir;
 
@@ -438,7 +475,7 @@ impl Action {
                     let t = target.unwrap();
                     if let Some(zone) = cache
                         && s.proxy.bypass.is_empty()
-                        && s.proxy.key == "$scheme$proxy_host$request_uri"
+                        && s.proxy.key == crate::cache::DEFAULT_CACHE_KEY
                         && let Some(outbound_host) = plain_cache_outbound_host(
                             &s.request_headers,
                             &t.backend.backend.host_header,
@@ -627,10 +664,13 @@ fn try_cache_hit(
     let orig_uri = request.uri().path_and_query().map_or("/", |p| p.as_str());
     let orig_uri = crate::proxy::canonicalize_raw_uri(orig_uri);
     let orig_uri = orig_uri.as_ref();
-    if orig_uri.len() > 8000 {
+    if orig_uri.len() > crate::cache::MAX_CACHE_KEY_LEN {
         return None;
     }
     let now_ms = super::io::coarse_unix_millis();
+    let touch_bucket_ms =
+        crate::cache::cache_touch_bucket_ms().min((zone.inactive_ms() / 2).max(100));
+    let cache_limit = worker_cache_limit();
     let cache_id = prepared.cache_id;
     let lookup = TL_PLAIN_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -646,7 +686,7 @@ fn try_cache_hit(
             && vary_matches(&hit.vary, request.headers())
             && hit.access.touch(now_ms, zone.inactive_ms())
         {
-            let bucket = now_ms / 5000;
+            let bucket = now_ms / touch_bucket_ms;
             let still_live = if hit.last_touch_bucket != bucket {
                 hit.last_touch_bucket = bucket;
                 zone.touch_in_memory(&hit.digest, request.headers())
@@ -697,7 +737,7 @@ fn try_cache_hit(
                 Some(ns) => format!("tenant\0{ns}\0{raw}"),
                 None => raw,
             };
-            if key.is_empty() || key.len() > 8192 {
+            if key.is_empty() || key.len() > crate::cache::MAX_CACHE_KEY_LEN {
                 return Err(None);
             }
             let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
@@ -708,7 +748,7 @@ fn try_cache_hit(
                     tls,
                     digest: d.clone(),
                 },
-                WORKER_CACHE_LIMIT,
+                cache_limit,
             );
             d
         };
@@ -777,13 +817,13 @@ fn try_cache_hit(
         vary: mem_hit.metadata.vary.clone(),
         body: mem_hit.body.clone(),
         access: mem_hit.access,
-        last_touch_bucket: now_ms / 5000,
+        last_touch_bucket: now_ms / touch_bucket_ms,
     };
     TL_PLAIN_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let cache = guard.for_prepared(cache_id);
         let rmap = route_slot(&mut cache.route_cache_hits, prepared_route);
-        rmap.insert_bounded(orig_uri.into(), hot, WORKER_CACHE_LIMIT);
+        rmap.insert_bounded(orig_uri.into(), hot, cache_limit);
     });
     Some(CacheHitData {
         status,
@@ -812,7 +852,9 @@ pub(crate) fn selected_for_test(
 }
 
 thread_local! {
-    static DEFENSE_SAMPLE: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 75)) };
+    // `(tick, last_measured_ns)`: tick 0 always satisfies `(0 & mask) == 0`, so the
+    // very first fast-allow measures real elapsed time before reusing cached values.
+    static DEFENSE_SAMPLE: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 pub(super) fn select(
@@ -837,7 +879,7 @@ pub(super) fn select(
     let scan_waf = prepared.has_defense;
     let mut req_flags: Option<u8> = None;
     let mut waf_pre_scan: Option<u8> = None;
-    let host = if request.headers().len() <= 16 {
+    let host = if request.headers().len() <= 32 {
         let mut host_field: Option<&http::HeaderValue> = None;
         let mut multiple_hosts = false;
         let mut flags = 0u8;
@@ -1024,7 +1066,7 @@ pub(super) fn select(
             .as_ref()
             .map_or(0, |m| m.route_hash);
         let (tick, cached_ns) = DEFENSE_SAMPLE.with(|c| c.get());
-        let sample_clock = (tick & 63) == 0;
+        let sample_clock = (tick & waf_duration_sample_mask()) == 0;
         let t0 = sample_clock.then(Instant::now);
         let outcome = crate::defense::try_fast_allow_http(
             defense,
@@ -2527,6 +2569,7 @@ fn serve_static_plain<'a>(
                 None => None,
             }
         });
+        let static_max_bytes = static_cache_max_bytes();
         let (opened, initial, opened_dir, resolved_rel, no_symlink, dev_ino) =
             tokio::task::spawn_blocking(move || {
                 let mut opened = static_files::open_route(
@@ -2544,7 +2587,7 @@ fn serve_static_plain<'a>(
                     route_clone.matcher.path(),
                 );
                 let initial = if let static_files::Opened::File(file) = &mut opened {
-                    if file.length <= STATIC_CACHE_MAX_BYTES
+                    if file.length <= static_max_bytes
                         && let Some((root_path, rel)) = resolved
                         && !rel.is_empty()
                     {
@@ -2594,7 +2637,7 @@ fn serve_static_plain<'a>(
                         } else {
                             None
                         }
-                    } else if method_get && file.length <= STATIC_CACHE_MAX_BYTES {
+                    } else if method_get && file.length <= static_max_bytes {
                         let mut buffer = vec![0; file.length as usize];
                         std::io::Read::read_exact(&mut file.file, &mut buffer)?;
                         Some(Bytes::from(buffer))
@@ -2644,11 +2687,12 @@ fn serve_static_plain<'a>(
             let rel_cstr = (!rel.is_empty() && !rel.contains('/') && rel != "." && rel != "..")
                 .then(|| std::ffi::CString::new(rel.as_str()).ok())
                 .flatten();
+            let cache_limit = worker_cache_limit();
             TL_PLAIN_CACHE.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let cache = guard.for_prepared(cache_id);
                 if cache.static_dirs.contains_key(&dir.root)
-                    || cache.static_dirs.len() < WORKER_CACHE_LIMIT
+                    || cache.static_dirs.len() < cache_limit
                 {
                     cache.static_dirs.insert(dir.root.clone(), dir.clone());
                 }
@@ -2673,7 +2717,7 @@ fn serve_static_plain<'a>(
                         wire_head,
                         body: bytes,
                     },
-                    WORKER_CACHE_LIMIT,
+                    cache_limit,
                 );
             });
         }

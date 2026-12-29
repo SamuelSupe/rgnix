@@ -56,7 +56,7 @@ See the complete runnable manifest in [`examples/agent-experiment-gateway.yaml`]
 
 - [ ] **Replica health & convergence:** Confirm `rgnix_config_degraded == 0` and verify `RoutePolicy.status` reports `Accepted=True`, `readyReplicas`, and `observedParamsDigest` / `observedScriptDigest`.
 - [ ] **Single-channel K8s CLI/MCP check:** Run `rgnix rgl inspect --k8s-namespace <ns> --route <name>` to confirm backend aliases, Service labels, and capability guardrails.
-- [ ] **Low-cardinality Prometheus:** Confirm `rgnix_mirror_requests_total` and `rgnix_traffic_rollbacks_total` scrape cleanly without high-cardinality labels (`pair_id` / `commit` appear only in OTLP Traces & Access Logs).
+- [ ] Confirm `rgnix_mirror_requests_total` and `rgnix_traffic_rollbacks_total` scrape successfully. If you opt into [detailed experiment metrics](metrics.md#experiment-metrics), verify primary and shadow outcomes by variant and check `rgnix_experiment_metrics_overflow_total` for omissions. Pair IDs and commit hashes stay out of metric labels.
 - [ ] **Emergency kill switch drill:** Verify setting `"enabled": false` in `params.json` (or Gateway annotation `rgnix.io/experiments-disabled: "true"`) halts shadowing immediately while keeping primary traffic at 100%.
 
 ## 4. Rollback plan

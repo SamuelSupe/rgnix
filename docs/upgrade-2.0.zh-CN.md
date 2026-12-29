@@ -56,7 +56,7 @@ kubectl -n edge rollout status deployment/edge
 
 - [ ] **副本健康与收敛状态：** 确认 `rgnix_config_degraded == 0`，且 `RoutePolicy.status` 正确上报 `Accepted=True`、`readyReplicas` 与 `observedParamsDigest` / `observedScriptDigest`。
 - [ ] **单通道 K8s CLI / MCP 验证：** 运行 `rgnix rgl inspect --k8s-namespace <ns> --route <name>` 确认后端白名单、Service 标签与能力护栏准确。
-- [ ] **Prometheus 低基数核对：** 确认 `rgnix_mirror_requests_total` 与 `rgnix_traffic_rollbacks_total` 正常采集，且不含高基数标签（`pair_id` / `commit` 仅进入 OTLP Trace 与访问日志）。
+- [ ] 确认 `rgnix_mirror_requests_total` 与 `rgnix_traffic_rollbacks_total` 正常采集。若开启[详细实验指标](metrics.md#experiment-metrics)，按版本检查主请求和镜像结果，并查看 `rgnix_experiment_metrics_overflow_total` 是否有观测缺失。指标标签中不应出现配对 ID 和提交哈希。
 - [ ] **紧急止血演练：** 验证将 `params.json` 置 `"enabled": false`（或设置 Gateway 注解 `rgnix.io/experiments-disabled: "true"`）可立即停止镜像且不影响 100% 主流量。
 
 ## 4. 回滚方案

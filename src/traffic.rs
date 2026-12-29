@@ -112,7 +112,28 @@ impl ExternalRateLimit {
         }
         Ok(out)
     }
-    fn parse_k8s_service_dns(dom: &str) -> Result<(String, String)> {
+    fn configured_k8s_cluster_domain() -> &'static str {
+        static DOMAIN: OnceLock<String> = OnceLock::new();
+        DOMAIN
+            .get_or_init(|| {
+                ["RGNIX_K8S_CLUSTER_DOMAIN", "KUBERNETES_CLUSTER_DOMAIN"]
+                    .into_iter()
+                    .find_map(|var| std::env::var(var).ok())
+                    .map(|raw| raw.trim().trim_matches('.').to_ascii_lowercase())
+                    .filter(|dom| {
+                        !dom.is_empty()
+                            && dom.len() <= 253
+                            && dom.split('.').all(crate::tenancy::namespace_name)
+                    })
+                    .unwrap_or_else(|| "cluster.local".to_owned())
+            })
+            .as_str()
+    }
+
+    pub(crate) fn parse_k8s_service_dns_with_domain(
+        dom: &str,
+        cluster_domain: &str,
+    ) -> Result<(String, String)> {
         const BLK: &[&str] = &[
             "localhost",
             "metadata",
@@ -125,11 +146,18 @@ impl ExternalRateLimit {
             !BLK.contains(&low.as_str()),
             "endpoint `{dom}` is forbidden in Kubernetes"
         );
+        let cluster_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+        let cluster_labels: Vec<&str> = cluster_norm.split('.').filter(|s| !s.is_empty()).collect();
         let labels: Vec<&str> = low.split('.').collect();
         let (svc, target_ns) = match labels.as_slice() {
-            [svc, ns] | [svc, ns, "svc"] | [svc, ns, "svc", "cluster", "local"] => (*svc, *ns),
+            [svc, ns] | [svc, ns, "svc"] => (*svc, *ns),
+            [svc, ns, "svc", rest @ ..]
+                if !cluster_labels.is_empty() && rest == cluster_labels.as_slice() =>
+            {
+                (*svc, *ns)
+            }
             _ => bail!(
-                "Kubernetes endpoint `{dom}` must use Service DNS (<service>.<namespace>[.svc[.cluster.local]])"
+                "Kubernetes endpoint `{dom}` must use Service DNS (<service>.<namespace>[.svc[.{cluster_norm}]])"
             ),
         };
         ensure!(
@@ -142,6 +170,10 @@ impl ExternalRateLimit {
             || (svc == "kubernetes" && target_ns == "default");
         ensure!(!forbidden, "endpoint `{dom}` is forbidden in Kubernetes");
         Ok((svc.to_owned(), target_ns.to_owned()))
+    }
+
+    fn parse_k8s_service_dns(dom: &str) -> Result<(String, String)> {
+        Self::parse_k8s_service_dns_with_domain(dom, Self::configured_k8s_cluster_domain())
     }
     fn check_k8s(
         &self,
@@ -1542,5 +1574,36 @@ mod tests {
         cross
             .validate_kubernetes_with_grant("app", |ns, svc| ns == "platform" && svc == "rls")
             .unwrap();
+    }
+
+    #[test]
+    fn k8s_service_dns_supports_custom_cluster_domain() {
+        assert_eq!(
+            ExternalRateLimit::parse_k8s_service_dns_with_domain(
+                "rls.app.svc.corp.internal",
+                "corp.internal"
+            )
+            .unwrap(),
+            ("rls".to_owned(), "app".to_owned())
+        );
+        assert_eq!(
+            ExternalRateLimit::parse_k8s_service_dns_with_domain("rls.app.svc", "corp.internal")
+                .unwrap(),
+            ("rls".to_owned(), "app".to_owned())
+        );
+        assert!(
+            ExternalRateLimit::parse_k8s_service_dns_with_domain(
+                "rls.app.svc.cluster.local",
+                "corp.internal"
+            )
+            .is_err()
+        );
+        assert!(
+            ExternalRateLimit::parse_k8s_service_dns_with_domain(
+                "svc.kube-system.svc.corp.internal",
+                "corp.internal"
+            )
+            .is_err()
+        );
     }
 }

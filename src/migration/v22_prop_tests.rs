@@ -1161,6 +1161,7 @@ fn prop_topology_rbac_isolation_bounds_dedup_and_secret_minimization() {
             email: Some("ops@example.test".into()),
             domains: (0..300).map(|i| format!("d{i}.example.test")).collect(),
             challenge: crate::acme::ChallengeType::Http01,
+            key_type: crate::acme::CertKeyType::EcdsaP256,
             storage_dir: "/var/lib/rgnix/secret-acme-dir".into(),
             dns_webhook: Some("https://hook:super-secret-token@dns.internal/update".into()),
             dns_command: Some("/usr/local/bin/secret-dns-cmd".into()),

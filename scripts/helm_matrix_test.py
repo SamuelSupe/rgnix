@@ -149,6 +149,7 @@ def main() -> None:
     assert "--isolate-data-plane-namespace" not in args
     env_names = {e["name"] for e in op_c["env"]}
     assert {"POD_NAME", "POD_NAMESPACE"}.issubset(env_names)
+    assert not any(n.startswith("RGNIX_EXPERIMENT_METRICS") for n in env_names)
     assert not by_kind(op_docs, "ValidatingWebhookConfiguration")
     verify_service_targets_exist(op_docs, op_deploy)
     op_svc_names = [s["metadata"]["name"] for s in by_kind(op_docs, "Service")]
@@ -376,7 +377,36 @@ def main() -> None:
     assert dp_sec_role["rules"][0]["resourceNames"] == ["edge-cert"]
     assert dp_sec_role["rules"][0]["verbs"] == ["get"]
 
-    print("PASS: Helm mode/TLS/admission/RBAC matrix tests passed")
+    # The operator passes these settings on to its managed gateways. Explicit
+    # false must survive templating and Kubernetes requires string env values.
+    for mode in ("gateway", "operator"):
+        docs = render(
+            "rel", "edge", f"mode={mode}",
+            "metrics.experiments.enabled=true",
+            "metrics.experiments.includeExperimentId=false",
+            "metrics.experiments.includeWarmup=false",
+            "metrics.experiments.maxActiveExperiments=1",
+            "metrics.experiments.maxSeriesGroups=4096",
+        )
+        container = find_one(docs, "Deployment", "rel")["spec"]["template"]["spec"]["containers"][0]
+        env = {entry["name"]: entry["value"] for entry in container["env"]
+               if entry["name"].startswith("RGNIX_EXPERIMENT_METRICS")}
+        assert env == {
+            "RGNIX_EXPERIMENT_METRICS": "true",
+            "RGNIX_EXPERIMENT_METRICS_INCLUDE_EXPERIMENT_ID": "false",
+            "RGNIX_EXPERIMENT_METRICS_INCLUDE_VARIANT": "true",
+            "RGNIX_EXPERIMENT_METRICS_INCLUDE_TRAFFIC_TYPE": "true",
+            "RGNIX_EXPERIMENT_METRICS_INCLUDE_WARMUP": "false",
+            "RGNIX_EXPERIMENT_METRICS_MAX_ACTIVE_EXPERIMENTS": "1",
+            "RGNIX_EXPERIMENT_METRICS_MAX_SERIES_GROUPS": "4096",
+        }, (mode, env)
+    for key, invalid in (("maxActiveExperiments", 0), ("maxSeriesGroups", 4097)):
+        expect_render_failure(
+            "rel", "edge", f"metrics.experiments.{key}",
+            "mode=gateway", "metrics.experiments.enabled=true",
+            f"metrics.experiments.{key}={invalid}",
+        )
+    print("PASS: Helm mode/TLS/admission/RBAC/experiment metrics matrix tests passed")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,136 @@ use super::{Limits, Shared, service::Service};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Duration};
 
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+pub(crate) mod jemalloc_arenas {
+    // Ensure `librgnix` links `tikv-jemalloc-sys` (providing `_rjem_mallctl`) in library tests
+    // and examples that do not compile `src/main.rs`.
+    extern crate tikv_jemallocator as _;
+
+    unsafe extern "C" {
+        fn _rjem_mallctl(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *const std::ffi::c_void,
+            newlen: libc::size_t,
+        ) -> libc::c_int;
+    }
+
+    fn user_set_narenas() -> bool {
+        ["_RJEM_MALLOC_CONF", "MALLOC_CONF"].iter().any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|v| v.contains("narenas:"))
+        })
+    }
+
+    fn apply_optional_decay_override() {
+        let Some(ms) =
+            super::super::env_parse_opt_clamped::<i64>("RGNIX_JEMALLOC_DECAY_MS", -1, 600_000)
+        else {
+            return;
+        };
+        let decay = ms as libc::ssize_t;
+        for name in [c"arenas.dirty_decay_ms", c"arenas.muzzy_decay_ms"] {
+            let _ = unsafe {
+                _rjem_mallctl(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::from_ref(&decay).cast(),
+                    std::mem::size_of::<libc::ssize_t>(),
+                )
+            };
+        }
+    }
+
+    fn create_arena() -> Option<u32> {
+        let mut arena: libc::c_uint = 0;
+        let mut sz: libc::size_t = std::mem::size_of::<libc::c_uint>();
+        let rc = unsafe {
+            _rjem_mallctl(
+                c"arenas.create".as_ptr(),
+                std::ptr::from_mut(&mut arena).cast(),
+                &mut sz,
+                std::ptr::null(),
+                0,
+            )
+        };
+        (rc == 0).then_some(arena)
+    }
+
+    fn base_arena_count() -> u32 {
+        let mut count: libc::c_uint = 0;
+        let mut sz: libc::size_t = std::mem::size_of::<libc::c_uint>();
+        let rc = unsafe {
+            _rjem_mallctl(
+                c"opt.narenas".as_ptr(),
+                std::ptr::from_mut(&mut count).cast(),
+                &mut sz,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 { count } else { 0 }
+    }
+
+    pub(crate) fn allocate_worker_arenas(worker_threads: usize) -> Vec<u32> {
+        apply_optional_decay_override();
+        if user_set_narenas() {
+            return Vec::new();
+        }
+        let desired =
+            match super::super::env_parse_opt_clamped::<usize>("RGNIX_JEMALLOC_ARENAS", 0, 256) {
+                Some(0) => return Vec::new(),
+                Some(n) => n,
+                None => worker_threads.clamp(1, 128),
+            };
+        let base = (base_arena_count() as usize).min(desired);
+        let mut arenas: Vec<u32> = (0..base as u32).collect();
+        while arenas.len() < desired {
+            let Some(id) = create_arena() else {
+                break;
+            };
+            arenas.push(id);
+        }
+        arenas
+    }
+
+    pub(crate) fn bind_current_thread(arena: u32) -> bool {
+        let val = arena as libc::c_uint;
+        let rc = unsafe {
+            _rjem_mallctl(
+                c"thread.arena".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::from_ref(&val).cast(),
+                std::mem::size_of::<libc::c_uint>(),
+            )
+        };
+        rc == 0
+    }
+}
+
+#[cfg(not(all(feature = "jemalloc", target_os = "linux", target_env = "gnu")))]
+pub(crate) mod jemalloc_arenas {
+    pub(crate) fn allocate_worker_arenas(_worker_threads: usize) -> Vec<u32> {
+        Vec::new()
+    }
+    pub(crate) fn bind_current_thread(_arena: u32) -> bool {
+        false
+    }
+}
+
+fn worker_event_interval() -> u32 {
+    super::env_parse_clamped("RGNIX_WORKER_EVENT_INTERVAL", 64u32, 1, 1024)
+}
+
+fn is_data_plane_service(name: &str) -> bool {
+    let base = name.strip_prefix("BG ").unwrap_or(name);
+    base.starts_with("hyper-") || base.starts_with("http3-") || base.starts_with("l4-")
+}
+
 pub(super) struct Host {
     services: Vec<Service>,
     shared: Arc<Shared>,
@@ -23,11 +153,16 @@ impl Host {
     }
 }
 
-fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::Range<usize>) {
+fn metric_thread_hooks(
+    builder: &mut tokio::runtime::Builder,
+    range: std::ops::Range<usize>,
+    worker_arenas: Arc<[u32]>,
+) {
     // Blocking threads retire and restart; returning slots prevents their
     // replacements from consuming another listener's assigned range.
     let slots = Arc::new(std::sync::Mutex::new(range.rev().collect::<Vec<_>>()));
     let starting = slots.clone();
+    let arena_cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     builder.on_thread_start(move || {
         let slot = starting
             .lock()
@@ -35,6 +170,10 @@ fn metric_thread_hooks(builder: &mut tokio::runtime::Builder, range: std::ops::R
             .pop()
             .unwrap_or(0);
         crate::telemetry::sharded::register_worker(slot);
+        if !worker_arenas.is_empty() {
+            let idx = arena_cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            jemalloc_arenas::bind_current_thread(worker_arenas[idx % worker_arenas.len()]);
+        }
     });
     builder.on_thread_stop(move || {
         let slot = crate::telemetry::sharded::unregister_worker();
@@ -151,6 +290,10 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
             let mut next_metric_slot = 0;
             let blocking_override =
                 super::env_parse_opt_clamped("RGNIX_WORKER_BLOCKING_THREADS", 1, 64);
+            let event_interval = worker_event_interval();
+            let worker_arenas: Arc<[u32]> =
+                jemalloc_arenas::allocate_worker_arenas(limits.threads).into();
+            let mut next_arena_idx = 0usize;
             for (service, heartbeat) in services.into_iter().zip(heartbeats) {
                 let name = service.name.clone();
                 let threads = service.threads.unwrap_or(1).max(1);
@@ -162,6 +305,19 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                 };
                 next_metric_slot += metric_slots;
                 let runtime_slots = metric_slots.saturating_sub(1);
+                let data_plane = is_data_plane_service(&name);
+                let assigned_arena = if data_plane && !worker_arenas.is_empty() {
+                    let id = worker_arenas[next_arena_idx % worker_arenas.len()];
+                    next_arena_idx += 1;
+                    Some(id)
+                } else {
+                    None
+                };
+                let hook_arenas: Arc<[u32]> = if data_plane && threads > 1 {
+                    worker_arenas.clone()
+                } else {
+                    Arc::from([])
+                };
                 let watch = watch.clone();
                 let mut finished = finished.clone();
                 let stopped = stopped.clone();
@@ -203,13 +359,16 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 stopped,
                                 recorded: false,
                             };
+                            if let Some(arena) = assigned_arena {
+                                jemalloc_arenas::bind_current_thread(arena);
+                            }
                             crate::telemetry::sharded::register_worker(metric_slot);
                             let _rcu_worker = rcu.register_worker();
                             let mut builder = if threads == 1 {
                                 let mut builder = tokio::runtime::Builder::new_current_thread();
                                 // Bound I/O deferral without polling the reactor after
                                 // every few proxy exchanges under sustained load.
-                                builder.event_interval(64);
+                                builder.event_interval(event_interval);
                                 builder
                             } else {
                                 let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -225,6 +384,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                             metric_thread_hooks(
                                 &mut builder,
                                 metric_slot + 1..metric_slot + 1 + runtime_slots,
+                                hook_arenas,
                             );
                             let runtime = builder
                                 .enable_all()
@@ -402,7 +562,7 @@ mod tests {
         builder
             .max_blocking_threads(1)
             .thread_keep_alive(Duration::from_millis(10));
-        metric_thread_hooks(&mut builder, 1..2);
+        metric_thread_hooks(&mut builder, 1..2, Arc::from([]));
         let runtime = builder.build().unwrap();
         let mut threads = std::collections::HashSet::new();
         for _ in 0..4 {
@@ -533,6 +693,23 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "worker panic must not stall exit for shutdown_timeout_seconds (took {:?})",
             started.elapsed()
+        );
+    }
+
+    #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn jemalloc_dynamic_worker_arenas_scale_and_bind() {
+        let arenas = jemalloc_arenas::allocate_worker_arenas(4);
+        assert_eq!(arenas.len(), 4, "expected 4 arenas for 4 workers");
+        let unique: std::collections::HashSet<u32> = arenas.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "worker arenas must be distinct");
+        let target = arenas[3];
+        let bound = std::thread::spawn(move || jemalloc_arenas::bind_current_thread(target))
+            .join()
+            .unwrap();
+        assert!(
+            bound,
+            "worker thread must bind to dynamically created arena"
         );
     }
 }

@@ -185,6 +185,7 @@ pub(crate) const SUPPORTED_DIRECTIVES: &[&str] = &[
     "rgnix_acme_email",
     "rgnix_acme_storage",
     "rgnix_acme_challenge",
+    "rgnix_acme_key_type",
     "rgnix_acme_dns_command",
     "rgnix_acme_dns_webhook",
     "rgnix_acme_domains",
@@ -515,7 +516,15 @@ pub(crate) fn load_nodes_with_assets(
                         acme.domains.insert(name.clone());
                         let cert = crate::acme::load_cached_certificate(&acme.storage_dir, name)
                             .filter(|c| c.valid_time().is_ok())
-                            .map_or_else(|| crate::acme::build_bootstrap_certificate(name), Ok)?;
+                            .map_or_else(
+                                || {
+                                    crate::acme::build_bootstrap_certificate_with_key_type(
+                                        name,
+                                        acme.key_type,
+                                    )
+                                },
+                                Ok,
+                            )?;
                         result.certificates.push(TlsHost {
                             listener: address,
                             name: name.clone(),
@@ -1183,6 +1192,7 @@ fn apply(
             | "rgnix_acme_email"
             | "rgnix_acme_storage"
             | "rgnix_acme_challenge"
+            | "rgnix_acme_key_type"
             | "rgnix_acme_dns_command"
             | "rgnix_acme_dns_webhook"
             | "rgnix_acme_domains" => {
@@ -1205,6 +1215,9 @@ fn apply(
                         }
                         "rgnix_acme_challenge" => {
                             acme.challenge = crate::acme::ChallengeType::parse(&n.args[0])?
+                        }
+                        "rgnix_acme_key_type" => {
+                            acme.key_type = crate::acme::CertKeyType::parse(&n.args[0])?
                         }
                         "rgnix_acme_dns_command" => {
                             acme.dns_command = Some(resolve_asset_path(assets, base, &n.args[0]))

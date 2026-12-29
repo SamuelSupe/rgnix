@@ -185,7 +185,7 @@ fn scan_var_end(bytes: &[u8], start: usize) -> usize {
 }
 
 fn expand_cache_key(policy: &Policy, ctx: &mut Context, target: &Target<'_>) -> String {
-    let raw = if policy.key == "$scheme$proxy_host$request_uri" {
+    let raw = if policy.key == cache::DEFAULT_CACHE_KEY {
         expand_default_key(ctx, target)
     } else {
         // Fail closed (bypass cache) if a custom key references a non-UTF-8 $http_* header.
@@ -703,8 +703,7 @@ impl Session {
                                     &uri,
                                 ));
                             }
-                            if self.zone.is_none() || policy.key == "$scheme$proxy_host$request_uri"
-                            {
+                            if self.zone.is_none() || policy.key == cache::DEFAULT_CACHE_KEY {
                                 let target = Target {
                                     proxy_host: host,
                                     request_authority: Some(&self.request_authority),
@@ -714,7 +713,7 @@ impl Session {
                                     rewrite_path: None,
                                 };
                                 let raw = scope_cache_key(ctx, expand_default_key(ctx, &target));
-                                if raw.len() <= 8192 {
+                                if raw.len() <= cache::MAX_CACHE_KEY_LEN {
                                     zone.invalidate(&cache::digest(&raw));
                                 }
                             }

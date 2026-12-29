@@ -544,7 +544,9 @@ impl Zone {
     /// Returns `false` if the entry is missing, retired, expired, or already past
     /// `inactive` TTL (preventing worker hot-caches from resurrecting inactive entries).
     pub fn touch_in_memory(&self, key: &str, headers: &HeaderMap) -> bool {
-        self.with_live_entry(key, headers, 5000, true, false, |_, _| Some(()))
+        let bucket_ms =
+            crate::cache::cache_touch_bucket_ms().min((self.inactive_ms() / 2).max(100));
+        self.with_live_entry(key, headers, bucket_ms, true, false, |_, _| Some(()))
             .is_some()
     }
 

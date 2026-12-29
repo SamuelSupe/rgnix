@@ -19,14 +19,16 @@ pub struct MallocConf(*const std::ffi::c_char);
 #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
 unsafe impl Sync for MallocConf {}
 
-/// Bound jemalloc arena fanout and shorten dirty/muzzy page decay so multi-vCPU
-/// hosts do not retain 68+ arenas or 10s of transient connection-spike pages in PSS,
-/// while keeping a single background purge thread and default tcache coverage for
-/// hot 16 KiB streaming buffers without preempting pinned data-plane workers.
+/// Keep startup/control jemalloc arena fanout minimal (2 arenas) with short dirty/muzzy
+/// page decay and a single background purge thread; `runtime::host` dynamically scales
+/// dedicated worker arenas via `_rjem_mallctl("arenas.create")` / `"thread.arena"` to
+/// match `--threads` (or `RGNIX_JEMALLOC_ARENAS`) so low-thread containers stay compact
+/// while 32–128 core servers avoid arena lock contention. Operators can still override
+/// everything via `_RJEM_MALLOC_CONF` / `MALLOC_CONF`.
 #[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static MALLOC_CONF: MallocConf = MallocConf(
-    c"narenas:8,dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true,max_background_threads:1"
+    c"narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true,max_background_threads:1"
         .as_ptr(),
 );
 
@@ -289,6 +291,13 @@ enum Command {
         check: bool,
         #[arg(long)]
         stdout: bool,
+    },
+    /// Shell-free Kubernetes preStop helper: optionally touch a drain marker file and sleep.
+    DrainWait {
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        sleep: u64,
     },
     /// Start the built-in RGL Language Server (JSON-RPC over stdio) for editors such as VS Code.
     Lsp,
@@ -942,6 +951,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::DrainWait { file, sleep } => run_drain_wait(file.as_deref(), sleep),
         Command::Lsp => script::tools::run_lsp(),
         Command::Mcp {
             enable_defense_write,
@@ -1731,6 +1741,27 @@ fn build_gateway_listeners(
     Ok((listeners, gateway_ports, l4_ports))
 }
 
+fn run_drain_wait(file: Option<&std::path::Path>, sleep_secs: u64) -> Result<()> {
+    if let Some(path) = file {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create drain directory {}", parent.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("touch drain file {}", path.display()))?;
+    }
+    if sleep_secs > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(sleep_secs.min(3600)));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1840,5 +1871,29 @@ mod tests {
             Some(PathBuf::from("/etc/rgnix/admin-ca.pem"))
         );
         assert_eq!(read_root, Some(PathBuf::from("/etc/rgnix/policies")));
+    }
+
+    #[test]
+    fn drain_wait_cli_and_marker_touch_work_without_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("nested/drain");
+        run_drain_wait(Some(&marker), 0).unwrap();
+        assert!(marker.exists(), "drain-wait must create drain marker file");
+        let cli = Cli::try_parse_from([
+            "rgnix",
+            "drain-wait",
+            "--file",
+            marker.to_str().unwrap(),
+            "--sleep",
+            "0",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::DrainWait {
+                file: Some(_),
+                sleep: 0
+            }
+        ));
     }
 }

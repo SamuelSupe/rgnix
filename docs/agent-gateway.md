@@ -32,7 +32,7 @@ Every request traversing `rgnix gateway` — **including routes without RGL or r
   - Shadow-only safety headers: `X-Rgnix-Mirror: true` (anti-loop) and `X-Rgnix-Mirror-ReadOnly: true` (downstream read-only enforcement hint).
 - **Observability cardinality discipline:**
   - **OTLP Traces & Access Logs** receive full-fidelity experiment attributes (`rgnix.exp.id`, `rgnix.variant`, `rgnix.service.version`, `rgnix.git.commit`, `rgnix.traffic_type`, `rgnix.pair_id`, `rgnix.warmup`, `rgnix.script.digest`, `rgnix.script.decision`, `rgnix.script.reason`).
-  - **Prometheus Metrics** remain strictly low-cardinality — `pair_id` and `git.commit` never enter Prometheus metric labels.
+  - **Prometheus** keeps the existing request counter by default. Enable `metrics.experiments.enabled=true` in Helm for [per-experiment metrics](metrics.md#experiment-metrics). Compare `primary`, `canary` and `shadow` by `experiment_id` and `variant`, filtering on `warmup="false"`. A shadow HTTP 500 counts as `5xx` even though the delivery counter records `sent`. Keep pair IDs and commit hashes in logs and traces.
 
 ---
 

@@ -110,7 +110,7 @@ OTLP 日志不导出请求/响应 Body、query、任意 HTTP headers、Cookie、
 
 ## Agent 原生实验染色属性（v2.0）
 
-在配置了 `RoutePolicy.spec.experiment` 的 Kubernetes Gateway 路由上，所有请求（包括基线主流量与影子镜像流量）都会自动在 OTLP 日志中附加可信的 `rgnix.*` 属性（`rgnix.exp.id`、`rgnix.variant`、`rgnix.traffic_type`、`rgnix.pair_id`、`rgnix.service.version`、`rgnix.warmup`，以及可选的 `rgnix.agent_task_id` / `rgnix.git.commit.sha`）。`rgnix.pair_id` 等高基数字段仅写入 OTLP 日志与 Span，绝不进入 Prometheus 指标标签。详见 [Agent 原生流量实验网关](agent-gateway.md)。
+在 Kubernetes Gateway 上通过 `RoutePolicy.spec.traffic` 配置实验。启用 OTLP 日志后，网关在主流量和灰度流量的访问记录中按上下文写入 `rgnix.exp.id`、`rgnix.variant`、`rgnix.traffic_type`、`rgnix.pair_id`、`rgnix.service.version`、`rgnix.warmup`、`rgnix.agent.task_id` 和 `rgnix.git.commit`。用 `rgnix.pair_id` 关联[镜像 Span](tracing.md) 或下游日志。按版本查看汇总结果可开启 [Prometheus 实验指标](metrics.md#experiment-metrics)，其中不包含配对 ID。
 
 ## 接入检查
 

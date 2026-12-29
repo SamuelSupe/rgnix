@@ -18,3 +18,10 @@ rgnix 1.0 的官方 Linux 二进制和容器使用 Debian 13 与动态链接的 
 从 v1.0.4 起，在监听设置不变时，可以单独热更新 `ssl_pqc` 和 `ssl_ecdh_curve`。独立部署先用 `rgnix check -c FILE` 检查，再发送 SIGHUP。用新连接确认协商结果，已有连接不会重新握手。切换监听地址或 TLS 开关仍需重启。
 
 用 `rgnix_tls_pqc_capable` 确认 OpenSSL 和 rustls 的运行时能力。用 `rgnix_tls_handshakes_total` 的 `kx_group` 标签或访问日志变量 `$ssl_curve` 核对实际协商结果。升级裸机安装前核对 [Linux 运行依赖](install-binary.md)。
+
+## TCP TLS 后端、会话复用与 ACME 叶子密钥（v2.3.2+）
+
+- **自动选择 `rustls`（`aws-lc-rs`）数据面：** `RGNIX_TLS_BACKEND` 默认为 `auto`，对未启用 mTLS、ACME 或 `SecP384r1MLKEM1024` 的 TCP HTTP/1.1 与 HTTP/2 监听器自动启用 `rustls`，其余场景自动回退 OpenSSL；可通过 `RGNIX_TLS_BACKEND=rustls|openssl` 显式指定。
+- **多 SNI 隔离的 TLS 1.2 / 1.3 会话复用（v2.3.3+）：** OpenSSL 与 `rustls`（含多 SNI 监听器）均启用按主机/证书代次严格隔离的会话复用，证书轮转后自动失效旧会话。可通过 `RGNIX_TLS_SESSION_CACHE_SIZE`（默认 `4096`，范围 `0..1048576`，设为 `0` 关闭服务端会话缓存）与 `RGNIX_TLS_SESSION_TICKETS`（默认 `2`，范围 `0..8`，设为 `0` 关闭 ticket）按需调节 `rustls` 复用参数。
+- **OpenSSL 缓冲释放与可选 kTLS（v2.3.3+）：** `RGNIX_TLS_RELEASE_BUFFERS`（`auto` | `on` | `off`，默认 `auto`）在 `hyper-max-connections` 达到 `RGNIX_TLS_RELEASE_BUFFERS_THRESHOLD`（默认 `512`）时启用 `SSL_MODE_RELEASE_BUFFERS`。内核 kTLS 默认关闭以避免小包加密额外开销，大文件/流式传输场景可在支持 `tls` 模块的 Linux 内核上通过 `RGNIX_TLS_KTLS=on` 按需开启。
+- **独立模式 ACME 叶子证书密钥算法（v2.3.3+）：** 内置 RFC 8555 ACME v2 默认签发 `ecdsa-p256`，可在 `http` 块通过 `rgnix_acme_key_type ecdsa-p256 | ecdsa-p384 | rsa-2048 | rsa-4096;` 配置其他算法。

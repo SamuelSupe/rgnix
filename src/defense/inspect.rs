@@ -1816,13 +1816,14 @@ pub(crate) fn fast_check_clean(
     if !c.custom_rules.is_empty() && c.custom_prefilter.is_none() {
         return false;
     }
-    let mut fields: [std::mem::MaybeUninit<(&[u8], CleanMode)>; 16] =
-        [const { std::mem::MaybeUninit::uninit() }; 16];
-    let mut cats = [0u8; 16];
+    const FAST_CHECK_MAX_FIELDS: usize = 32;
+    let mut fields: [std::mem::MaybeUninit<(&[u8], CleanMode)>; FAST_CHECK_MAX_FIELDS] =
+        [const { std::mem::MaybeUninit::uninit() }; FAST_CHECK_MAX_FIELDS];
+    let mut cats = [0u8; FAST_CHECK_MAX_FIELDS];
     let (mut nf, mut ovf) = (0usize, false);
     macro_rules! push_f {
         ($b:expr, $m:expr, $cat:expr) => {
-            if nf < 16 {
+            if nf < FAST_CHECK_MAX_FIELDS {
                 fields[nf].write(($b, $m));
                 cats[nf] = $cat;
                 nf += 1;
@@ -2122,13 +2123,14 @@ pub(crate) fn fast_check_clean_http(c: &CompiledDefense, view: &HttpDefenseView<
     {
         return false;
     }
-    let mut fields: [std::mem::MaybeUninit<(&[u8], CleanMode)>; 16] =
-        [const { std::mem::MaybeUninit::uninit() }; 16];
-    let mut cats = [0u8; 16];
+    const FAST_CHECK_MAX_FIELDS: usize = 32;
+    let mut fields: [std::mem::MaybeUninit<(&[u8], CleanMode)>; FAST_CHECK_MAX_FIELDS] =
+        [const { std::mem::MaybeUninit::uninit() }; FAST_CHECK_MAX_FIELDS];
+    let mut cats = [0u8; FAST_CHECK_MAX_FIELDS];
     let (mut nf, mut ovf) = (0usize, false);
     macro_rules! push_f {
         ($b:expr, $m:expr, $cat:expr) => {
-            if nf < 16 {
+            if nf < FAST_CHECK_MAX_FIELDS {
                 fields[nf].write(($b, $m));
                 cats[nf] = $cat;
                 nf += 1;

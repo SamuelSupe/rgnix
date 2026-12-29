@@ -36,6 +36,30 @@ struct Idle {
 
 const SMALL_IDLE_BUCKETS: usize = 8;
 
+fn idle_put_shrink_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_UPSTREAM_IDLE_SHRINK_BYTES",
+            32 * 1024,
+            8192,
+            4 * 1024 * 1024,
+        )
+    })
+}
+
+fn idle_sweep_shrink_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_UPSTREAM_SWEEP_SHRINK_BYTES",
+            16 * 1024,
+            8192,
+            4 * 1024 * 1024,
+        )
+    })
+}
+
 enum IdleBuckets {
     Small(Vec<(SocketAddr, Vec<Idle>)>),
     Large(std::collections::HashMap<SocketAddr, Vec<Idle>>),
@@ -122,12 +146,13 @@ impl IdleBuckets {
     }
 
     fn prune_expired(&mut self, now: Instant) {
+        let sweep_limit = idle_sweep_shrink_bytes();
         match self {
             Self::Small(v) => {
                 for (_, entries) in v.iter_mut() {
                     entries.retain(|e| e.expires > now);
                     for entry in entries.iter_mut() {
-                        entry.exchange.connection.shrink_idle_buffers(16 * 1024);
+                        entry.exchange.connection.shrink_idle_buffers(sweep_limit);
                     }
                 }
                 v.retain(|(_, entries)| !entries.is_empty());
@@ -136,7 +161,7 @@ impl IdleBuckets {
                 for entries in m.values_mut() {
                     entries.retain(|e| e.expires > now);
                     for entry in entries.iter_mut() {
-                        entry.exchange.connection.shrink_idle_buffers(16 * 1024);
+                        entry.exchange.connection.shrink_idle_buffers(sweep_limit);
                     }
                 }
                 m.retain(|_, entries| !entries.is_empty());
@@ -216,6 +241,7 @@ pub(crate) struct Client {
     siblings: Option<Siblings>,
     maximum: usize,
     keepalive: Duration,
+    max_buf_size: usize,
     cleanup: OnceLock<tokio::task::AbortHandle>,
 }
 
@@ -233,7 +259,15 @@ impl Client {
         maximum: usize,
         keepalive: Duration,
     ) -> Arc<Self> {
-        Self::new_with_siblings(connector, observer, budget, None, maximum, keepalive)
+        Self::new_with_siblings(
+            connector,
+            observer,
+            budget,
+            None,
+            maximum,
+            keepalive,
+            super::upstream_max_header_buf_size(0),
+        )
     }
 
     pub fn new_with_siblings(
@@ -243,6 +277,7 @@ impl Client {
         siblings: Option<Siblings>,
         maximum: usize,
         keepalive: Duration,
+        max_buf_size: usize,
     ) -> Arc<Self> {
         let client = Arc::new(Self {
             connector,
@@ -251,6 +286,7 @@ impl Client {
             siblings: siblings.clone(),
             maximum,
             keepalive,
+            max_buf_size,
             idle: Mutex::new(IdleBuckets::default()),
             cleanup: OnceLock::new(),
         });
@@ -302,11 +338,12 @@ impl Client {
     #[inline(never)]
     fn connect_new(&self, address: SocketAddr) -> ConnectFuture {
         let connector = self.connector.clone();
+        let max_buf_size = self.max_buf_size;
         Box::pin(async move {
             let dial_started = Instant::now();
             let io = connector.connect(address).await.map_err(Failure::connect)?;
             let mut builder = http1::Builder::new();
-            builder.max_buf_size(65536);
+            builder.max_buf_size(max_buf_size);
             let (sender, connection) = builder
                 .handshake(io)
                 .await
@@ -365,9 +402,11 @@ impl Client {
         if self.maximum == 0 || self.keepalive.is_zero() || !exchange.connection.is_ready() {
             return;
         }
-        // Cap idle upstream buffers at 32 KiB so hot 16 KiB streaming connections avoid
-        // reallocating while oversized spikes never remain pinned in the idle pool.
-        exchange.connection.shrink_idle_buffers(32 * 1024);
+        // Cap idle upstream buffers so hot streaming connections avoid reallocating
+        // while oversized spikes never remain pinned in the idle pool.
+        exchange
+            .connection
+            .shrink_idle_buffers(idle_put_shrink_bytes());
         let Some(expires) = finished.checked_add(self.keepalive) else {
             return;
         };

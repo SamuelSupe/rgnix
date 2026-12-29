@@ -32,7 +32,7 @@
   - 镜像专用安全头：`X-Rgnix-Mirror: true`（防自镜像环路）与 `X-Rgnix-Mirror-ReadOnly: true`（向下游应用传递只读镜像提示）。
 - **可观测性基数纪律：**
   - **OTLP Trace 与访问日志**携带完整实验上下文（`rgnix.exp.id`、`rgnix.variant`、`rgnix.service.version`、`rgnix.git.commit`、`rgnix.traffic_type`、`rgnix.pair_id`、`rgnix.warmup`、`rgnix.script.digest`、`rgnix.script.decision`、`rgnix.script.reason`）。
-  - **Prometheus 指标**严格保持低基数——`pair_id` 与 `git.commit` 绝不进入 Prometheus 标签。
+  - **Prometheus** 默认保留原有请求计数。在 Helm 中设置 `metrics.experiments.enabled=true` 开启[按实验统计](metrics.md#experiment-metrics)。筛选 `warmup="false"`，按 `experiment_id` 和 `variant` 对比 `primary`、`canary` 和 `shadow`。镜像返回 HTTP 500 时，传输计数为 `sent`，实验状态类别为 `5xx`。配对 ID 和提交哈希保留在日志与链路中。
 
 ---
 

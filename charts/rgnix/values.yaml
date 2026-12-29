@@ -100,6 +100,16 @@ tls:
   requirePqc: false
 metrics:
   enabled: true
+  # Optional per-experiment Prometheus series. The original request counter
+  # keeps its four labels until enabled. Limits apply per gateway process.
+  experiments:
+    enabled: false
+    includeExperimentId: true
+    includeVariant: true
+    includeTrafficType: true
+    includeWarmup: true
+    maxActiveExperiments: 100  # 1..1024
+    maxSeriesGroups: 512       # 1..4096 distinct combinations of common labels
   serviceMonitor:
     enabled: false
     labels: {}
@@ -124,6 +134,7 @@ resources:
 shutdown:
   # Enable with v0.4.0+; v0.3.0 does not accept the drain CLI flags.
   enabled: false
+  drainFile: /var/run/rgnix/drain
   preStopSeconds: 10
   graceSeconds: 5
   timeoutSeconds: 25

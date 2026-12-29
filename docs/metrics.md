@@ -117,7 +117,7 @@ Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是�
 
 路由/后端/命名空间历史计数标签共享 2048 个配置身份上限，超出合并为 `_overflow` 并增加溢出计数。路径、查询参数、客户端 IP、请求头值、body、token 和错误字符串均不作为指标标签。配置中的 host/namespace/owner 等仍会出现在对应运维指标中。
 
-当前后端、租户、发布流程指标各最多暴露 2048 个对象，超出数量记录到 `rgnix_metrics_omitted`；证书延续现有 2048 个条目上限；外部门禁受配置的 128 项上限约束。当前状态在每次抓取时读取一个快照，删除的后端/发布对象立即消失，历史 Counter 保留至进程重启。租户状态可能随旧请求或发布历史保留。不同指标族之间不是事务快照，负载变化时允许微小时间差。
+当前后端、租户、发布流程指标各最多暴露 2048 个对象，超出数量记录到 `rgnix_metrics_omitted`；证书延续现有 2048 个条目上限；外部门禁受配置的 128 项上限约束。当前状态在每次抓取时读取一个快照，删除的后端和发布对象立即消失。配置更新时，网关也会回收已移除的路由、后端和实验的相关计数器。租户状态可能随旧请求或发布历史保留。不同指标族之间不是事务快照，负载变化时允许微小时间差。
 
 采集不发起 DNS、健康检查或 Kubernetes API 请求，也不改变路由、端点健康状态或发布阶段。并行抓取使用各自的当前状态样本，避免相互清空 GaugeVec。基数限制控制单个进程内存；Prometheus 长期存储还应配置目标标签、保留周期和采样预算，参见 [Prometheus instrumentation practices](https://prometheus.io/docs/practices/instrumentation/)。
 
@@ -190,19 +190,63 @@ curl -fsS http://127.0.0.1:9090/metrics | promtool check metrics
 已完成连接的闲置过期计算；响应头耗时不再包含随后归还连接池的工作。
 流式响应仍以实际 body 完成时刻开始计算闲置过期，所有精确超时保持原规则。
 
-## Agent 原生流量实验与 MirrorGuard 遥测（v2.0）
+## 流量实验与镜像指标 { #experiment-metrics }
 
-启用流量实验的 Gateway 路由严格遵守 Prometheus 低基数原则：高基数实验字段（`rgnix.exp.id`、`rgnix.pair_id`、`rgnix.agent_task_id`、`rgnix.git.commit.sha`）**仅写入** OTLP 链路/日志及上游 `X-Rgnix-*` / W3C `baggage` 头，绝不进入 Prometheus 标签。影子镜像健康度与安全护栏可通过以下有界指标观测：
+默认关闭详细指标（`metrics.experiments.enabled=false`），保留 `rgnix_experiment_requests_total{route,variant,traffic_type,status_class}`，统计带版本信息的 Gateway 主流量和灰度流量。开启详细指标后，可将每个镜像候选版本与线上版本对比。把以下配置加入 Helm values，或在网关进程设置 `RGNIX_EXPERIMENT_METRICS=true` 并重启。这个开关只控制指标采集。启用镜像的步骤见[流量实验指南](agent-gateway.md)。
+
+```yaml
+metrics:
+  experiments:
+    enabled: true
+    includeExperimentId: true
+    includeVariant: true
+    includeTrafficType: true
+    includeWarmup: true
+    maxActiveExperiments: 100
+    maxSeriesGroups: 512
+```
+
+公共标签包括 `route`、`experiment_id`、`variant`（取 Service 的 `rgnix.io/variant` 标签，缺省取 Service 名）、`traffic_type`（`primary`、`canary`、`shadow`）和 `warmup`（`true`、`false`）。四个 `include*` 选项默认为 `true`，设为 `false` 可省略对应标签并合并该维度的统计。环境变量统一使用 `RGNIX_EXPERIMENT_METRICS_` 前缀，后缀分别为 `INCLUDE_EXPERIMENT_ID`、`INCLUDE_VARIANT`、`INCLUDE_TRAFFIC_TYPE`、`INCLUDE_WARMUP`。
+
+实验 ID 使用 1–128 字节且不含控制字符的稳定标识。优先取 `params.json` 的 `experiment_id`，其次取 `RoutePolicy.spec.traffic.experimentId`，后者缺省取策略的 `revision`。请求 ID、配对 ID、任务 ID 和提交哈希均不作为指标标签。
+
+开启后，原请求计数器也会包含镜像结果。统计线上流量时保留 `traffic_type` 标签，加上 `{traffic_type=~"primary|canary"}` 过滤条件。保留 ID 标签时，普通线上请求继续计入 `experiment_id=""`。设置 `includeExperimentId: false` 后，计数器仅统计有 ID 的实验。详细指标只统计带有效实验 ID 的 Gateway 上游请求。缓存命中、上游选择前的本地响应、原始 CONNECT 隧道及取证流量不计入。
 
 | 指标 | 含义 |
 |---|---|
-| `rgnix_mirror_requests_total{result}` | 影子镜像结果分类（`succeeded`、`failed`、`timeout`、`budget_dropped`、`body_limit`、`loop_blocked`、`policy_blocked` 等） |
+| `rgnix_experiment_requests_total` | 公共标签加 `status_class`。主流量和灰度流量每个上游请求计一次，合并重试。每个已派发的镜像单独计数。HTTP 500 计入 `5xx`，无就绪端点或传输失败计入 `error`，上游超时计入 `timeout`。主流量和灰度请求在等待响应头时被取消计入 `cancelled`。 |
+| `rgnix_experiment_request_duration_seconds` | 带公共标签的直方图。从选择上游端点开始，收到响应头、失败或取消时结束，不含响应体传输时间。 |
+| `rgnix_experiment_request_bytes_total` | 带公共标签。主流量和灰度流量统计截至本次计时结束已读取的请求体字节数，镜像统计脱敏后提交给上游的请求体字节数。 |
+| `rgnix_experiment_inflight` | 带公共标签。当前等待上游响应头或失败结果的请求数。 |
+| `rgnix_experiment_mirror_dropped_total` | 公共标签加 `reason`（`budget`、`body_limit`、`policy`、`protocol`、`loop`、`redaction`、`cancelled`）。按候选版本记录丢弃次数，排除采样未命中和取证流量。 |
+| `rgnix_experiment_active` | 按 `route` 和可选的 `experiment_id` 展示活跃状态。运行中为 1，过期或回滚后为 0。下一次配置发布会移除已停用的实验。 |
+| `rgnix_experiment_metrics_overflow_total{reason}` | 发布配置时记录无效 ID（`invalid_id`）、实验或路由超限（`experiments`、`routes`）。请求期间记录超出标签组合上限的观测（`groups`）。业务请求仍正常处理。 |
+
+每个网关进程默认最多记录 100 个实验 ID（`MAX_ACTIVE_EXPERIMENTS`，范围 1–1024）和 512 种公共标签组合（`MAX_SERIES_GROUPS`，范围 1–4096），环境变量前缀同上。后者也限制实验路由数。一个路由的一个基线版本和两个镜像版本，分别经过预热和正式阶段，默认共需 6 个组合。每种组合还会按状态类别、丢弃原因和直方图桶展开成多条时间序列。网关随配置变更回收已停用的实验序列，Prometheus 中的历史样本遵循其保留策略。超限时，已分配的组合继续计数，新组合的观测会被跳过。看板按原因展示指标溢出和镜像丢弃的累计值，进程重启、实例变化或实验回收可能使累计值下降。
+
+导入 [AutoLoop Grafana 看板](../charts/rgnix/dashboards/autoloop-experiments.json)，选取实验及路由。保留 `warmup` 标签时，默认的 **Measured** 会排除预热请求。已关闭的维度请将筛选器设为 **All**。下列 PromQL 保留全部可选标签并排除预热流量，使用时替换示例 ID。第一条按结果统计每秒请求数，第二条计算 P95 耗时，单位为秒。
+
+```promql
+sum by (route, variant, traffic_type, status_class) (
+  rate(rgnix_experiment_requests_total{experiment_id="observability-query-opt-001",warmup="false"}[5m])
+)
+```
+
+```promql
+histogram_quantile(0.95, sum by (le, route, variant, traffic_type) (
+  rate(rgnix_experiment_request_duration_seconds_bucket{experiment_id="observability-query-opt-001",warmup="false"}[5m])
+))
+```
+
+主流量计数包含可能未被镜像采样的请求。要逐个请求对比，请用 `rgnix.pair_id` 关联链路。以下运维指标独立于详细实验指标开关。
+
+| 指标 | 含义 |
+|---|---|
+| `rgnix_mirror_requests_total{result}` | 汇总镜像传输结果。收到任意 HTTP 响应均记为 `sent`，包括 500。`error` 包含超时，`skipped` 表示跳过，`budget_dropped` 表示超出预算。 |
 | `rgnix_budget_in_use{budget="mirror"}` / `rgnix_budget_limit{budget="mirror"}` | 当前在途镜像请求数与进程级镜像并发上限 |
 | `rgnix_namespace_budget_in_use{resource="mirror"}` / `rgnix_namespace_rejections_total{resource="mirror"}` | 按命名空间统计的镜像并发占用与配额拒绝次数 |
 | `rgnix_plugin_calls_total`、`rgnix_plugin_errors_total`、`rgnix_plugin_seconds` | RGL 钩子调用、trap/越权拦截与执行耗时（使用无脚本声明式 `params.json` 或 `enabled: false` 时零 Wasm 调用） |
 | `rgnix_traffic_rollbacks_total` | 触发自动流量回滚次数（同步回写 `RoutePolicy.status.rollbackActive`） |
-
-通过 OTLP 成对查询基线与候选流量效果的方式见 [Agent 原生流量实验网关](agent-gateway.md)。
 
 ## Linux `io_uring` 指标 { #linux-io-uring-metrics }
 

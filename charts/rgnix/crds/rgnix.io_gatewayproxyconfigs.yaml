@@ -149,6 +149,9 @@ spec:
                       minimum: 1
                       maximum: 90000
                       default: 60
+                    drainFile:
+                      type: string
+                      description: Optional absolute drain marker file path (defaults to /var/run/rgnix/drain).
                 service:
                   type: object
                   properties:

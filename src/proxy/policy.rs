@@ -724,19 +724,7 @@ impl Proxy {
     }
 
     pub(super) fn should_bypass_script(&self, route: &Route) -> bool {
-        if route.settings.experiment.experiments_disabled
-            || route.settings.experiment.is_expired_now()
-            || route
-                .rollout
-                .as_ref()
-                .is_some_and(|r| r.is_expired() || r.rolled_back())
-        {
-            return true;
-        }
-        route.plugin_config.as_ref().is_some_and(|c| {
-            c.lookup("enabled")
-                .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-        })
+        route.experiment_bypassed()
     }
 
     fn apply_script_error_mode(
@@ -1019,21 +1007,9 @@ impl Proxy {
                 || !gw.mirrors.is_empty();
             if has_experiment_context {
                 let active_experiment = !self.should_bypass_script(route);
-                let primary_backend = route
-                    .rollout
-                    .as_ref()
-                    .and_then(|r| r.fallback_backend())
-                    .or_else(|| {
-                        gw.backends
-                            .iter()
-                            .filter_map(|(b, w)| b.as_deref().map(|k| (k, *w)))
-                            .max_by_key(|(_, w)| *w)
-                            .map(|(k, _)| k)
-                    });
-                let selected = ctx.backend.as_deref().unwrap_or("");
                 let is_canary = !ctx.defense_exempt
                     && active_experiment
-                    && primary_backend.is_some_and(|b| !b.is_empty() && b != selected);
+                    && route.is_canary_backend(ctx.backend.as_deref().unwrap_or(""));
                 if !ctx.defense_exempt {
                     ctx.staining.traffic_type = if is_canary { "canary" } else { "primary" };
                 }
@@ -1047,10 +1023,7 @@ impl Proxy {
                 if active_experiment {
                     let exp = &route.settings.experiment;
                     ctx.staining.warmup = exp.is_warming_up_now();
-                    ctx.staining.experiment_id =
-                        resolve_experiment_tag(route, "experiment_id", &exp.experiment_id, |r| {
-                            r.policy.experiment_id.clone()
-                        });
+                    ctx.staining.experiment_id = route.experiment_id().map(str::to_owned);
                     ctx.staining.agent_task_id =
                         resolve_experiment_tag(route, "agent_task_id", &exp.agent_task_id, |r| {
                             r.policy.agent_task_id.clone()

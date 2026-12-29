@@ -1,5 +1,6 @@
 mod controller;
 mod data_plane;
+pub(crate) mod experiments;
 pub(crate) use data_plane::IoUringMetrics;
 mod request;
 mod runtime;
@@ -256,6 +257,7 @@ define_metrics! {
         dropped_logs: IntCounter,
         files: Arc<crate::logging::FileLogs>,
         max_labels: usize,
+        experiments: experiments::Experiments,
     ) {
         metrics {
             pub config_updated: f64_gauge("rgnix_config_last_success_timestamp_seconds", "Last successful snapshot publication, including standalone startup"),
@@ -270,7 +272,6 @@ define_metrics! {
             pub plugin_errors: counter("rgnix_plugin_errors_total", "Plugin traps or invalid actions"),
             pub plugin_evaluations: sharded_counter_vec("rgnix_plugin_evaluations_total", "Plugin evaluations by route and decision outcome", &["route", "decision"]),
             pub plugin_error_reasons: counter_vec("rgnix_plugin_error_reasons_total", "Plugin failures by route and error category", &["route", "reason"]),
-            pub experiment_requests: sharded_counter_vec("rgnix_experiment_requests_total", "Stained Gateway requests by route, variant, traffic type and status class", &["route", "variant", "traffic_type", "status_class"]),
             pub plugin_calls: sharded_counter("rgnix_plugin_calls_total", "Request and response plugin evaluations"),
             pub plugin_duration: sharded_histogram("rgnix_plugin_seconds", "Plugin evaluation duration including request instantiation", vec![0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1]),
             pub plugin_logs_dropped: counter("rgnix_plugin_logs_dropped_total", "Plugin logs dropped by request cap or tenant rate limit"),
@@ -318,6 +319,8 @@ define_metrics! {
             pub defense_response_feedback: counter_vec("rgnix_defense_response_feedback_total", "Response-phase taint feedback triggers (404 scan / 401-403 auth bruteforce)", &["route", "reason"]),
         }
         extra {
+            pub experiment_requests: sharded::CounterVec = experiments.legacy.clone(),
+            pub(crate) experiments: experiments::Experiments = experiments,
             pub(crate) data_plane: Arc<data_plane::DataPlane> = data_plane,
             pub traffic: traffic::Traffic = traffic,
             pub controller: controller::Controller = controller,
@@ -350,6 +353,30 @@ impl Telemetry {
         otlp: crate::otlp::Options,
         workers: usize,
         max_labels: usize,
+    ) -> Result<Arc<Self>> {
+        Self::configured(otlp, workers, max_labels, experiments::Config::from_env()?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_experiment_metrics_for_test() -> Arc<Self> {
+        Self::configured(
+            crate::otlp::Options {
+                otlp_logs_endpoint: None,
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: 0.0,
+            },
+            2,
+            DEFAULT_MAX_LABELS,
+            experiments::Config::enabled_for_test(),
+        )
+        .unwrap()
+    }
+
+    fn configured(
+        otlp: crate::otlp::Options,
+        workers: usize,
+        max_labels: usize,
+        experiment_config: experiments::Config,
     ) -> Result<Arc<Self>> {
         let workers = workers.max(1);
         let registry = Registry::new();
@@ -385,6 +412,7 @@ impl Telemetry {
             dropped_logs,
             files,
             max_labels,
+            experiments::Experiments::register(&registry, workers, experiment_config)?,
         )?;
         let caps = crate::tls_policy::CryptoCapabilities::detect();
         this.tls_pqc_capable
@@ -565,9 +593,7 @@ impl Telemetry {
             .retain(|ls| ls.first().is_some_and(|b| keep_backend(b)));
         self.plugin_evaluations
             .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
-        self.experiment_requests.retain(|ls| {
-            ls.first().is_some_and(|r| keep_route(r)) && ls.get(1).is_some_and(|v| keep_variant(v))
-        });
+        self.experiments.prune_legacy(keep_route, keep_variant);
         self.defense_evaluations
             .retain(|ls| ls.first().is_some_and(|r| keep_route(r)));
         self.traffic
@@ -877,7 +903,9 @@ mod tests {
 
     #[test]
     fn prune_labels_for_snapshot_evicts_retired_sharded_and_prometheus_series() {
-        let tel = Telemetry::with_workers_and_label_limit(test_otlp_disabled(), 2, 256).unwrap();
+        let tel =
+            Telemetry::configured(test_otlp_disabled(), 2, 256, experiments::Config::default())
+                .unwrap();
         let active_route = "route-active";
         let retired_route = "route-retired";
         let active_backend = "be-active";

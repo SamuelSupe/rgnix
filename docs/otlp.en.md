@@ -110,7 +110,7 @@ When enabled, `/metrics` exposes these metrics without request path labels.
 
 ## Agent-Native Experiment Attributes (v2.0)
 
-On Kubernetes Gateway routes configured with `RoutePolicy.spec.experiment`, every request (both baseline and shadow) automatically attaches trusted `rgnix.*` attributes to OTLP log records (`rgnix.exp.id`, `rgnix.variant`, `rgnix.traffic_type`, `rgnix.pair_id`, `rgnix.service.version`, `rgnix.warmup`, and optional `rgnix.agent_task_id` / `rgnix.git.commit.sha`). High-cardinality fields such as `rgnix.pair_id` are emitted only on OTLP logs and spans—never on Prometheus metrics. See [Agent-Native Traffic Gateway](agent-gateway.md).
+Configure Gateway experiments through `RoutePolicy.spec.traffic`. With OTLP logging enabled, the gateway adds available attributes to primary and canary access records, including `rgnix.exp.id`, `rgnix.variant`, `rgnix.traffic_type`, `rgnix.pair_id`, `rgnix.service.version`, `rgnix.warmup`, `rgnix.agent.task_id` and `rgnix.git.commit`. Use `rgnix.pair_id` to join [shadow spans](tracing.md) or downstream logs. Optional [Prometheus experiment metrics](metrics.md#experiment-metrics) provide aggregate outcomes by variant and exclude pair IDs.
 
 ## Checking the integration
 
