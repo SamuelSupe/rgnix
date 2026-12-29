@@ -1,17 +1,17 @@
 <p align="center">
-  <a href="https://samuelsupe.github.io/rgnix/"><img src="docs/assets/readme-hero.en.webp" alt="rgnix — Agent-native traffic gateway" width="100%"></a>
-</p>
-
-<p align="center">
-  <img src="docs/assets/agent-rgnix-flow.en.png" alt="rgnix AutoLoop architecture. V1 responds to users while rgnix mirrors requests to V2 and V3. Only the release controller can shift live traffic." width="100%">
-</p>
-
-<p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="https://samuelsupe.github.io/rgnix/">Website</a> ·
   <a href="#quick-start">Quick&nbsp;start</a> ·
   <a href="#cli-overview">CLI</a> ·
   <a href="#documentation">Docs</a>
+</p>
+
+<p align="center">
+  <a href="https://samuelsupe.github.io/rgnix/"><img src="docs/assets/readme-hero.en.webp" alt="rgnix — Agent-native traffic gateway" width="100%"></a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/agent-rgnix-flow.en.png" alt="rgnix AutoLoop architecture. V1 responds to users while rgnix mirrors requests to V2 and V3. Only the release controller can shift live traffic." width="100%">
 </p>
 
 <p align="center">

@@ -1,17 +1,17 @@
 <p align="center">
-  <a href="https://samuelsupe.github.io/rgnix/zh/"><img src="docs/assets/readme-hero.zh-CN.webp" alt="rgnix — Agent 原生流量与安全网关" width="100%"></a>
-</p>
-
-<p align="center">
-  <img src="docs/assets/agent-rgnix-flow.png" alt="rgnix AutoLoop 流量实验架构。镜像期间，V1 响应用户请求，rgnix 将请求异步复制给 V2 和 V3。只有发布控制器能调整线上流量权重。" width="100%">
-</p>
-
-<p align="center">
   <a href="README.md">English</a> ·
   <a href="https://samuelsupe.github.io/rgnix/zh/">官网</a> ·
   <a href="#3-分钟快速上手">快速上手</a> ·
   <a href="#cli-一览">命令行</a> ·
   <a href="#文档目录">文档目录</a>
+</p>
+
+<p align="center">
+  <a href="https://samuelsupe.github.io/rgnix/zh/"><img src="docs/assets/readme-hero.zh-CN.webp" alt="rgnix — Agent 原生流量与安全网关" width="100%"></a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/agent-rgnix-flow.png" alt="rgnix AutoLoop 流量实验架构。镜像期间，V1 响应用户请求，rgnix 将请求异步复制给 V2 和 V3。只有发布控制器能调整线上流量权重。" width="100%">
 </p>
 
 <p align="center">
