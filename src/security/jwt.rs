@@ -18,8 +18,47 @@ use std::{
 };
 
 const JWT_CACHE_SHARDS: usize = 16;
-const JWT_CACHE_SHARD_CAP: usize = 256;
+const DEFAULT_JWT_CACHE_CAPACITY: usize = 4096;
 const TLS_JWT_CACHE_CAP: usize = 4;
+
+fn jwt_cache_shard_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_JWT_CACHE_CAPACITY",
+            DEFAULT_JWT_CACHE_CAPACITY,
+            256,
+            1_048_576,
+        )
+        .div_ceil(JWT_CACHE_SHARDS)
+        .max(16)
+    })
+}
+
+fn jwks_refresh_interval_ns() -> u64 {
+    static NS: OnceLock<u64> = OnceLock::new();
+    *NS.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_JWKS_REFRESH_SECS", 30u64, 5, 3600)
+            .saturating_mul(1_000_000_000)
+    })
+}
+
+fn jwks_fetch_timeout() -> std::time::Duration {
+    static TIMEOUT: OnceLock<std::time::Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_JWKS_FETCH_TIMEOUT_SECS",
+            5u64,
+            1,
+            60,
+        ))
+    })
+}
+
+fn jwks_max_keys() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| crate::runtime::env_parse_clamped("RGNIX_JWKS_MAX_KEYS", 64usize, 16, 1024))
+}
 
 pub const DEFAULT_JWKS_MAX_STALE_SECS: u64 = 3600;
 const MIN_JWKS_MAX_STALE_SECS: u64 = 60;
@@ -34,6 +73,13 @@ const MAX_JWT_CLAIM_VALUE_BYTES_CEILING: usize = 64 * 1024;
 
 pub const DEFAULT_JWT_LEEWAY_SECS: u64 = 5;
 const MAX_JWT_LEEWAY_SECS: u64 = 300;
+
+pub fn is_supported_algorithm(alg: &str) -> bool {
+    matches!(
+        alg,
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "EdDSA"
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JwtLimits {
@@ -166,6 +212,7 @@ pub struct Spec {
 pub struct Jwt {
     id: u64,
     pub spec: Spec,
+    ca_pem: Option<String>,
     digest: String,
     limits: JwtLimits,
     max_token_bytes: usize,
@@ -197,6 +244,10 @@ impl Serialize for Jwt {
 }
 impl Jwt {
     pub fn load(spec: Spec) -> Result<Arc<Self>> {
+        Self::load_with_ca(spec, None)
+    }
+
+    pub fn load_with_ca(spec: Spec, ca_pem: Option<String>) -> Result<Arc<Self>> {
         let bytes = if spec.source.starts_with("https://") {
             let url = url::Url::parse(&spec.source)?;
             ensure!(
@@ -204,12 +255,18 @@ impl Jwt {
                 "JWKS URL cannot contain credentials or fragments"
             );
             let source_url = spec.source.clone();
+            let ca_clone = ca_pem.clone();
             let fetch = move || -> Result<Vec<u8>> {
                 crate::tls_policy::init_crypto_provider();
-                let client = reqwest::blocking::Client::builder()
+                let mut builder = reqwest::blocking::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()?;
+                    .timeout(jwks_fetch_timeout());
+                if let Some(pem) = &ca_clone {
+                    for cert in reqwest::Certificate::from_pem_bundle(pem.as_bytes())? {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+                let client = builder.build()?;
                 let mut response = client.get(&source_url).send()?.error_for_status()?;
                 let mut bytes = Vec::new();
                 std::io::Read::take(&mut response, 1024 * 1024 + 1).read_to_end(&mut bytes)?;
@@ -234,15 +291,23 @@ impl Jwt {
             std::io::Read::take(file, 1024 * 1024 + 1).read_to_end(&mut bytes)?;
             bytes
         };
-        Self::from_bytes(spec, &bytes)
+        Self::from_bytes_with_options(spec, &bytes, JwtLimits::from_env(), ca_pem)
     }
     pub fn from_bytes(spec: Spec, bytes: &[u8]) -> Result<Arc<Self>> {
-        Self::from_bytes_with_limits(spec, bytes, JwtLimits::from_env())
+        Self::from_bytes_with_options(spec, bytes, JwtLimits::from_env(), None)
     }
     pub fn from_bytes_with_limits(
         spec: Spec,
         bytes: &[u8],
         limits: JwtLimits,
+    ) -> Result<Arc<Self>> {
+        Self::from_bytes_with_options(spec, bytes, limits, None)
+    }
+    fn from_bytes_with_options(
+        spec: Spec,
+        bytes: &[u8],
+        limits: JwtLimits,
+        ca_pem: Option<String>,
     ) -> Result<Arc<Self>> {
         let limits = limits.normalized();
         let keys = Keys::parse(&spec, bytes, limits.leeway_secs)?;
@@ -251,13 +316,14 @@ impl Jwt {
         Ok(Arc::new(Self {
             id: NEXT_JWT_ID.fetch_add(1, Ordering::Relaxed),
             spec,
+            ca_pem,
             digest: format!("{:x}", sha2::Sha256::digest(bytes)),
             max_token_bytes: limits.max_token_bytes(),
             limits,
             keys: ArcSwap::from_pointee(keys),
             jwks_generation: AtomicU64::new(1),
             verified_cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
-            next_refresh_ns: AtomicU64::new(now_ns.saturating_add(30_000_000_000)),
+            next_refresh_ns: AtomicU64::new(now_ns.saturating_add(jwks_refresh_interval_ns())),
             last_refreshed_ns: AtomicU64::new(now_ns),
         }))
     }
@@ -390,10 +456,18 @@ impl Jwt {
             let mut cache = self.verified_cache[shard]
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= JWT_CACHE_SHARD_CAP {
+            let shard_cap = jwt_cache_shard_cap();
+            if cache.len() >= shard_cap {
                 cache.retain(|_, v| v.jwks_gen == jwks_gen && now < v.exp);
-                if cache.len() >= JWT_CACHE_SHARD_CAP {
-                    cache.clear();
+                if cache.len() >= shard_cap {
+                    // Evict earliest-expiring quarter instead of clearing the entire shard.
+                    let drop_n = (shard_cap / 4).max(1);
+                    let mut by_exp: Vec<([u8; 32], i64)> =
+                        cache.iter().map(|(k, v)| (*k, v.exp)).collect();
+                    by_exp.sort_unstable_by_key(|(_, e)| *e);
+                    for (k, _) in by_exp.into_iter().take(drop_n) {
+                        cache.remove(&k);
+                    }
                 }
             }
             cache.insert(
@@ -447,7 +521,7 @@ impl Jwt {
                 .next_refresh_ns
                 .compare_exchange(
                     next_ns,
-                    now_ns.saturating_add(30_000_000_000),
+                    now_ns.saturating_add(jwks_refresh_interval_ns()),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
@@ -456,19 +530,31 @@ impl Jwt {
             return;
         }
         let result = async {
-            static JWKS_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
-                OnceLock::new();
-            let client = JWKS_CLIENT
-                .get_or_init(|| {
-                    crate::tls_policy::init_crypto_provider();
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(std::time::Duration::from_secs(5))
-                        .build()
-                        .map_err(|e| e.to_string())
-                })
-                .as_ref()
-                .map_err(|e| anyhow::anyhow!("build JWKS HTTP client: {e}"))?;
+            let client = if let Some(pem) = &self.ca_pem {
+                crate::tls_policy::init_crypto_provider();
+                let mut builder = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(jwks_fetch_timeout());
+                for cert in reqwest::Certificate::from_pem_bundle(pem.as_bytes())? {
+                    builder = builder.add_root_certificate(cert);
+                }
+                builder.build()?
+            } else {
+                static JWKS_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
+                    OnceLock::new();
+                JWKS_CLIENT
+                    .get_or_init(|| {
+                        crate::tls_policy::init_crypto_provider();
+                        reqwest::Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .timeout(jwks_fetch_timeout())
+                            .build()
+                            .map_err(|e| e.to_string())
+                    })
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("build JWKS HTTP client: {e}"))?
+                    .clone()
+            };
             let mut response = client
                 .get(&self.spec.source)
                 .send()
@@ -513,8 +599,17 @@ impl Keys {
         );
         let algorithm = match spec.algorithm.as_str() {
             "RS256" => Algorithm::RS256,
+            "RS384" => Algorithm::RS384,
+            "RS512" => Algorithm::RS512,
+            "PS256" => Algorithm::PS256,
+            "PS384" => Algorithm::PS384,
+            "PS512" => Algorithm::PS512,
             "ES256" => Algorithm::ES256,
-            _ => anyhow::bail!("JWT algorithm must be RS256 or ES256"),
+            "ES384" => Algorithm::ES384,
+            "EdDSA" => Algorithm::EdDSA,
+            _ => anyhow::bail!(
+                "JWT algorithm must be RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, or EdDSA"
+            ),
         };
         let mut validation = Validation::new(algorithm);
         validation.set_issuer(&[&spec.issuer]);
@@ -527,15 +622,16 @@ impl Keys {
             keys: Vec<serde_json::Value>,
         }
         let set: RawJwkSet = serde_json::from_slice(bytes)?;
+        let max_keys = jwks_max_keys();
         ensure!(
-            !set.keys.is_empty() && set.keys.len() <= 64,
-            "JWKS requires 1..64 keys"
+            !set.keys.is_empty() && set.keys.len() <= max_keys.saturating_mul(4),
+            "JWKS key array is empty or exceeds ceiling"
         );
         let mut keys = BTreeMap::new();
         for raw_key in set.keys {
             // Deserialize each JWK individually so modern IdPs publishing encryption keys
             // (e.g. RSA-OAEP-256 / ECDH-ES) or unsupported curves (P-521 / secp256k1)
-            // alongside valid RS256/ES256 signing keys do not break the entire JWKS load.
+            // alongside valid signing keys do not break the entire JWKS load.
             let Ok(key) = serde_json::from_value::<Jwk>(raw_key) else {
                 continue;
             };
@@ -564,17 +660,36 @@ impl Keys {
             }
             let compatible = match &key.algorithm {
                 AlgorithmParameters::RSA(rsa) => {
-                    algorithm == Algorithm::RS256 && rsa.n.len() >= 342 && rsa.n.len() <= 1368
+                    matches!(
+                        algorithm,
+                        Algorithm::RS256
+                            | Algorithm::RS384
+                            | Algorithm::RS512
+                            | Algorithm::PS256
+                            | Algorithm::PS384
+                            | Algorithm::PS512
+                    ) && rsa.n.len() >= 342
+                        && rsa.n.len() <= 1368
                 }
                 AlgorithmParameters::EllipticCurve(ec) => {
-                    algorithm == Algorithm::ES256
-                        && ec.curve == jsonwebtoken::jwk::EllipticCurve::P256
+                    (algorithm == Algorithm::ES256
+                        && ec.curve == jsonwebtoken::jwk::EllipticCurve::P256)
+                        || (algorithm == Algorithm::ES384
+                            && ec.curve == jsonwebtoken::jwk::EllipticCurve::P384)
+                }
+                AlgorithmParameters::OctetKeyPair(okp) => {
+                    algorithm == Algorithm::EdDSA
+                        && okp.curve == jsonwebtoken::jwk::EllipticCurve::Ed25519
                 }
                 _ => false,
             };
             if !compatible {
                 continue;
             }
+            ensure!(
+                keys.len() < max_keys,
+                "JWKS exceeds maximum of {max_keys} compatible signing keys"
+            );
             let id = key.common.key_id.clone().unwrap_or_default();
             ensure!(
                 id.len() <= 256 && !keys.contains_key(&id),
@@ -946,5 +1061,86 @@ mod tests {
                 .is_none(),
             "token with future float nbf within leeway must not be cached prematurely"
         );
+    }
+
+    #[test]
+    fn jwt_supports_rs384_rs512_ps256_es384_and_eddsa_algorithms() {
+        for alg in [
+            "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
+        ] {
+            assert!(is_supported_algorithm(alg), "expected {alg} supported");
+        }
+        assert!(!is_supported_algorithm("HS256"));
+        assert!(!is_supported_algorithm("none"));
+
+        // Full EdDSA (Ed25519) JWKS + JWT sign/verify roundtrip.
+        let pkey = openssl::pkey::PKey::generate_ed25519().unwrap();
+        let raw_pub = pkey.raw_public_key().unwrap();
+        let pem_priv = pkey.private_key_to_pem_pkcs8().unwrap();
+        let x_b64 = base64_url_no_pad(&raw_pub);
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": "ed1",
+                "use": "sig",
+                "alg": "EdDSA",
+                "x": x_b64,
+            }]
+        });
+        let spec = Spec {
+            source: "inline".into(),
+            issuer: "https://ed.test".into(),
+            audience: "edge-api".into(),
+            algorithm: "EdDSA".into(),
+        };
+        let jwt = Jwt::from_bytes(spec, jwks.to_string().as_bytes()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut hdr = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        hdr.kid = Some("ed1".into());
+        let enc_key = jsonwebtoken::EncodingKey::from_ed_pem(&pem_priv).unwrap();
+        let token = jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://ed.test",
+                "aud": "edge-api",
+                "sub": "ed-user",
+                "exp": now + 300,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        let claims = jwt.verify_arc(&token).unwrap();
+        assert_eq!(claims.get("sub").map(String::as_str), Some("ed-user"));
+    }
+
+    fn base64_url_no_pad(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let n =
+                ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(TBL[((n >> 6) & 63) as usize] as char);
+            out.push(TBL[(n & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = bytes.len() - i;
+        if rem == 1 {
+            let n = (bytes[i] as u32) << 16;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+        } else if rem == 2 {
+            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(TBL[((n >> 6) & 63) as usize] as char);
+        }
+        out
     }
 }

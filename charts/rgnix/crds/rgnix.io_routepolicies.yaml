@@ -95,7 +95,7 @@ spec:
                         service: { type: string }
                         percent: { type: integer, minimum: 0, maximum: 100 }
                         maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                        timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
                     mirrors:
                       type: array
                       maxItems: 4
@@ -106,7 +106,7 @@ spec:
                           service: { type: string }
                           percent: { type: integer, minimum: 0, maximum: 100 }
                           maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                          timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                          timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
                     expiresAt:
                       type: string
                       description: RFC3339 absolute expiration timestamp; after expiry traffic reverts to fallback and mirrors stop.
@@ -237,7 +237,7 @@ spec:
                         secretName: { type: string }
                         issuer: { type: string }
                         audience: { type: string }
-                        algorithm: { type: string, enum: [RS256, ES256], default: RS256 }
+                        algorithm: { type: string, enum: [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA], default: RS256 }
                     externalAuth:
                       type: object
                       required: [service]
@@ -286,6 +286,9 @@ spec:
                     balance: { type: string }
                     maxInflight: { type: integer, minimum: 0, maximum: 1000000 }
                     healthPath: { type: string }
+                    healthInterval: { type: string }
+                    healthTimeout: { type: string }
+                    healthStatus: { type: integer, minimum: 100, maximum: 599 }
                     protocol: { type: string, enum: ["1.1", "2", "auto"] }
                     serverName: { type: string }
                     caSecret: { type: string }
@@ -369,6 +372,14 @@ spec:
                 compression:
                   type: array
                   items: { type: string, enum: [gzip, br] }
+                gzipLevel:
+                  type: integer
+                  minimum: 1
+                  maximum: 9
+                brotliLevel:
+                  type: integer
+                  minimum: 1
+                  maximum: 11
                 maxBodySize:
                   type: string
                 timeouts:
@@ -490,7 +501,7 @@ spec:
                         service: { type: string }
                         percent: { type: integer, minimum: 0, maximum: 100 }
                         maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                        timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
                     mirrors:
                       type: array
                       maxItems: 4
@@ -501,7 +512,7 @@ spec:
                           service: { type: string }
                           percent: { type: integer, minimum: 0, maximum: 100 }
                           maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                          timeoutMs: { type: integer, minimum: 1, maximum: 10000 }
+                          timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
                     expiresAt:
                       type: string
                       description: RFC3339 absolute expiration timestamp; after expiry traffic reverts to fallback and mirrors stop.
@@ -632,7 +643,7 @@ spec:
                         secretName: { type: string }
                         issuer: { type: string }
                         audience: { type: string }
-                        algorithm: { type: string, enum: [RS256, ES256], default: RS256 }
+                        algorithm: { type: string, enum: [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA], default: RS256 }
                     externalAuth:
                       type: object
                       required: [service]
@@ -681,6 +692,9 @@ spec:
                     balance: { type: string }
                     maxInflight: { type: integer, minimum: 0, maximum: 1000000 }
                     healthPath: { type: string }
+                    healthInterval: { type: string }
+                    healthTimeout: { type: string }
+                    healthStatus: { type: integer, minimum: 100, maximum: 599 }
                     protocol: { type: string, enum: ["1.1", "2", "auto"] }
                     serverName: { type: string }
                     caSecret: { type: string }
@@ -753,6 +767,14 @@ spec:
                 compression:
                   type: array
                   items: { type: string, enum: [gzip, br] }
+                gzipLevel:
+                  type: integer
+                  minimum: 1
+                  maximum: 9
+                brotliLevel:
+                  type: integer
+                  minimum: 1
+                  maximum: 11
                 maxBodySize:
                   type: string
                 timeouts:

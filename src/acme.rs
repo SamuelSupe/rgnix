@@ -93,13 +93,27 @@ pub struct AcmeConfig {
     pub dns_webhook: Option<String>,
     pub ca_pem: Option<String>,
     pub check_interval_secs: u64,
+    #[serde(default)]
+    pub renew_before_secs: Option<u64>,
+    #[serde(default)]
+    pub poll_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub dns_propagation_delay_secs: Option<u64>,
+    #[serde(default)]
+    pub dns_command_timeout_secs: Option<u64>,
 }
 impl Default for AcmeConfig {
     fns! {
         fn default() -> Self => Self {
-            directory: LETS_ENCRYPT_PROD.into(), email: None, storage_dir: "/var/lib/rgnix/acme".into(),
+            directory: LETS_ENCRYPT_PROD.into(), email: None,
+            storage_dir: std::env::var_os("RGNIX_ACME_STORAGE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/lib/rgnix/acme")),
             challenge: ChallengeType::Http01, key_type: CertKeyType::EcdsaP256, domains: BTreeSet::new(),
             dns_command: None, dns_webhook: None, ca_pem: None, check_interval_secs: 3600,
+            renew_before_secs: None, poll_timeout_secs: None,
+            dns_propagation_delay_secs: None, dns_command_timeout_secs: None,
         };
     }
 }
@@ -142,7 +156,13 @@ fns! {
     pub(crate) fn build_tls_alpn01_certificate(d: &str, ka: &str) -> Result<Cert> => self_signed(d, 3600, Some(Sha256::digest(ka.as_bytes()).into()), CertKeyType::EcdsaP256);
     pub fn build_bootstrap_certificate(d: &str) -> Result<Cert> => self_signed(d, 86_400, None, CertKeyType::EcdsaP256);
     pub fn build_bootstrap_certificate_with_key_type(d: &str, kt: CertKeyType) -> Result<Cert> => self_signed(d, 86_400, None, kt);
-    pub(crate) fn cert_needs_renewal_at(nb: i64, na: i64, now: i64) -> bool => { let l = na.saturating_sub(nb); l <= 0 || now < nb || now >= na || na.saturating_sub(now) < (30 * 86_400).min(l / 3) };
+    pub(crate) fn cert_needs_renewal_at_with_window(nb: i64, na: i64, now: i64, renew_before: Option<u64>) -> bool => {
+        let l = na.saturating_sub(nb);
+        let target = renew_before
+            .or_else(|| crate::runtime::env_parse_opt_clamped::<u64>("RGNIX_ACME_RENEW_BEFORE_SECS", 60, 180 * 86_400))
+            .unwrap_or(30 * 86_400) as i64;
+        l <= 0 || now < nb || now >= na || na.saturating_sub(now) < target.min(l / 3).max(60.min(l / 2))
+    };
     pub(crate) fn validate_acme_url(dir: &url::Url, target: &str) -> Result<url::Url> => {
         let u = http_url(target)?;
         ok(dir.scheme() != "https" || u.scheme() == "https", "downgrade")?;
@@ -222,10 +242,15 @@ impl<V> FastMap<V> {
 }
 /// Runtime ACME store with lock-serialized `AtomicUsize` fast-skip counters.
 #[derive(Default)]
-pub struct AcmeState(FastMap<H01>, FastMap<Cert>, FastMap<Cert>);
+pub struct AcmeState(FastMap<H01>, FastMap<Cert>, FastMap<Cert>, AtomicUsize);
 impl AcmeState {
     fns! {
         pub fn new() -> Arc<Self> => Arc::new(Self::default());
+        pub(crate) fn record_retry_after(&self, secs: u64) => {
+            let clamped = secs.min(86_400) as usize;
+            let _ = self.3.fetch_max(clamped, Release);
+        };
+        pub(crate) fn take_retry_after_secs(&self) -> u64 => self.3.swap(0, Acquire) as u64;
         pub fn has_active_http01(&self) -> bool => self.0.0.load(Acquire) != 0;
         pub fn has_active_alpn01(&self) -> bool => self.1.0.load(Acquire) != 0;
         pub fn set_http01(&self, tok: String, ka: String) => self.set_http01_for_domain(tok, None, ka);
@@ -258,13 +283,54 @@ afns! {
         Ok(out)
     };
 }
+fn parse_retry_after_secs(raw: Option<&str>) -> Option<u64> {
+    let s = raw?.trim();
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(secs);
+    }
+    httpdate::parse_http_date(s).ok().map(|t| {
+        t.duration_since(std::time::SystemTime::now())
+            .unwrap_or_default()
+            .as_secs()
+    })
+}
+
+fn acme_max_retry_after_secs() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_RETRY_AFTER_SECS", 60u64, 5, 3600)
+}
+
+fn acme_http_connect_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_ACME_HTTP_CONNECT_TIMEOUT_SECS",
+        10u64,
+        1,
+        120,
+    ))
+}
+
+fn acme_http_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_ACME_HTTP_TIMEOUT_SECS",
+        30u64,
+        2,
+        300,
+    ))
+}
+
+fn acme_no_proxy() -> bool {
+    std::env::var("RGNIX_ACME_NO_PROXY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
 struct Sess<'a>(&'a AcmeClient, String, Option<String>, String);
 impl Sess<'_> {
     fns! { fn u(&self, v: &Value, k: &str) -> Result<String> => self.0.url(v[k].as_str().context("acme json")?); }
     afns! {
         async fn req(&mut self, u: &str, p: Option<&Value>) -> Result<Resp> => {
             let (hdr, http, safe) = (|r: &reqwest::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), &self.0.2, self.0.url(u)?);
-            for i in 0..2 {
+            let max_nonce_retries = crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_BAD_NONCE_RETRIES", 2u32, 1, 5);
+            for i in 0..max_nonce_retries {
                 if self.3.is_empty() { self.3 = hdr(&http.head(&self.1).send().await?, "replay-nonce").context("nonce")?; }
                 ok(self.3.len() <= 512, "bad nonce")?;
                 let mut prot = json!({"alg": "ES256", "nonce": &self.3, "url": &safe});
@@ -275,8 +341,14 @@ impl Sess<'_> {
                 let j = json!({"protected": pb, "payload": db, "signature": base64url(&ecdsa_der_to_jws_rs(&sg.sign_to_vec()?)?)});
                 let r = http.post(&safe).header("content-type", "application/jose+json").body(serde_json::to_vec(&j)?).send().await?;
                 self.3 = hdr(&r, "replay-nonce").unwrap_or_default();
-                let (st, loc, ra, body) = (r.status(), hdr(&r, "location"), hdr(&r, "retry-after").and_then(|s| s.trim().parse().ok()), read_body(r).await?);
-                if st.as_u16() == 400 && i == 0 && String::from_utf8_lossy(&body).contains("badNonce") { continue; }
+                let (st, loc, ra, body) = (r.status(), hdr(&r, "location"), parse_retry_after_secs(hdr(&r, "retry-after").as_deref()), read_body(r).await?);
+                if st.as_u16() == 400 && i + 1 < max_nonce_retries && String::from_utf8_lossy(&body).contains("badNonce") { continue; }
+                if matches!(st.as_u16(), 429 | 503)
+                    && let Some(secs) = ra
+                {
+                    self.0.4.record_retry_after(secs);
+                    bail!("ACME HTTP {st} (retry_after={secs}s): {}", String::from_utf8_lossy(&body[..body.len().min(256)]));
+                }
                 ensure!(st.is_success(), "ACME HTTP {st}: {}", String::from_utf8_lossy(&body[..body.len().min(256)]));
                 return Ok((loc, ra, body));
             }
@@ -284,14 +356,18 @@ impl Sess<'_> {
         };
         async fn json(&mut self, u: &str, p: Option<&Value>) -> Result<(Option<String>, Value)> => { let (l, _, b) = self.req(u, p).await?; Ok((l, serde_json::from_slice(&b)?)) };
         async fn poll(&mut self, u: &str, pred: impl Fn(&Value) -> bool) -> Result<Value> => {
-            let (dl, mut ms) = (Instant::now() + Duration::from_secs(60), 100u64);
+            let poll_secs = self.0.0.poll_timeout_secs.unwrap_or_else(|| {
+                crate::runtime::env_parse_clamped("RGNIX_ACME_POLL_TIMEOUT_SECS", 60u64, 5, 1800)
+            });
+            let max_ra_ms = acme_max_retry_after_secs().saturating_mul(1000);
+            let (dl, mut ms) = (Instant::now() + Duration::from_secs(poll_secs), 100u64);
             loop {
                 let (_, ra, b) = self.req(u, None).await?;
                 let v: Value = serde_json::from_slice(&b)?;
                 ensure!(v["status"] != "invalid", "ACME invalid: {}", v);
                 if pred(&v) { return Ok(v); }
                 ok(Instant::now() < dl, "ACME timeout")?;
-                let w = ra.map_or(ms, |s| s.saturating_mul(1000).clamp(100, 10_000));
+                let w = ra.map_or(ms, |s| s.saturating_mul(1000).clamp(100, max_ra_ms));
                 tokio::time::sleep(Duration::from_millis(w).min(dl.saturating_duration_since(Instant::now()))).await;
                 ms = (ms * 2).min(5_000);
             }
@@ -303,10 +379,21 @@ impl AcmeClient {
         fn url(&self, t: &str) -> Result<String> => Ok(validate_acme_url(&self.1, t)?.into());
         pub fn new(config: AcmeConfig, state: Arc<AcmeState>) -> Result<Self> => {
             config.validate()?;
-            let (dir, sec) = (url::Url::parse(&config.directory)?, Duration::from_secs);
+            let dir = url::Url::parse(&config.directory)?;
             crate::tls_policy::init_crypto_provider();
-            let mut b = Http::builder().user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION"))).no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(sec(10)).timeout(sec(30));
-            if let Some(ca) = &config.ca_pem { b = b.add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?); }
+            let mut b = Http::builder()
+                .user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(acme_http_connect_timeout())
+                .timeout(acme_http_timeout());
+            if acme_no_proxy() {
+                b = b.no_proxy();
+            }
+            if let Some(ca) = &config.ca_pem {
+                for cert in reqwest::Certificate::from_pem_bundle(ca.as_bytes())? {
+                    b = b.add_root_certificate(cert);
+                }
+            }
             let key = load_or_create_account_key(&config.storage_dir)?;
             Ok(Self(config, dir, b.build()?, key, state))
         };
@@ -316,22 +403,27 @@ impl AcmeClient {
             run! { ok(matches!(action, "present" | "cleanup"), "bad action"); validate_acme_domain(d); validate_acme_token(txt); }
             let (rec, sec) = (format!("_acme-challenge.{}", d.trim_start_matches("*.")), Duration::from_secs);
             if let Some(cmd) = &self.0.dns_command {
+                let cmd_secs = self.0.dns_command_timeout_secs.unwrap_or_else(|| {
+                    crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_COMMAND_TIMEOUT_SECS", 30u64, 5, 600)
+                });
                 let (mut c, n) = (tokio::process::Command::new(cmd), Stdio::null);
                 c.args([action, "--", d, txt]).kill_on_drop(true).stdin(n()).stdout(n()).stderr(n());
                 c.envs([("RGNIX_ACME_ACTION", action), ("RGNIX_ACME_DOMAIN", d), ("RGNIX_ACME_RECORD_NAME", &rec), ("RGNIX_ACME_VALUE", txt)]);
-                ok(tokio::time::timeout(sec(30), c.status()).await??.success(), "DNS hook failed")?;
+                ok(tokio::time::timeout(sec(cmd_secs), c.status()).await??.success(), "DNS hook failed")?;
             }
             if let Some(wh) = &self.0.dns_webhook {
+                let wh_secs = crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_TIMEOUT_SECS", 10u64, 1, 120);
+                let wh_retries = crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_RETRIES", 2u32, 1, 5);
                 let body = serde_json::to_vec(&json!({"action": action, "domain": d, "record_name": rec, "value": txt}))?;
-                for i in 0..2 {
-                    match self.2.post(wh).timeout(sec(10)).header("content-type", "application/json").body(body.clone()).send().await {
+                for i in 0..wh_retries {
+                    match self.2.post(wh).timeout(sec(wh_secs)).header("content-type", "application/json").body(body.clone()).send().await {
                         Ok(r) if r.status().is_success() => return Ok(()),
-                        Ok(r) if i == 0 && r.status().is_server_error() => {}
+                        Ok(r) if i + 1 < wh_retries && r.status().is_server_error() => {}
                         Ok(r) => bail!("DNS webhook HTTP {}", r.status().as_u16()),
-                        Err(e) if i == 0 && (e.is_timeout() || e.is_connect()) => {}
+                        Err(e) if i + 1 < wh_retries && (e.is_timeout() || e.is_connect()) => {}
                         Err(e) => bail!("DNS webhook request failed: {}", e.without_url()),
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(200u64 << i.min(4))).await;
                 }
             }
             Ok(())
@@ -362,7 +454,15 @@ impl AcmeClient {
                 match kind {
                     Http01 => st.set_http01_for_domain(tok.into(), Some(d), ka),
                     TlsAlpn01 => st.set_tls_alpn01(d, build_tls_alpn01_certificate(d, &ka)?),
-                    Dns01 => self.dns_hook("present", d, t).await?,
+                    Dns01 => {
+                        self.dns_hook("present", d, t).await?;
+                        let delay_secs = cfg.dns_propagation_delay_secs.unwrap_or_else(|| {
+                            crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_PROPAGATION_DELAY_SECS", 0u64, 0, 600)
+                        });
+                        if delay_secs > 0 {
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        }
+                    }
                 }
                 let r = async { s.json(&cu, Some(&json!({}))).await?; s.poll(&au, |v| v["status"] == "valid").await }.await;
                 match kind {
@@ -385,7 +485,7 @@ impl AcmeClient {
         };
         pub async fn sync_all(&self) -> Vec<(String, Result<Cert>)> => {
             let ts = |t: &openssl::asn1::Asn1TimeRef| Asn1Time::from_unix(0).and_then(|e| e.diff(t)).ok().map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
-            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at(a, b, now_unix_secs() as i64));
+            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs() as i64, self.0.renew_before_secs));
             let mut out = Vec::new();
             for d in &self.0.domains {
                 match load_cached_certificate(&self.0.storage_dir, d).filter(fresh) {
@@ -401,6 +501,11 @@ pub(crate) struct AcmeService {
     pub shared: Arc<crate::runtime::Shared>,
     pub config: AcmeConfig,
 }
+#[cfg(test)]
+pub(crate) fn cert_needs_renewal_at(nb: i64, na: i64, now: i64) -> bool {
+    cert_needs_renewal_at_with_window(nb, na, now, None)
+}
+
 #[async_trait::async_trait]
 impl crate::runtime::BackgroundService for AcmeService {
     async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
@@ -438,8 +543,9 @@ impl crate::runtime::BackgroundService for AcmeService {
                 let _ =
                     tokio::task::spawn_blocking(move || sh.refresh_acme_certificates(&s2)).await;
             }
+            let retry_after = Duration::from_secs(st.take_retry_after_secs());
             let wait = if any_err {
-                let w = fail_backoff.min(dur);
+                let w = fail_backoff.min(dur).max(retry_after);
                 fail_backoff = (fail_backoff * 2).min(Duration::from_secs(300));
                 w
             } else {
@@ -649,6 +755,7 @@ mod tests {
                 dns_webhook: None,
                 ca_pem: None,
                 check_interval_secs: 3600,
+                ..Default::default()
             };
             let client = AcmeClient::new(cfg, acme_state.clone()).unwrap();
             let cert = client
@@ -717,5 +824,69 @@ mod tests {
                 .unwrap();
         assert_eq!(crsa.key.rsa().unwrap().size() * 8, 2048);
         assert!(crsa.matches_name("rsa.example.test"));
+    }
+
+    #[test]
+    fn acme_renewal_window_retry_after_and_new_directives() {
+        let now = 1_700_000_000i64;
+        // 90-day cert with 20 days remaining: needs renewal under 30d default, NOT under 10d custom window.
+        let nb = now - 70 * 86_400;
+        let na = now + 20 * 86_400;
+        assert!(cert_needs_renewal_at_with_window(nb, na, now, None));
+        assert!(!cert_needs_renewal_at_with_window(
+            nb,
+            na,
+            now,
+            Some(10 * 86_400)
+        ));
+
+        let st = AcmeState::new();
+        assert_eq!(st.take_retry_after_secs(), 0);
+        st.record_retry_after(120);
+        assert_eq!(st.take_retry_after_secs(), 120);
+        assert_eq!(st.take_retry_after_secs(), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("acme-ca.pem");
+        let bootstrap = build_bootstrap_certificate("ca.acme.test").unwrap();
+        std::fs::write(&ca_path, bootstrap.leaf.to_pem().unwrap()).unwrap();
+        let conf_path = dir.path().join("rgnix.conf");
+        std::fs::write(
+            &conf_path,
+            format!(
+                r#"
+events {{}}
+http {{
+    rgnix_acme_directory https://acme.internal/dir;
+    rgnix_acme_email ops@example.test;
+    rgnix_acme_storage {};
+    rgnix_acme_ca_certificate {};
+    rgnix_acme_check_interval 15m;
+    rgnix_acme_renew_before 14d;
+    rgnix_acme_poll_timeout 180s;
+    rgnix_acme_dns_propagation_delay 20s;
+    rgnix_acme_dns_command_timeout 90s;
+    server {{
+        listen 127.0.0.1:18443 ssl;
+        server_name app.example.test;
+        rgnix_acme on;
+        location / {{ return 200 ok; }}
+    }}
+}}
+"#,
+                dir.path().join("acme-store").display(),
+                ca_path.display()
+            ),
+        )
+        .unwrap();
+        let compiler = crate::script::Compiler::new().unwrap();
+        let snap = crate::config::load(&conf_path, &compiler, 1).unwrap();
+        let acme = snap.acme.as_ref().expect("ACME config parsed");
+        assert!(acme.ca_pem.is_some());
+        assert_eq!(acme.check_interval_secs, 900);
+        assert_eq!(acme.renew_before_secs, Some(14 * 86_400));
+        assert_eq!(acme.poll_timeout_secs, Some(180));
+        assert_eq!(acme.dns_propagation_delay_secs, Some(20));
+        assert_eq!(acme.dns_command_timeout_secs, Some(90));
     }
 }

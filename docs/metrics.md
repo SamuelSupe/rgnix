@@ -117,7 +117,7 @@ Counter 在进程重启时清零，使用 `rate()` 或 `increase()`；Gauge 是�
 
 路由/后端/命名空间历史计数标签共享 2048 个配置身份上限，超出合并为 `_overflow` 并增加溢出计数。路径、查询参数、客户端 IP、请求头值、body、token 和错误字符串均不作为指标标签。配置中的 host/namespace/owner 等仍会出现在对应运维指标中。
 
-当前后端、租户、发布流程指标各最多暴露 2048 个对象，超出数量记录到 `rgnix_metrics_omitted`；证书延续现有 2048 个条目上限；外部门禁受配置的 128 项上限约束。当前状态在每次抓取时读取一个快照，删除的后端和发布对象立即消失。配置更新时，网关也会回收已移除的路由、后端和实验的相关计数器。租户状态可能随旧请求或发布历史保留。不同指标族之间不是事务快照，负载变化时允许微小时间差。
+当前后端、租户、发布流程与证书指标默认跟随 `--max-metric-labels` 上限（亦可通过 `RGNIX_TELEMETRY_RUNTIME_MAX_OBJECTS` 独立覆盖，范围 `128..65536`），超出数量均记录到 `rgnix_metrics_omitted{kind}`（含 `kind="certificates"`）；外部门禁受配置的 128 项上限约束。当前状态在每次抓取时读取一个快照，删除的后端和发布对象立即消失。配置更新时，网关也会回收已移除的路由、后端和实验的相关计数器。租户状态可能随旧请求或发布历史保留。不同指标族之间不是事务快照，负载变化时允许微小时间差。
 
 采集不发起 DNS、健康检查或 Kubernetes API 请求，也不改变路由、端点健康状态或发布阶段。并行抓取使用各自的当前状态样本，避免相互清空 GaugeVec。基数限制控制单个进程内存；Prometheus 长期存储还应配置目标标签、保留周期和采样预算，参见 [Prometheus instrumentation practices](https://prometheus.io/docs/practices/instrumentation/)。
 

@@ -315,7 +315,7 @@ impl Default for ForensicRing {
 }
 impl ForensicRing {
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.clamp(16, 4096);
+        let cap = capacity.clamp(16, 65_536);
         Self {
             capacity: cap,
             events: Mutex::new(VecDeque::with_capacity(cap.min(256))),

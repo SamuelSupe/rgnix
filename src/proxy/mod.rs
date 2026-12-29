@@ -201,8 +201,16 @@ pub fn normalized_path(path: &str) -> anyhow::Result<String> {
     normalized_path_view(path).map(std::borrow::Cow::into_owned)
 }
 
+pub(crate) fn max_uri_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_MAX_URI_BYTES", 8192usize, 1024, 4 * 1024 * 1024)
+    })
+}
+
 pub(crate) fn normalized_path_view(path: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
-    anyhow::ensure!(path.len() <= 8192, "URI exceeds 8 KiB");
+    let limit = max_uri_bytes();
+    anyhow::ensure!(path.len() <= limit, "URI exceeds {limit} bytes");
     let bytes = path.as_bytes();
     if bytes.first() == Some(&b'/') {
         let mut clean = true;

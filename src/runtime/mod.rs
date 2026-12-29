@@ -13,7 +13,9 @@ mod tests;
 pub use budget::{RequestBudget, RequestPermit};
 pub use engine::{Engine, EngineOptions};
 pub use limits::{Limits, Source};
-pub(crate) use limits::{env_parse_clamped, env_parse_opt_clamped, max_admission_concurrency};
+pub(crate) use limits::{
+    env_parse_clamped, env_parse_opt_clamped, max_admission_concurrency, max_concurrent_simulations,
+};
 pub use serve::{check, serve};
 pub use service::{BackgroundService, ShutdownWatch};
 pub use shared::Shared;

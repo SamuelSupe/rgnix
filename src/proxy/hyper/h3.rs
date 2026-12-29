@@ -31,14 +31,41 @@ pub(crate) struct Listener {
 #[derive(Clone, Copy)]
 pub(super) struct ResponseDeadline(pub std::time::Instant);
 
+fn h3_conn_header_concurrency() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_H3_CONN_HEADER_CONCURRENCY", 32usize, 1, 1024)
+    })
+}
+
 impl Listener {
     pub(crate) fn bind(
         shared: Arc<Shared>,
         config: &model::Listener,
         limits: &Limits,
     ) -> Result<Self> {
-        let socket = std::net::UdpSocket::bind(config.address)?;
-        socket.set_nonblocking(true)?;
+        let udp_buf = crate::runtime::env_parse_clamped(
+            "RGNIX_H3_UDP_BUF_BYTES",
+            0usize,
+            0,
+            64 * 1024 * 1024,
+        );
+        let socket = if udp_buf > 0 {
+            let sock = socket2::Socket::new(
+                socket2::Domain::for_address(config.address),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            let _ = sock.set_recv_buffer_size(udp_buf);
+            let _ = sock.set_send_buffer_size(udp_buf);
+            sock.set_nonblocking(true)?;
+            sock.bind(&config.address.into())?;
+            std::net::UdpSocket::from(sock)
+        } else {
+            let socket = std::net::UdpSocket::bind(config.address)?;
+            socket.set_nonblocking(true)?;
+            socket
+        };
         let worker_count = limits.threads.max(1);
         let workers: Vec<Arc<RequestListener>> = (0..worker_count)
             .map(|worker| {
@@ -266,7 +293,7 @@ async fn serve(
         .max(Duration::from_millis(50));
     // Per-connection cap on concurrent header resolutions prevents one malicious QUIC
     // connection from exhausting the global `headers` semaphore and closing innocent peers.
-    let conn_headers = Arc::new(tokio::sync::Semaphore::new(32));
+    let conn_headers = Arc::new(tokio::sync::Semaphore::new(h3_conn_header_concurrency()));
     let mut streams = tokio::task::JoinSet::new();
     let mut draining = false;
     // Enforce idle expiration when no HTTP/3 streams are active so QUIC keep-alive

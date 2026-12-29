@@ -43,7 +43,7 @@ fn control_idle_timeout() -> Duration {
     ))
 }
 
-fn control_request_timeout() -> Duration {
+pub(crate) fn control_request_timeout() -> Duration {
     Duration::from_secs(super::env_parse_clamped(
         "RGNIX_CONTROL_REQUEST_TIMEOUT_SECS",
         DEFAULT_CONTROL_REQUEST_SECS,

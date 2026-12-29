@@ -174,12 +174,12 @@ impl AccessBaselineSpec {
                     && jwt.issuer.len() <= 1024
                     && !jwt.audience.is_empty()
                     && jwt.audience.len() <= 1024
-                    && matches!(jwt.algorithm.as_str(), "RS256" | "ES256"),
+                    && crate::security::jwt::is_supported_algorithm(&jwt.algorithm),
                 "invalid accessBaseline.defaultJwt issuer/audience/algorithm"
             );
         }
         if let Some(ext) = &self.default_external_auth {
-            crate::ingress::policy::auth_service(&ext.service)?;
+            crate::ingress::policy::auth_service_with_scheme(&ext.service)?;
             if let Some(ns) = &ext.namespace {
                 ensure!(
                     crate::tenancy::namespace_name(ns),
@@ -289,7 +289,8 @@ impl CompiledAccessBaseline {
 
         let default_external = if let Some(ext) = &spec.default_external_auth {
             let tns = ext.namespace.as_deref().unwrap_or(policy_ns);
-            let (svc_be, path) = crate::ingress::policy::auth_service(&ext.service)?;
+            let (svc_be, path, use_tls) =
+                crate::ingress::policy::auth_service_with_scheme(&ext.service)?;
             if tns != policy_ns {
                 ensure!(
                     permitted_from_group(
@@ -313,8 +314,9 @@ impl CompiledAccessBaseline {
             );
             let endpoints = backend.endpoints.iter().map(|e| e.address).collect();
             let address = backend.endpoints[0].address;
+            let scheme = if use_tls { "https" } else { "http" };
             let auth = crate::security::External {
-                url: format!("http://{address}{path}"),
+                url: format!("{scheme}://{address}{path}"),
                 endpoints,
                 pool: Some(Arc::new(backend)),
                 timeout: crate::config::duration(&ext.timeout)?,

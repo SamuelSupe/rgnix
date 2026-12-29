@@ -41,12 +41,24 @@ spec:
                 replicas:
                   type: integer
                   minimum: 1
-                  maximum: 100
+                  maximum: 1000
                   description: Desired Deployment replicas. Omitted from SSA Deployment manifests when autoscaling is enabled or externalManaged is true.
                 image:
                   type: string
                   minLength: 1
                   description: Override container image for provisioned data-plane Pods.
+                imagePullPolicy:
+                  type: string
+                  enum: [Always, IfNotPresent, Never]
+                  description: Image pull policy for provisioned data-plane containers.
+                imagePullSecrets:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 253
+                  description: Registry pull secret names attached to provisioned data-plane Pods.
                 serviceAccountName:
                   type: string
                   minLength: 1
@@ -68,6 +80,40 @@ spec:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                   description: Kubernetes PodSecurityContext override.
+                env:
+                  type: array
+                  maxItems: 128
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  description: Extra Kubernetes EnvVar entries merged into the provisioned data-plane container.
+                volumes:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  description: Extra Kubernetes Volume entries attached to provisioned data-plane Pods.
+                volumeMounts:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  description: Extra Kubernetes VolumeMount entries mounted in provisioned data-plane containers.
+                strategy:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: Kubernetes DeploymentStrategy override (defaults to RollingUpdate).
+                minReadySeconds:
+                  type: integer
+                  minimum: 0
+                  maximum: 3600
+                  description: Minimum seconds a newly ready data-plane Pod must be available before rolling next.
+                probes:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: Custom startup/readiness/liveness probe overrides for provisioned data-plane containers.
                 nodeSelector:
                   type: object
                   additionalProperties:
@@ -198,3 +244,24 @@ spec:
                       maxItems: 64
                       items:
                         type: string
+                    listenHost:
+                      type: string
+                      description: Bind host IP for provisioned data-plane listeners (e.g. 0.0.0.0 or ::).
+                    httpContainerPort:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                    httpsContainerPort:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                    extraPortBase:
+                      type: integer
+                      minimum: 1024
+                      maximum: 65535
+                    http3:
+                      type: boolean
+                      description: Emit UDP QUIC container/Service ports and --hyper-http3 for HTTPS listeners.
+                    reportReplicas:
+                      type: boolean
+                      description: Toggle --report-replicas on provisioned data-plane Pods (defaults to operator setting).

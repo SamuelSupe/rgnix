@@ -45,14 +45,14 @@ fn tls_ktls_enabled() -> bool {
     })
 }
 
-fn tls_session_cache_size() -> usize {
+pub(super) fn tls_session_cache_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         crate::runtime::env_parse_clamped("RGNIX_TLS_SESSION_CACHE_SIZE", 4096, 0, 1_048_576)
     })
 }
 
-fn tls_session_tickets() -> usize {
+pub(super) fn tls_session_tickets() -> usize {
     static TICKETS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *TICKETS.get_or_init(|| crate::runtime::env_parse_clamped("RGNIX_TLS_SESSION_TICKETS", 2, 0, 8))
 }
@@ -115,7 +115,10 @@ pub(super) fn acceptor(
 ) -> Result<SslAcceptor> {
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
     apply_common_openssl_opts(&mut builder, &listener.tls_policy, false)?;
-    let allow_resumption = !certificates.hosts.is_empty()
+    let cache_size = tls_session_cache_size();
+    let tickets = tls_session_tickets();
+    let allow_resumption = cache_size > 0
+        && !certificates.hosts.is_empty()
         && certificates
             .hosts
             .iter()
@@ -131,6 +134,11 @@ pub(super) fn acceptor(
         openssl::rand::rand_bytes(&mut acceptor_nonce)?;
         builder.set_session_id_context(&acceptor_nonce)?;
         builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::SERVER);
+        builder.set_session_cache_size(cache_size.min(i32::MAX as usize) as i32);
+        if tickets == 0 {
+            builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
+        }
+        builder.set_num_tickets(tickets)?;
         let ch_certs = certificates.clone();
         let ch_acme = acme.clone();
         builder.set_client_hello_callback(move |ssl, alert| {
@@ -579,9 +587,19 @@ pub(super) fn server_acceptor(
     acme: Option<Arc<crate::acme::AcmeState>>,
 ) -> Result<ServerAcceptor> {
     let mode = tls_backend_mode();
+    if mode == "rustls" && acme.is_some() {
+        anyhow::bail!(
+            "RGNIX_TLS_BACKEND=rustls is incompatible with ACME listeners; use auto or openssl"
+        );
+    }
     if mode != "openssl" && acme.is_none() {
         match try_rustls_server_config(certificates.clone(), listener) {
             Ok(Some(cfg)) => return Ok(ServerAcceptor::Rustls(cfg)),
+            Ok(None) if mode == "rustls" => {
+                anyhow::bail!(
+                    "RGNIX_TLS_BACKEND=rustls cannot serve this listener (mTLS or unsupported PQC group); use auto or openssl"
+                );
+            }
             Ok(None) => {}
             Err(err) if mode == "rustls" => return Err(err),
             Err(err) => {

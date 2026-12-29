@@ -14,9 +14,17 @@ use kube::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
-const API_TIMEOUT: Duration = Duration::from_secs(5);
-const LEASE_RENEWAL: Duration = Duration::from_secs(10);
-const STATUS_CONCURRENCY: usize = 8;
+fn api_timeout() -> Duration {
+    crate::ingress::k8s::k8s_api_timeout()
+}
+
+fn lease_renewal() -> Duration {
+    crate::ingress::k8s::lease_renew_interval()
+}
+
+fn status_concurrency() -> usize {
+    crate::ingress::k8s::status_concurrency()
+}
 
 #[derive(Clone)]
 pub(crate) struct Update {
@@ -190,7 +198,7 @@ async fn refresh_leadership(client: &Client, options: &Options, shared: &Shared)
         &name,
         &options.identity,
         &shared.telemetry,
-        API_TIMEOUT,
+        api_timeout(),
     )
     .await
     .unwrap_or(false)
@@ -302,7 +310,7 @@ async fn publish(
 async fn service_addresses(client: &Client, options: &Options) -> Result<Value> {
     let api = Api::<Service>::namespaced(client.clone(), &options.publish_namespace);
     let service =
-        tokio::time::timeout(API_TIMEOUT, api.get_opt(&options.publish_service)).await??;
+        tokio::time::timeout(api_timeout(), api.get_opt(&options.publish_service)).await??;
     Ok(json!(
         service
             .as_ref()
@@ -319,8 +327,9 @@ async fn reconcile(
     updates: Vec<Update>,
 ) {
     let acquired = refresh_leadership(client, options, shared).await;
+    let renew_period = lease_renewal();
     let mut renew =
-        tokio::time::interval_at(tokio::time::Instant::now() + LEASE_RENEWAL, LEASE_RENEWAL);
+        tokio::time::interval_at(tokio::time::Instant::now() + renew_period, renew_period);
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let route_policies: Arc<Vec<Arc<DynamicObject>>> = Arc::new(
         updates
@@ -351,7 +360,7 @@ async fn reconcile(
                         None
                     };
                     let result = tokio::time::timeout(
-                        API_TIMEOUT,
+                        api_timeout(),
                         publish(client, &update, addresses.as_ref(), options, versions),
                     )
                     .await;
@@ -384,7 +393,7 @@ async fn reconcile(
                 }
             }
         })
-        .buffer_unordered(STATUS_CONCURRENCY);
+        .buffer_unordered(status_concurrency());
     loop {
         tokio::select! {
             biased;
@@ -407,7 +416,7 @@ pub(super) async fn run(
     shared: Arc<Shared>,
     mut shutdown: crate::runtime::ShutdownWatch,
 ) {
-    let mut ticker = tokio::time::interval(LEASE_RENEWAL);
+    let mut ticker = tokio::time::interval(lease_renewal());
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! { _=shutdown.changed()=>break, result=reports.changed()=>if result.is_err(){break;}, _=ticker.tick()=>{} }

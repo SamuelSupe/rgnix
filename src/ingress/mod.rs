@@ -18,6 +18,7 @@ use k8s_openapi::api::{
 use kube::{
     Api, Client, Resource, ResourceExt,
     runtime::{
+        WatchStreamExt,
         reflector::{self, Store},
         watcher,
     },
@@ -127,7 +128,7 @@ where
         if let Some(sel) = label_selector.as_deref() {
             cfg = cfg.labels(sel);
         }
-        let events = watcher(api, cfg);
+        let events = watcher(api, cfg).default_backoff();
         let events = reflector::reflector(writer, events);
         tokio::pin!(events);
         loop {
@@ -153,7 +154,6 @@ where
                         status.healthy(false);
                         telemetry.controller.watch_errors.with_label_values(&[&kind]).inc();
                         log::warn!("Kubernetes watch {kind}: {e}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
                     },
                     None => break,
                 }
@@ -373,10 +373,22 @@ pub async fn run(
             .selected
             .set(resources.ingresses.len() as i64);
         let generation = shared.compiler.generation.load(Ordering::Acquire);
+        let retry_interval = Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_INGRESS_RETRY_SECS",
+            5u64,
+            1,
+            300,
+        ));
+        let poll_interval = Duration::from_millis(crate::runtime::env_parse_clamped(
+            "RGNIX_INGRESS_POLL_MS",
+            1000u64,
+            100,
+            30_000,
+        ));
         if previous_input.as_ref() == Some(&input)
             && compiled_generation == generation
             && ((shared.telemetry.config_degraded.get() == 0 && !shared.publication_failed())
-                || compilation_retry.elapsed() < Duration::from_secs(5))
+                || compilation_retry.elapsed() < retry_interval)
         {
             // Labels and status change resourceVersion without changing the routing
             // input. Keep the rollout writer's optimistic concurrency token current.
@@ -404,7 +416,7 @@ pub async fn run(
                     changed
                 });
             }
-            tokio::select! { _=shutdown.changed()=>return Ok(()), _=changed.changed()=>{}, _=shared.compiler.changed.notified()=>{}, _=tokio::time::sleep(Duration::from_secs(1))=>{} }
+            tokio::select! { _=shutdown.changed()=>return Ok(()), _=changed.changed()=>{}, _=shared.compiler.changed.notified()=>{}, _=tokio::time::sleep(poll_interval)=>{} }
             continue;
         }
         previous_input = Some(input);

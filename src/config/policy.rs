@@ -50,13 +50,20 @@ pub(super) fn apply(
         "gzip_comp_level" | "brotli_comp_level" => {
             one(n)?;
             let level: u32 = n.args[0].parse()?;
-            ensure!((1..=9).contains(&level), "compression level must be 1..9");
             if n.name == "gzip_comp_level" {
+                ensure!(
+                    (1..=9).contains(&level),
+                    "gzip compression level must be 1..9"
+                );
                 s.gzip_level = Some(level);
                 if s.settings.compression.gzip > 0 {
                     s.settings.compression.gzip = level;
                 }
             } else {
+                ensure!(
+                    (1..=11).contains(&level),
+                    "brotli compression level must be 1..11"
+                );
                 s.brotli_level = Some(level);
                 if s.settings.compression.brotli > 0 {
                     s.settings.compression.brotli = level;

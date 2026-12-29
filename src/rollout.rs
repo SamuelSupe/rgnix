@@ -105,7 +105,7 @@ impl Policy {
             ensure!(
                 m.percent <= 100
                     && m.max_body_bytes <= 1024 * 1024
-                    && (1..=10000).contains(&m.timeout_ms),
+                    && (1..=30_000).contains(&m.timeout_ms),
                 "invalid mirror percentage/body/timeout"
             );
         }
@@ -397,13 +397,18 @@ struct Window {
     rolled_back: bool,
     reason: String,
 }
+fn rollout_max_samples() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_ROLLOUT_MAX_SAMPLES", 10_000usize, 100, 1_000_000)
+}
+
 impl Window {
     fn prune(&mut self, now: Instant, rule: &Rollback) {
+        let max_samples = rollout_max_samples();
         while self
             .samples
             .front()
             .is_some_and(|s| now.duration_since(s.0) > Duration::from_secs(rule.window_seconds))
-            || self.samples.len() > 10000
+            || self.samples.len() > max_samples
         {
             let (_, failed, slow) = self.samples.pop_front().unwrap();
             self.totals.count -= 1;

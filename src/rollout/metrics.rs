@@ -30,6 +30,18 @@ impl Rollback {
         Ok(())
     }
 }
+fn metric_gate_fresh_secs() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_FRESH_SECS", 60u64, 5, 3600)
+}
+
+fn metric_gate_poll_secs() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_POLL_SECS", 5u64, 1, 300)
+}
+
+fn metric_gate_concurrency() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_CONCURRENCY", 8usize, 1, 64)
+}
+
 pub struct Observation {
     pub digest: String,
     pub passed: Option<bool>,
@@ -37,7 +49,7 @@ pub struct Observation {
 }
 impl Observation {
     pub fn fresh(&self, digest: &str) -> bool {
-        self.digest == digest && self.checked.elapsed().as_secs() <= 60
+        self.digest == digest && self.checked.elapsed().as_secs() <= metric_gate_fresh_secs()
     }
     pub fn passed(&self, digest: &str) -> bool {
         self.fresh(digest) && self.passed == Some(true)
@@ -95,7 +107,7 @@ impl super::State {
                     .or_insert((result.checked, result.checked, 1));
             if result.checked > entry.1 {
                 // A gap in provider observations cannot count as continuous failure.
-                if result.checked.duration_since(entry.1).as_secs() > 60 {
+                if result.checked.duration_since(entry.1).as_secs() > metric_gate_fresh_secs() {
                     *entry = (result.checked, result.checked, 1);
                 } else {
                     entry.1 = result.checked;
@@ -668,11 +680,12 @@ pub fn diagnostic<'a>(
         .metric_results
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let fresh_secs = metric_gate_fresh_secs();
     serde_json::json!(names.into_iter().map(|name| {
         let result = results.get(name).filter(|r| r.digest == controls.digest);
         let age = result.map(|r| r.checked.elapsed().as_secs());
         let passed = result.is_some_and(|r| r.passed(&controls.digest));
-        (name, serde_json::json!({"passed":passed,"available":result.is_some_and(|r|r.passed.is_some()),"checked_seconds_ago":age,"fresh":age.is_some_and(|age|age<=60)}))
+        (name, serde_json::json!({"passed":passed,"available":result.is_some_and(|r|r.passed.is_some()),"checked_seconds_ago":age,"fresh":age.is_some_and(|age|age<=fresh_secs)}))
     }).collect::<BTreeMap<_, _>>())
 }
 impl Poller {
@@ -688,7 +701,7 @@ impl Poller {
                 (name, passed, Instant::now())
             }
         }))
-        .buffer_unordered(8);
+        .buffer_unordered(metric_gate_concurrency());
         let mut batch = Vec::new();
         loop {
             let result =
@@ -755,7 +768,8 @@ impl Poller {
 #[async_trait::async_trait]
 impl crate::runtime::BackgroundService for Poller {
     async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut tick =
+            tokio::time::interval(std::time::Duration::from_secs(metric_gate_poll_secs()));
         loop {
             tokio::select! { _=shutdown.changed()=>break, _=tick.tick()=>{} }
             if !self.poll_once(&mut shutdown).await {

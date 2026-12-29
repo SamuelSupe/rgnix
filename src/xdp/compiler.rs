@@ -473,11 +473,18 @@ pub fn compile_with_config(
     let output = directory.path().join("policy.o");
     let errors = directory.path().join("errors");
     std::fs::write(&input, code)?;
+    let bpf_cpu = std::env::var("RGNIX_XDP_BPF_CPU")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| matches!(s.as_str(), "v1" | "v2" | "v3" | "v4" | "probe"))
+        .unwrap_or_else(|| "v3".to_owned());
+    let compile_timeout_secs =
+        crate::runtime::env_parse_clamped("RGNIX_XDP_COMPILE_TIMEOUT_SECS", 30u64, 5, 600);
     let mut cmd = std::process::Command::new(clang);
     cmd.args([
         "-target",
         "bpfel",
-        "-mcpu=v3",
+        &format!("-mcpu={bpf_cpu}"),
         "-O2",
         "-g",
         "-fdebug-compilation-dir=.",
@@ -496,7 +503,7 @@ pub fn compile_with_config(
         .stderr(std::fs::File::create(&errors)?)
         .spawn()
         .context("start Clang with eBPF support; install clang or use a precompiled .o")?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(compile_timeout_secs);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -504,7 +511,7 @@ pub fn compile_with_config(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("XDP Clang compilation exceeded 30 seconds");
+            bail!("XDP Clang compilation exceeded {compile_timeout_secs} seconds");
         }
         std::thread::sleep(Duration::from_millis(20));
     };

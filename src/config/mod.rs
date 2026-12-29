@@ -189,6 +189,12 @@ pub(crate) const SUPPORTED_DIRECTIVES: &[&str] = &[
     "rgnix_acme_dns_command",
     "rgnix_acme_dns_webhook",
     "rgnix_acme_domains",
+    "rgnix_acme_ca_certificate",
+    "rgnix_acme_check_interval",
+    "rgnix_acme_renew_before",
+    "rgnix_acme_poll_timeout",
+    "rgnix_acme_dns_propagation_delay",
+    "rgnix_acme_dns_command_timeout",
 ];
 
 pub(super) fn read_asset_bytes(
@@ -932,9 +938,15 @@ fn apply(
                     matches!(n.args.len(), 2 | 3),
                     "rewrite expects PATTERN REPLACEMENT [last|break|redirect|permanent]"
                 );
+                let max_rewrites = crate::runtime::env_parse_clamped(
+                    "RGNIX_CONFIG_MAX_REWRITES",
+                    16usize,
+                    1,
+                    1024,
+                );
                 ensure!(
-                    s.settings.rewrites.len() < 16,
-                    "at most 16 rewrite rules are allowed per block"
+                    s.settings.rewrites.len() < max_rewrites,
+                    "at most {max_rewrites} rewrite rules are allowed per block"
                 );
                 let regex = crate::regex_util::BoundedRegex::compile(&n.args[0], false)?;
                 let replacement = n.args[1].clone();
@@ -1195,7 +1207,13 @@ fn apply(
             | "rgnix_acme_key_type"
             | "rgnix_acme_dns_command"
             | "rgnix_acme_dns_webhook"
-            | "rgnix_acme_domains" => {
+            | "rgnix_acme_domains"
+            | "rgnix_acme_ca_certificate"
+            | "rgnix_acme_check_interval"
+            | "rgnix_acme_renew_before"
+            | "rgnix_acme_poll_timeout"
+            | "rgnix_acme_dns_propagation_delay"
+            | "rgnix_acme_dns_command_timeout" => {
                 ensure!(context == "http", "{} belongs in http", n.name);
                 let acme = s.acme.get_or_insert_with(crate::acme::AcmeConfig::default);
                 if n.name == "rgnix_acme_domains" {
@@ -1221,6 +1239,50 @@ fn apply(
                         }
                         "rgnix_acme_dns_command" => {
                             acme.dns_command = Some(resolve_asset_path(assets, base, &n.args[0]))
+                        }
+                        "rgnix_acme_ca_certificate" => {
+                            let path = resolve_asset_path(assets, base, &n.args[0]);
+                            acme.ca_pem = Some(read_asset_string(assets, &path)?);
+                        }
+                        "rgnix_acme_check_interval" => {
+                            let secs = duration(&n.args[0])?.as_secs();
+                            ensure!(
+                                (30..=7 * 86_400).contains(&secs),
+                                "rgnix_acme_check_interval must be 30s..7d"
+                            );
+                            acme.check_interval_secs = secs;
+                        }
+                        "rgnix_acme_renew_before" => {
+                            let secs = duration(&n.args[0])?.as_secs();
+                            ensure!(
+                                (60..=180 * 86_400).contains(&secs),
+                                "rgnix_acme_renew_before must be 1m..180d"
+                            );
+                            acme.renew_before_secs = Some(secs);
+                        }
+                        "rgnix_acme_poll_timeout" => {
+                            let secs = duration(&n.args[0])?.as_secs();
+                            ensure!(
+                                (5..=1800).contains(&secs),
+                                "rgnix_acme_poll_timeout must be 5s..30m"
+                            );
+                            acme.poll_timeout_secs = Some(secs);
+                        }
+                        "rgnix_acme_dns_propagation_delay" => {
+                            let secs = duration(&n.args[0])?.as_secs();
+                            ensure!(
+                                secs <= 600,
+                                "rgnix_acme_dns_propagation_delay must be <= 10m"
+                            );
+                            acme.dns_propagation_delay_secs = Some(secs);
+                        }
+                        "rgnix_acme_dns_command_timeout" => {
+                            let secs = duration(&n.args[0])?.as_secs();
+                            ensure!(
+                                (5..=600).contains(&secs),
+                                "rgnix_acme_dns_command_timeout must be 5s..10m"
+                            );
+                            acme.dns_command_timeout_secs = Some(secs);
                         }
                         _ => acme.dns_webhook = Some(n.args[0].clone()),
                     }

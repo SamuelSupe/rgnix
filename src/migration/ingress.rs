@@ -87,13 +87,23 @@ fns! {
     };
     fn take_or[T: Default + Clone](x: &mut T, take: bool) -> T => if take { std::mem::take(x) } else { x.clone() };
     pub(crate) fn parse_auth_url(raw: St, ingress_ns: St) -> Result<S> => {
+        let cluster_domain = crate::traffic::k8s_cluster_domain();
+        parse_auth_url_with_domain(raw, ingress_ns, &cluster_domain)
+    };
+    pub(crate) fn parse_auth_url_with_domain(raw: St, ingress_ns: St, cluster_domain: St) -> Result<S> => {
         let s = raw.trim();
         req(!s.is_empty() && clean(raw) && !s.bytes().any(|b| b.is_ascii_whitespace()), "auth-url")?;
         let u = url::Url::parse(s).context("auth-url")?;
         req(matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none(), "auth-url")?;
         let url::Host::Domain(d) = u.host().context("no host")? else { bail!("IP forbidden") };
         let ps: Vec<_> = d.strip_suffix('.').unwrap_or(d).split('.').collect();
-        let same = match ps.as_slice() { [_] => true, [_, ns] | [_, ns, "svc"] | [_, ns, "svc", "cluster", "local"] => *ns == ingress_ns, _ => false };
+        let domain_labels: Vec<&str> = cluster_domain.trim().trim_matches('.').split('.').filter(|x| !x.is_empty()).collect();
+        let same = match ps.as_slice() {
+            [_] => true,
+            [_, ns] | [_, ns, "svc"] => *ns == ingress_ns,
+            [_, ns, "svc", rest @ ..] if !domain_labels.is_empty() && rest == domain_labels.as_slice() => *ns == ingress_ns,
+            _ => false,
+        };
         req(same && tenancy::namespace_name(ps[0]), "cross-ns")?;
         let port = u.port_or_known_default().filter(|&p| p > 0).context("port")?;
         let p = if u.path().is_empty() { "/" } else { u.path() };
@@ -390,6 +400,8 @@ struct Migrator<'a> {
     dns: St<'a>,
     gw: St<'a>,
     crd: bool,
+    http_port: u16,
+    https_port: u16,
     f: Vec<Finding>,
     ls: BTreeMap<S, BTreeMap<S, Value>>,
     sp_n: usize,
@@ -534,14 +546,16 @@ impl<'a> Migrator<'a> {
         };
         fn collect_tls(&mut self, ing: &K8sObj, ns: St) -> Result<()> => {
             let m = self.ls.entry(ns.into()).or_default();
-            m.entry("http".into()).or_insert_with(|| json!({"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "Same"}}}));
+            let http_port = if self.http_port == 0 { 80 } else { self.http_port };
+            let https_port = if self.https_port == 0 { 443 } else { self.https_port };
+            m.entry("http".into()).or_insert_with(|| json!({"name": "http", "protocol": "HTTP", "port": http_port, "allowedRoutes": {"namespaces": {"from": "Same"}}}));
             for tls in &ing.spec.tls {
                 let sec = tls.secret_name.as_deref().filter(|s| !s.is_empty()).context("TLS secret")?;
                 req(!tls.hosts.is_empty(), "TLS hosts")?;
                 for host in &tls.hosts {
                     let nh = norm_host(host); req(!nh.starts_with("*."), "wildcard TLS")?;
                     let ln = format!("tls-{}", short_digest(&nh));
-                    let l = json!({"name": ln, "hostname": nh, "protocol": "HTTPS", "port": 443, "tls": {"mode": "Terminate", "certificateRefs": [{"name": sec}]}, "allowedRoutes": {"namespaces": {"from": "Same"}}});
+                    let l = json!({"name": ln, "hostname": nh, "protocol": "HTTPS", "port": https_port, "tls": {"mode": "Terminate", "certificateRefs": [{"name": sec}]}, "allowedRoutes": {"namespaces": {"from": "Same"}}});
                     req(m.get(&ln).is_none_or(|p| *p == l), "TLS conflict")?; m.insert(ln, l);
                 }
             }
@@ -645,48 +659,117 @@ impl<'a> Migrator<'a> {
     }
 }
 
-fns! {
-    pub(super) fn convert(p: &Path, o: Option<&Path>, c: St, g: St, d: St, crd: bool) -> Result<Value> => {
-        req(tenancy::dns_subdomain_name(c) && tenancy::dns_subdomain_name(g) && tenancy::namespace_name(d), "invalid ids")?;
-        let objs = load_objects(&read_bounded(p, 4 * 1024 * 1024)?)?;
-        req(objs.len() <= MAX_OBJS, "input exceeds 4096 objects")?;
-        let ings: Vec<&K8sObj> = objs.iter().filter(|x| x.kind == "Ingress").collect();
-        req(!ings.is_empty(), "no Ingress resources")?;
-        let mut m = Migrator { dns: d, gw: g, crd, ..Default::default() };
-        for obj in objs.iter().filter(|x| !x.metadata.name.is_empty()) {
-            let (ns, nm) = (obj.ns(d), obj.metadata.name.as_str());
-            if obj.kind == "Service" { m.svcs.entry((ns, nm)).or_default().extend(obj.spec.ports.iter().filter(|x| !x.name.is_empty()).map(|x| (x.name.as_str(), x.port))); }
-            else if obj.kind == "ConfigMap" { m.cms.insert((ns, nm), &obj.data); }
-        }
-        let mut items = Vec::with_capacity(ings.len() * 2 + 4);
-        items.push(Out::Raw(json!({"apiVersion": GW, "kind": "GatewayClass", "metadata": {"name": c}, "spec": {"controllerName": gateway::CONTROLLER}})));
-        let merged = m.collect_canaries(&ings);
-        let (mut defs, mut hostless, mut claims) = (HashMap::<St, usize>::new(), HashSet::new(), HashSet::with_capacity(ings.len()));
-        for (idx, ing) in ings.iter().enumerate() {
-            if merged.contains(&idx) { continue; }
-            let (n0, ns) = (&ing.metadata.name, ing.ns(d));
-            let (nm, rx) = (if n0.is_empty() { "ingress" } else { n0 }, ing.rx());
-            let id = Id::from(format!("{ns}/{nm}"));
-            if ing.spec.default_backend.is_some() { *defs.entry(ns).or_default() += 1; }
-            ing.paths(|h, p| {
-                hostless.extend(h.is_empty().then_some(ns));
-                m.ni(!claims.insert(p.key(ns, h, rx)), "blocker", &id, "Conflicting routes");
-            });
-            match m.convert_one(ing, ns, nm, &id) { Ok(r) => items.extend(r), Err(e) => m.n("blocker", &id, format!("{e:#}")) }
-        }
-        for (ns, n) in defs { m.ni(n > 1 || hostless.contains(ns), "blocker", &Id::from(ns), "Overlapping defaultBackend"); }
-        for (ns, lm) in m.ls {
-            let ls: Vec<Value> = lm.into_values().collect();
-            items.push(Out::Raw(json!({"apiVersion": GW, "kind": "Gateway", "metadata": {"name": g, "namespace": ns}, "spec": {"gatewayClassName": c, "listeners": ls}})));
-        }
-        let ok = !m.f.iter().any(|x| x.0 == "blocker");
-        if ok && let Some(dst) = o {
-            let doc = jobj!(A: "apiVersion" => "v1", B: "kind" => "List", C: "items" => &items);
-            super::write_new(dst, serde_yaml_ng::to_string(&doc)?.as_bytes())?;
-        }
-        let out = ok.then_some(o).flatten();
-        Ok(json!({"kind": "ingress-to-gateway", "compatible": ok, "ingresses": ings.len(), "resources": items.len(), "security_policies": m.sp_n, "findings": m.f, "output": out, "scope": "Candidate manifests only; existing Services, Secrets and ConfigMaps remain dependencies. Deploy one bound rgnix Gateway or rgnix operator for generated Gateways; verify traffic before cutover."}))
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn convert(p: &Path, o: Option<&Path>, c: St, g: St, d: St, crd: bool) -> Result<Value> {
+    convert_with_ports(p, o, c, g, d, crd, 80, 443)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_with_ports(
+    p: &Path,
+    o: Option<&Path>,
+    c: St,
+    g: St,
+    d: St,
+    crd: bool,
+    http_port: u16,
+    https_port: u16,
+) -> Result<Value> {
+    req(
+        tenancy::dns_subdomain_name(c)
+            && tenancy::dns_subdomain_name(g)
+            && tenancy::namespace_name(d),
+        "invalid ids",
+    )?;
+    req(
+        http_port > 0 && https_port > 0,
+        "invalid Gateway listener port",
+    )?;
+    let max_input = crate::runtime::env_parse_clamped(
+        "RGNIX_MIGRATE_MAX_INPUT_BYTES",
+        4 * 1024 * 1024usize,
+        256 * 1024,
+        64 * 1024 * 1024,
+    );
+    let objs = load_objects(&read_bounded(p, max_input)?)?;
+    req(objs.len() <= MAX_OBJS, "input exceeds 4096 objects")?;
+    let ings: Vec<&K8sObj> = objs.iter().filter(|x| x.kind == "Ingress").collect();
+    req(!ings.is_empty(), "no Ingress resources")?;
+    let mut m = Migrator {
+        dns: d,
+        gw: g,
+        crd,
+        http_port,
+        https_port,
+        ..Default::default()
     };
+    for obj in objs.iter().filter(|x| !x.metadata.name.is_empty()) {
+        let (ns, nm) = (obj.ns(d), obj.metadata.name.as_str());
+        if obj.kind == "Service" {
+            m.svcs.entry((ns, nm)).or_default().extend(
+                obj.spec
+                    .ports
+                    .iter()
+                    .filter(|x| !x.name.is_empty())
+                    .map(|x| (x.name.as_str(), x.port)),
+            );
+        } else if obj.kind == "ConfigMap" {
+            m.cms.insert((ns, nm), &obj.data);
+        }
+    }
+    let mut items = Vec::with_capacity(ings.len() * 2 + 4);
+    items.push(Out::Raw(json!({"apiVersion": GW, "kind": "GatewayClass", "metadata": {"name": c}, "spec": {"controllerName": gateway::CONTROLLER}})));
+    let merged = m.collect_canaries(&ings);
+    let (mut defs, mut hostless, mut claims) = (
+        HashMap::<St, usize>::new(),
+        HashSet::new(),
+        HashSet::with_capacity(ings.len()),
+    );
+    for (idx, ing) in ings.iter().enumerate() {
+        if merged.contains(&idx) {
+            continue;
+        }
+        let (n0, ns) = (&ing.metadata.name, ing.ns(d));
+        let (nm, rx) = (if n0.is_empty() { "ingress" } else { n0 }, ing.rx());
+        let id = Id::from(format!("{ns}/{nm}"));
+        if ing.spec.default_backend.is_some() {
+            *defs.entry(ns).or_default() += 1;
+        }
+        ing.paths(|h, p| {
+            hostless.extend(h.is_empty().then_some(ns));
+            m.ni(
+                !claims.insert(p.key(ns, h, rx)),
+                "blocker",
+                &id,
+                "Conflicting routes",
+            );
+        });
+        match m.convert_one(ing, ns, nm, &id) {
+            Ok(r) => items.extend(r),
+            Err(e) => m.n("blocker", &id, format!("{e:#}")),
+        }
+    }
+    for (ns, n) in defs {
+        m.ni(
+            n > 1 || hostless.contains(ns),
+            "blocker",
+            &Id::from(ns),
+            "Overlapping defaultBackend",
+        );
+    }
+    for (ns, lm) in m.ls {
+        let ls: Vec<Value> = lm.into_values().collect();
+        items.push(Out::Raw(json!({"apiVersion": GW, "kind": "Gateway", "metadata": {"name": g, "namespace": ns}, "spec": {"gatewayClassName": c, "listeners": ls}})));
+    }
+    let ok = !m.f.iter().any(|x| x.0 == "blocker");
+    if ok && let Some(dst) = o {
+        let doc = jobj!(A: "apiVersion" => "v1", B: "kind" => "List", C: "items" => &items);
+        super::write_new(dst, serde_yaml_ng::to_string(&doc)?.as_bytes())?;
+    }
+    let out = ok.then_some(o).flatten();
+    Ok(
+        json!({"kind": "ingress-to-gateway", "compatible": ok, "ingresses": ings.len(), "resources": items.len(), "security_policies": m.sp_n, "findings": m.f, "output": out, "scope": "Candidate manifests only; existing Services, Secrets and ConfigMaps remain dependencies. Deploy one bound rgnix Gateway or rgnix operator for generated Gateways; verify traffic before cutover."}),
+    )
 }
 
 #[cfg(test)]
@@ -900,5 +983,78 @@ spec:
         assert_eq!(sp["apiVersion"], "rgnix.io/v1beta1");
         assert_eq!(sp["spec"]["mode"], "enforce");
         assert_eq!(sp["spec"]["waf"]["customRules"][0]["id"], "modsec-2001");
+    }
+
+    #[test]
+    fn ingress_migration_supports_custom_listener_ports_and_custom_cluster_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("custom.yaml");
+        let dst = dir.path().join("out.yaml");
+        std::fs::write(
+            &src,
+            r#"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: custom-ports
+  namespace: prod
+spec:
+  tls:
+    - hosts: [app.example.com]
+      secretName: app-tls
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 8080
+"#,
+        )
+        .unwrap();
+        let rep = convert_with_ports(
+            &src,
+            Some(&dst),
+            "rgnix",
+            "edge",
+            "default",
+            true,
+            8080,
+            8443,
+        )
+        .unwrap();
+        assert_eq!(rep["compatible"], true);
+        let list: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(&dst).unwrap()).unwrap();
+        let gw = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "Gateway")
+            .unwrap();
+        let ports: Vec<u64> = gw["spec"]["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["port"].as_u64().unwrap())
+            .collect();
+        assert!(
+            ports.contains(&8080) && ports.contains(&8443),
+            "ports: {ports:?}"
+        );
+
+        // Verify auth URL parsing recognizes arbitrary cluster domains (not just cluster.local).
+        assert_eq!(
+            parse_auth_url_with_domain(
+                "http://auth-svc.prod.svc.corp.internal:8080/check",
+                "prod",
+                "corp.internal",
+            )
+            .unwrap(),
+            "auth-svc:8080/check"
+        );
     }
 }

@@ -34,7 +34,17 @@ static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
 
 const CANCEL_FLAG: u64 = 1u64 << 63;
 const SUBMIT_BATCH: usize = 32;
-const MAX_DRAIN_WAIT: Duration = Duration::from_millis(500);
+fn max_drain_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        Duration::from_millis(crate::runtime::env_parse_clamped(
+            "RGNIX_IO_URING_DRAIN_WAIT_MS",
+            500u64,
+            50,
+            30_000,
+        ))
+    })
+}
 pub(crate) const BUF_GROUP_ID: u16 = 0;
 pub(crate) const BUF_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_CONN_RX_BUFFERS: usize = 4;
@@ -228,7 +238,7 @@ impl WorkerRing {
                 core.discard_events(evs, &mut post);
             }
             let mut errs = 0u32;
-            let deadline = Instant::now() + MAX_DRAIN_WAIT;
+            let deadline = Instant::now() + max_drain_wait();
             loop {
                 let fatal = core.flush_and_reap(&self.metrics, &mut post);
                 if core.total_inflight() == 0 || fatal {

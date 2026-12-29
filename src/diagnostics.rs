@@ -226,10 +226,12 @@ impl Handler for Admin {
             ) {
                 log::error!("admin audit: {e}");
             }
-            if body.len() > 8 * 1024 * 1024 {
+            let max_resp = admin_max_response_bytes();
+            if body.len() > max_resp {
                 (
                     413,
-                    b"{\"error\":\"diagnostic response exceeds 8 MiB\"}".to_vec(),
+                    format!("{{\"error\":\"diagnostic response exceeds {max_resp} bytes\"}}")
+                        .into_bytes(),
                     "application/json",
                 )
             } else {
@@ -557,7 +559,12 @@ fn route(route: &crate::model::Route) -> Value {
             }
         }
     }
-    json!({"id":route.id,"match":route.matcher,"action":route.action,"settings":settings,"script":route.script.as_ref().map(|s|&s.digest),"allowed_backends":route.allowed_backends,"tenant":route.tenant.as_ref().map(|t|t.diagnostic()),"traffic":route.rollout.as_ref().map(|r|r.diagnostic())})
+    let fuel_limit = route
+        .plugin_config
+        .as_ref()
+        .and_then(|c| c.fuel)
+        .unwrap_or(crate::script::FUEL);
+    json!({"id":route.id,"match":route.matcher,"action":route.action,"settings":settings,"script":route.script.as_ref().map(|s|&s.digest),"fuel_limit":fuel_limit,"allowed_backends":route.allowed_backends,"tenant":route.tenant.as_ref().map(|t|t.diagnostic()),"traffic":route.rollout.as_ref().map(|r|r.diagnostic())})
 }
 fn routes(snapshot: &RuntimeSnapshot) -> Value {
     json!(snapshot.hosts.iter().map(|h|json!({"listener":h.listener,"names":h.names,"default":h.default,"source":if snapshot.gateway.is_some() {"gateway"} else if h.ingress {"ingress"} else {"file"},"routes":h.routes.iter().map(|r|route(r)).collect::<Vec<_>>()})).collect::<Vec<_>>())
@@ -726,24 +733,62 @@ pub fn explain(
     )
 }
 
+fn admin_max_response_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
+        8 * 1024 * 1024usize,
+        256 * 1024,
+        128 * 1024 * 1024,
+    )
+}
+
+fn admin_max_request_bytes(path: &str) -> usize {
+    if path.starts_with("/validate") || path.contains("admission") {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_ADMISSION_MAX_BODY_BYTES",
+            4 * 1024 * 1024usize,
+            256 * 1024,
+            32 * 1024 * 1024,
+        )
+    } else {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_ADMIN_MAX_REQUEST_BYTES",
+            1024 * 1024usize,
+            64 * 1024,
+            32 * 1024 * 1024,
+        )
+    }
+}
+
+fn admin_body_read_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_ADMIN_BODY_READ_TIMEOUT_SECS",
+        5u64,
+        1,
+        300,
+    ))
+}
+
 pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
     session: &mut ServerSession,
 ) -> std::result::Result<T, (u16, Value)> {
     if session.req_header().method != http::Method::POST {
         return Err((405, json!({"error":"POST required"})));
     }
-    let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let max_bytes = admin_max_request_bytes(session.req_header().uri.path());
+    let timeout = admin_body_read_timeout();
+    let bytes = tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
         loop {
             match session.read_request_body().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= 1024 * 1024 => {
+                Ok(Some(chunk)) if bytes.len() + chunk.len() <= max_bytes => {
                     bytes.extend_from_slice(&chunk)
                 }
                 Ok(None) => return Ok(bytes),
                 _ => {
                     return Err((
                         413,
-                        json!({"error":"request body unavailable or exceeds 1 MiB"}),
+                        json!({"error": format!("request body unavailable or exceeds {max_bytes} bytes")}),
                     ));
                 }
             }

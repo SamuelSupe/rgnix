@@ -92,12 +92,13 @@ pub(super) fn apply_spec_fields(
                 "JWT issuer and audience must be 1..=1024 bytes"
             );
             ensure!(
-                matches!(jwt.algorithm.as_str(), "RS256" | "ES256"),
-                "JWT algorithm must be RS256 or ES256"
+                crate::security::jwt::is_supported_algorithm(&jwt.algorithm),
+                "unsupported JWT algorithm {} (expected RS256/RS384/RS512/PS256/PS384/PS512/ES256/ES384/EdDSA)",
+                jwt.algorithm
             );
         }
         if let Some(auth) = &sec.external_auth {
-            crate::ingress::policy::auth_service(&auth.service)?;
+            crate::ingress::policy::auth_service_with_scheme(&auth.service)?;
             let timeout = crate::config::duration(&auth.timeout)?;
             ensure!(
                 !timeout.is_zero() && timeout <= Duration::from_secs(30),
@@ -211,12 +212,34 @@ pub(super) fn apply_spec_fields(
             upstream.max_inflight = mi;
         }
         if let Some(hp) = &up.health_path {
+            let interval = up
+                .health_interval
+                .as_deref()
+                .map(crate::config::duration)
+                .transpose()?
+                .unwrap_or(Duration::from_secs(10));
+            let timeout = up
+                .health_timeout
+                .as_deref()
+                .map(crate::config::duration)
+                .transpose()?
+                .unwrap_or(Duration::from_secs(1));
+            let status = up.health_status.unwrap_or(200);
+            ensure!(
+                (100..=599).contains(&status),
+                "upstream.healthStatus must be 100..=599"
+            );
             upstream.health = Some(backend::HealthCheck {
                 path: hp.clone(),
-                interval: Duration::from_secs(10),
-                timeout: Duration::from_secs(1),
-                status: 200,
+                interval,
+                timeout,
+                status,
             });
+        } else if up.health_interval.is_some()
+            || up.health_timeout.is_some()
+            || up.health_status.is_some()
+        {
+            bail!("upstream healthInterval/healthTimeout/healthStatus require healthPath");
         }
         if let Some(proto) = &up.protocol {
             settings.upstream.protocol = crate::upstream::Protocol::parse(proto)?;
@@ -425,6 +448,18 @@ pub(super) fn apply_spec_fields(
                 "br" => settings.compression.brotli = 4,
                 other => bail!("compression expects gzip or br (got {other})"),
             }
+        }
+    }
+    if let Some(level) = spec.gzip_level {
+        ensure!((1..=9).contains(&level), "gzipLevel must be 1..=9");
+        if settings.compression.gzip > 0 {
+            settings.compression.gzip = level;
+        }
+    }
+    if let Some(level) = spec.brotli_level {
+        ensure!((1..=11).contains(&level), "brotliLevel must be 1..=11");
+        if settings.compression.brotli > 0 {
+            settings.compression.brotli = level;
         }
     }
 

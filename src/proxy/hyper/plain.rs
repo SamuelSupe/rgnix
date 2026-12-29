@@ -664,7 +664,7 @@ fn try_cache_hit(
     let orig_uri = request.uri().path_and_query().map_or("/", |p| p.as_str());
     let orig_uri = crate::proxy::canonicalize_raw_uri(orig_uri);
     let orig_uri = orig_uri.as_ref();
-    if orig_uri.len() > crate::cache::MAX_CACHE_KEY_LEN {
+    if orig_uri.len() > crate::cache::max_cache_key_len() {
         return None;
     }
     let now_ms = super::io::coarse_unix_millis();
@@ -737,7 +737,7 @@ fn try_cache_hit(
                 Some(ns) => format!("tenant\0{ns}\0{raw}"),
                 None => raw,
             };
-            if key.is_empty() || key.len() > crate::cache::MAX_CACHE_KEY_LEN {
+            if key.is_empty() || key.len() > crate::cache::max_cache_key_len() {
                 return Err(None);
             }
             let d: Box<str> = crate::cache::digest(&key).into_boxed_str();
@@ -1632,6 +1632,7 @@ impl PlainScriptHeaderOps {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PlainScriptOutcome<'a> {
     Pass {
         rewritten_path: Option<String>,

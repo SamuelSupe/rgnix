@@ -113,8 +113,9 @@ pub fn run(options: Options) -> Result<()> {
         false,
     )?;
     let loaded = Loaded::configured(initial, Some(&pins.path))?;
+    let xdp_workers = crate::runtime::env_parse_clamped("RGNIX_XDP_WORKER_THREADS", 2usize, 1, 32);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(xdp_workers)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -146,7 +147,12 @@ pub fn run(options: Options) -> Result<()> {
                 }
             })
         });
-        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let tick_ms = crate::runtime::env_parse_clamped("RGNIX_XDP_TICK_MS", 200u64, 50, 5000);
+        let rate_scan_secs =
+            crate::runtime::env_parse_clamped("RGNIX_XDP_RATE_SCAN_SECS", 30u64, 5, 600);
+        let prune_every = (5000u64 / tick_ms).max(1);
+        let rate_scan_every = ((rate_scan_secs * 1000) / tick_ms).max(1);
+        let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0u64;
         let scan_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -167,8 +173,8 @@ pub fn run(options: Options) -> Result<()> {
                 _ = tick.tick() => {
                     attachment.check()?;
                     ticks += 1;
-                    let do_prune = ticks.is_multiple_of(25);
-                    let do_rate_entries = ticks.is_multiple_of(150);
+                    let do_prune = ticks.is_multiple_of(prune_every);
+                    let do_rate_entries = ticks.is_multiple_of(rate_scan_every);
                     if do_prune || do_rate_entries {
                         // Offload large BPF map scans (up to 65k/131k entries) onto the
                         // blocking pool so the 2-thread Tokio runtime stays responsive for

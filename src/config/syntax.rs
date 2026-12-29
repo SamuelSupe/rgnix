@@ -2,8 +2,17 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_INCLUDED_FILES: usize = 256;
+const DEFAULT_MAX_INCLUDED_FILES: usize = 256;
 const MAX_DIRECTIVES: usize = 100_000;
+
+fn max_included_files() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_CONFIG_MAX_INCLUDES",
+        DEFAULT_MAX_INCLUDED_FILES,
+        16,
+        16_384,
+    )
+}
 
 #[derive(Default)]
 struct LoadBudget {
@@ -46,11 +55,12 @@ fn load_inner(
         bail!("{}: include cycle or depth exceeds 32", path.display());
     }
     budget.files += 1;
-    if budget.files > MAX_INCLUDED_FILES {
+    let max_includes = max_included_files();
+    if budget.files > max_includes {
         bail!(
             "{}: included file count exceeds {}",
             path.display(),
-            MAX_INCLUDED_FILES
+            max_includes
         );
     }
     stack.push(path.clone());

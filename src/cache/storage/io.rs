@@ -1,6 +1,6 @@
 use super::{
     FillToken, Metadata, Zone,
-    codec::{META_LIMIT, SUFFIX},
+    codec::{SUFFIX, meta_limit},
     index::{Entry, EntryAccess, Index},
     now,
 };
@@ -17,8 +17,29 @@ use std::{
 #[cfg(not(unix))]
 use tokio::io::{AsyncWriteExt, BufWriter};
 
-const RAM_ENTRY_LIMIT: usize = 64 * 1024;
-const RAM_ZONE_LIMIT: u64 = 32 * 1024 * 1024;
+fn ram_entry_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_CACHE_RAM_ENTRY_MAX_BYTES",
+            64 * 1024usize,
+            0,
+            16 * 1024 * 1024,
+        )
+    })
+}
+
+fn ram_zone_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_CACHE_RAM_ZONE_MAX_BYTES",
+            32 * 1024 * 1024u64,
+            0,
+            4 * 1024 * 1024 * 1024,
+        )
+    })
+}
 
 pub(super) fn unlink_paths(paths: Vec<PathBuf>) {
     for path in paths {
@@ -153,14 +174,12 @@ impl Zone {
         lock: Option<tokio::sync::OwnedMutexGuard<()>>,
         fill: Option<FillToken>,
     ) -> Result<Writer> {
+        let meta_lim = meta_limit();
         let meta_serialized_len = serde_json::to_vec(&metadata)?.len() as u64;
-        ensure!(
-            meta_serialized_len <= META_LIMIT,
-            "cache metadata too large"
-        );
+        ensure!(meta_serialized_len <= meta_lim, "cache metadata too large");
         // Reserve actual serialized metadata size (+ 20 bytes headroom for `length` growing
         // from `0` to up to 20 decimal digits on finish) + 8-byte footer instead of fixed 64 KiB.
-        let initial_reserve = meta_serialized_len.saturating_add(20).min(META_LIMIT) + 8;
+        let initial_reserve = meta_serialized_len.saturating_add(20).min(meta_lim) + 8;
         let fill = fill.unwrap_or_else(|| self.begin_fill());
         let mut unlink = Vec::new();
         let reserved_ok = {
@@ -258,7 +277,7 @@ impl Writer {
             }
         }
         if let Some(buf) = &mut self.body {
-            if buf.len().saturating_add(bytes.len()) <= RAM_ENTRY_LIMIT {
+            if buf.len().saturating_add(bytes.len()) <= ram_entry_limit() {
                 buf.extend_from_slice(bytes);
             } else {
                 self.body = None;
@@ -276,7 +295,10 @@ impl Writer {
             "incomplete cached response"
         );
         let bytes = serde_json::to_vec(&self.metadata)?;
-        ensure!(bytes.len() as u64 <= META_LIMIT, "cache metadata too large");
+        ensure!(
+            bytes.len() as u64 <= meta_limit(),
+            "cache metadata too large"
+        );
         let file = self.file.as_mut().unwrap();
         file.write_all(&bytes).await?;
         file.write_all(&(bytes.len() as u64).to_le_bytes()).await?;
@@ -427,7 +449,7 @@ impl Writer {
                 let seq = index.alloc_seq();
                 let accessed = now();
                 let mem_body = body.and_then(|buf| {
-                    (index.usage.ram_used.saturating_add(buf.len() as u64) <= RAM_ZONE_LIMIT)
+                    (index.usage.ram_used.saturating_add(buf.len() as u64) <= ram_zone_limit())
                         .then(|| Bytes::from(buf))
                 });
                 let meta_key = meta.key.clone();

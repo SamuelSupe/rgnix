@@ -32,6 +32,12 @@ pub enum Command {
         /// Emit typed rgnix.io/v1beta1 RoutePolicy CRDs instead of route annotations where applicable.
         #[arg(long)]
         emit_policy_crd: bool,
+        /// HTTP listener port for generated Gateway manifests (default 80).
+        #[arg(long, default_value_t = 80)]
+        http_port: u16,
+        /// HTTPS listener port for generated Gateway manifests (default 443).
+        #[arg(long, default_value_t = 443)]
+        https_port: u16,
     },
     /// Convert ModSecurity v2/v3 or Coraza SecRule configs to an rgnix.io/v1beta1 SecurityPolicy CRD.
     Modsec {
@@ -73,6 +79,9 @@ pub enum Command {
         /// Previous configuration path recorded in history.json (required if the symlink was already switched).
         #[arg(long)]
         from: Option<PathBuf>,
+        /// Optional AES-256-GCM key file for encrypted history.json journals.
+        #[arg(long, env = "RGNIX_HISTORY_KEY_FILE")]
+        history_key_file: Option<PathBuf>,
     },
 }
 
@@ -90,13 +99,17 @@ pub fn run(command: Command) -> Result<()> {
             gateway_name,
             namespace,
             emit_policy_crd,
-        } => ingress::convert(
+            http_port,
+            https_port,
+        } => ingress::convert_with_ports(
             &file,
             output.as_deref(),
             &gateway_class,
             &gateway_name,
             &namespace,
             emit_policy_crd,
+            http_port,
+            https_port,
         )?,
         Command::Modsec {
             file,
@@ -119,7 +132,13 @@ pub fn run(command: Command) -> Result<()> {
             history_dir,
             config,
             from,
-        } => crate::history::migrate(&history_dir, &config, from.as_deref())?,
+            history_key_file,
+        } => crate::history::migrate_with_key(
+            &history_dir,
+            &config,
+            from.as_deref(),
+            history_key_file.as_deref(),
+        )?,
         Command::Compare {
             before,
             after,
@@ -128,10 +147,14 @@ pub fn run(command: Command) -> Result<()> {
             let compiler = crate::script::Compiler::new()?;
             let before = crate::config::load(&before, &compiler, 1)?;
             let after = crate::config::load(&after, &compiler, 1)?;
-            let fixtures: Vec<Value> = serde_json::from_slice(&crate::controls::read_bounded(
-                &requests,
-                4 * 1024 * 1024,
-            )?)?;
+            let max_input = crate::runtime::env_parse_clamped(
+                "RGNIX_MIGRATE_MAX_INPUT_BYTES",
+                4 * 1024 * 1024usize,
+                256 * 1024,
+                64 * 1024 * 1024,
+            );
+            let fixtures: Vec<Value> =
+                serde_json::from_slice(&crate::controls::read_bounded(&requests, max_input)?)?;
             ensure!(fixtures.len() <= 1000, "at most 1000 request fixtures");
             let runtime = tokio::runtime::Runtime::new()?;
             let mut cases = vec![];

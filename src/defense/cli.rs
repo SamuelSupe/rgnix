@@ -33,6 +33,14 @@ const MAX_POLICY_FILE_BYTES: usize = 512 * 1024;
 const MAX_MANIFEST_DOCS: usize = 64;
 const MAX_ADMIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_REVISIONS: usize = 20;
+
+fn max_history_revisions() -> usize {
+    std::env::var("RGNIX_DEFENSE_HISTORY_RETENTION")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 500))
+        .unwrap_or(MAX_HISTORY_REVISIONS)
+}
 const RAW_K8S_PREV_SPEC_PLAIN_BYTES: usize = 48 * 1024;
 const MAX_K8S_PREV_SPEC_ANNOTATION_BYTES: usize = 128 * 1024;
 const PREV_SPEC_GZIP_PREFIX: &str = "gzip+base64:";
@@ -1160,7 +1168,8 @@ fn save_history_revision(dir: &Path, sha: &str, bytes: &[u8]) -> Result<()> {
     let mut idx = read_history_index(dir)?;
     idx.retain(|s| s != sha);
     idx.push(sha.to_owned());
-    while idx.len() > MAX_HISTORY_REVISIONS {
+    let retention = max_history_revisions();
+    while idx.len() > retention {
         let old = idx.remove(0);
         if !idx.contains(&old) {
             let _ = fs::remove_file(dir.join(format!("{old}.json")));
@@ -1740,9 +1749,14 @@ fn wait_for_policy(
             .context("wait timeout overflow")?;
         let api = k8s_api(ns).await?;
         loop {
-            let obj = api
-                .get(name)
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "timed out waiting for {ns}/{name}");
+            let call_timeout = remaining.min(Duration::from_secs(
+                crate::runtime::env_parse_clamped("RGNIX_K8S_CALL_TIMEOUT_SECS", 15u64, 1, 300),
+            ));
+            let obj = tokio::time::timeout(call_timeout, api.get(name))
                 .await
+                .with_context(|| format!("timed out getting {ns}/{name}"))?
                 .with_context(|| format!("get {ns}/{name}"))?;
             if let Some(result) = converged_k8s_policy(&obj, expected, replicas)? {
                 return Ok(result);
@@ -1807,11 +1821,22 @@ pub(crate) fn with_admin_http<T: Send>(
         .transpose()?;
     let exec = move || -> Result<T> {
         crate::tls_policy::init_crypto_provider();
+        let connect_secs = crate::runtime::env_parse_clamped(
+            "RGNIX_ADMIN_CLIENT_CONNECT_TIMEOUT_SECS",
+            3u64,
+            1,
+            60,
+        );
+        let respect_proxy = std::env::var("RGNIX_ADMIN_RESPECT_PROXY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
         let mut b = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(3))
+            .connect_timeout(Duration::from_secs(connect_secs))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
+        if !respect_proxy {
+            b = b.no_proxy();
+        }
         if let Some(pem) = &ca_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem)? {
                 b = b.add_root_certificate(cert);
@@ -1869,11 +1894,19 @@ fn admin_http_json(
     token_file: Option<&Path>,
     ca_file: Option<&Path>,
 ) -> Result<Value> {
+    let timeout_secs =
+        crate::runtime::env_parse_clamped("RGNIX_ADMIN_CLIENT_TIMEOUT_SECS", 10u64, 1, 300);
+    let max_resp = crate::runtime::env_parse_clamped(
+        "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
+        MAX_ADMIN_RESPONSE_BYTES,
+        256 * 1024,
+        128 * 1024 * 1024,
+    );
     with_admin_http(
         admin_url,
         token_file,
         ca_file,
-        Duration::from_secs(10),
+        Duration::from_secs(timeout_secs),
         |client, base, token| {
             let (status, val) = send_admin_json(
                 client,
@@ -1881,7 +1914,7 @@ fn admin_http_json(
                 &format!("{base}{path_and_query}"),
                 token,
                 None,
-                MAX_ADMIN_RESPONSE_BYTES,
+                max_resp,
             )?;
             ensure!(status.is_success(), "admin API returned {status}: {val}");
             Ok(val)
@@ -1932,7 +1965,7 @@ pub fn admin_defense_events(
     ip: Option<&str>,
 ) -> Result<Value> {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    ser.append_pair("limit", &limit.clamp(1, 4096).to_string());
+    ser.append_pair("limit", &limit.clamp(1, 65_536).to_string());
     if let Some(r) = route {
         ser.append_pair("route", r);
     }

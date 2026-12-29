@@ -27,18 +27,18 @@ Helm disables `shutdown.enabled` by default. When enabled, `preStop` invokes the
 The multi-stage `Dockerfile` uses Rust 1.100.1 and Debian 13 (Trixie, OpenSSL 3.5 LTS). The runtime user is non-root with UID/GID 10101. Rust dependencies use `--locked`. Build environments with enterprise TLS roots can use a BuildKit secret while keeping certificate verification enabled.
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.3.3 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.3.4 .
 ```
 
 A dual-architecture OCI image requires buildx and local or remote builders for the target architectures.
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:2.3.3 \
-  --output type=oci,dest=rgnix-2.3.3.oci.tar .
+  -t YOUR_REGISTRY/rgnix:2.3.4 \
+  --output type=oci,dest=rgnix-2.3.4.oci.tar .
 ```
 
-For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.3.3` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
+For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.3.4` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
 
 Enable `reportReplicas: true` and use [replica publication status and the CLI wait command](publication.md) to confirm that all replicas adopted the target configuration.
 
@@ -50,7 +50,7 @@ Gateway API supports both a dedicated `rgnix gateway` command (Helm `mode=gatewa
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.3.3 --namespace rgnix-system --create-namespace \
+  --version 2.3.4 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
@@ -173,10 +173,19 @@ Most data-plane limits scale automatically (for example, jemalloc creates one de
 | `RGNIX_WAF_DURATION_SAMPLE_RATE` / `RGNIX_WORKER_EVENT_INTERVAL` | `64` / `64` | Fast-path WAF duration sampling cadence (`1..1024`) and Tokio worker event interval (`1..1024`) |
 | `RGNIX_COARSE_CLOCK_TICK_MS` / `RGNIX_COARSE_CLOCK_SYNC_MS` | `2` ms / `32` ms | Coarse monotonic/UTC clock tick (`1..100` ms) and wall-clock resync interval (`tick..1000` ms) |
 | `RGNIX_PROXY_PROTOCOL_TIMEOUT_MS` / `RGNIX_AUTH_REQUEST_TIMEOUT_SECS` | `2000` ms / `30` s | PROXY protocol header timeout (`100..30000` ms) and external `auth_request` HTTP timeout (`1..300` s) |
-| `RGNIX_H2_KEEPALIVE_INTERVAL_SECS` / `RGNIX_H2_KEEPALIVE_TIMEOUT_SECS` | `30` s / `15` s | HTTP/2 PING keep-alive interval (`0..600` s, `0` disables) and timeout (`1..300` s) |
-| `RGNIX_L4_IDLE_TIMEOUT_SECS` / `RGNIX_L4_CONNECT_TIMEOUT_SECS` / `RGNIX_L4_SNI_TIMEOUT_SECS` | `300` s / `10` s / `5` s | L4 `TCPRoute`/`TLSRoute` relay idle (`5..86400` s), upstream connect (`1..300` s), and SNI peek (`1..60` s) timeouts |
-| `RGNIX_MAX_CONCURRENT_HEALTH_PROBES` / `RGNIX_MAX_CONCURRENT_DNS_LOOKUPS` | `32` / `16` | Background active health-probe (`1..512`) and DNS refresh (`1..256`) concurrency caps |
-| `RGNIX_K8S_CLUSTER_DOMAIN` / `KUBERNETES_CLUSTER_DOMAIN` | `cluster.local` | Custom Kubernetes cluster DNS suffix recognized for Service DNS and `ReferenceGrant` checks |
+| `RGNIX_H2_KEEPALIVE_INTERVAL_SECS` / `RGNIX_H2_KEEPALIVE_TIMEOUT_SECS` | `30` s / `15` s | Downstream HTTP/2 (including h2c) PING keep-alive interval (`0..600` s, `0` disables) and timeout (`1..300` s); optional upstream H2 keep-alive via `RGNIX_UPSTREAM_H2_KEEPALIVE_INTERVAL_SECS` / `TIMEOUT_SECS` / `WHILE_IDLE` |
+| `RGNIX_H2_MAX_CONCURRENT_STREAMS` / `RGNIX_H3_MAX_BIDI_STREAMS` / `RGNIX_H3_UDP_BUF_BYTES` | `200` / `128` / `0` (OS default) | Downstream HTTP/2 max concurrent streams, HTTP/3 bidirectional streams, and QUIC UDP socket buffer sizes; also supports `RGNIX_H2_INITIAL_STREAM_WINDOW`, `RGNIX_H2_MAX_FRAME_SIZE`, and `RGNIX_H3_STREAM_WINDOW_BYTES` |
+| `RGNIX_MAX_URI_BYTES` / `RGNIX_MAX_BODY_INSPECT_BYTES` / `RGNIX_LISTEN_BACKLOG` | `8192` / `262144` / `1024` | Max request URI & cache-key length (`1024..4194304`), script body inspection cap (`4096..16777216`), and TCP/L4 listen backlog (`128..65535`) |
+| `RGNIX_MIRROR_MAX_BODY_BYTES` / `RGNIX_MIRROR_DEFAULT_BODY_BYTES` / `RGNIX_MIRROR_DEFAULT_TIMEOUT_MS` | `1048576` / `65536` / `500` ms | Traffic mirror body ceiling (raised to 1 MiB default, removing the old silent 256 KiB clamp; tunable `64 KiB..16 MiB`), Gateway API `RequestMirror` default body cap & timeout, and TLS mirror client cache capacity (`RGNIX_TLS_MIRROR_CLIENT_CACHE_CAP`, default 64) |
+| `RGNIX_L4_IDLE_TIMEOUT_SECS` / `RGNIX_L4_CONNECT_TIMEOUT_SECS` / `RGNIX_L4_SNI_TIMEOUT_SECS` / `RGNIX_L4_RELAY_BUF_BYTES` | `300` s / `10` s / `5` s / `16384` | L4 `TCPRoute`/`TLSRoute` multi-worker `SO_REUSEPORT` sharding (matching `--threads`) with `--shutdown-timeout-seconds` graceful drain; tunable relay idle, connect, SNI peek timeouts and relay buffer |
+| `RGNIX_MAX_CONCURRENT_HEALTH_PROBES` / `RGNIX_MAX_CONCURRENT_DNS_LOOKUPS` | `32` / `16` | Background active health-probe (`1..512`; per-backend via `RGNIX_MAX_CONCURRENT_HEALTH_PROBES_PER_BACKEND`) and DNS refresh (`1..256`) concurrency caps |
+| `RGNIX_WASM_MEMORY_LIMIT_BYTES` / `RGNIX_WASM_EPOCH_DEADLINE_MS` / `RGNIX_WASM_MAX_FUEL` | `8 MiB` / `50` ms / `1000000` | Wasm plugin linear memory, epoch deadline, fuel ceiling, and artifact cap (`RGNIX_ARTIFACT_MAX_BYTES`, default 2 MiB) |
+| `RGNIX_JWT_CACHE_CAPACITY` / `RGNIX_JWKS_REFRESH_SECS` / `RGNIX_JWKS_MAX_KEYS` | `4096` / `30` s / `64` | JWT supports `RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA` and `ca_file=` custom CA; tunable verification cache and JWKS refresh parameters |
+| `RGNIX_DEFENSE_TAINT_IPV6_PREFIX` / `RGNIX_WAF_MAX_EXTRACTED_FIELDS` / `RGNIX_WAF_MAX_CUSTOM_RULES` | `64` / `128` / `64` | IPv6 taint prefix mask (`48..128`, supporting `/128` per-host isolation), WAF extracted field ceiling and custom rule limits; paired with `--forensic-ring-capacity` and `--rate-limit-table-capacity` CLI/Helm knobs |
+| `RGNIX_K8S_CLUSTER_DOMAIN` / `RGNIX_RLS_ALLOW_CIDRS` / `RGNIX_K8S_API_TIMEOUT_SECS` | `cluster.local` / empty / `5` s | Custom cluster DNS suffix, opt-in RLS CGNAT CIDR allowlist, and K8s API/Lease/Status/Operator tuning (`RGNIX_LEASE_DURATION_SECS`, `RGNIX_STATUS_CONCURRENCY`, `RGNIX_OPERATOR_*`) |
+| `RGNIX_TELEMETRY_RUNTIME_MAX_OBJECTS` / `RGNIX_EXPERIMENT_METRICS_SHARDS` / `RGNIX_HISTORY_MAX_REVISIONS` | follows label limit / auto (`1..64`) / `9` | Runtime collector object cap (with `rgnix_metrics_omitted{kind="certificates"}`), experiment metric shard count, and retained config history revisions |
+
+The Helm chart also supports private registry credentials (`imagePullSecrets`), `serviceAccount.{create,name,annotations}` (IRSA / GKE Workload Identity), OpenShift `restricted-v2` SCC compatibility (`podSecurityContext: null` omits Pod `securityContext` rather than injecting UID `10101`), `probes.*`, `strategy`, `topologySpreadConstraints`, `pdb.maxUnavailable`, `maxMirrors`, `rateLimitTableCapacity`, `defense.*`, and explicit `resources` on the XDP `verify-policy` initContainer (`xdp.initResources`).
 
 See [Post-quantum TLS](tls-pqc.md) for `RGNIX_TLS_*` backend, session resumption, buffer release and kTLS variables, and [Prometheus metrics](metrics.md#experiment-metrics) for `RGNIX_EXPERIMENT_METRICS*` variables.
 

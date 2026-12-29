@@ -43,6 +43,41 @@ pub struct External {
     pub timeout: Duration,
     pub response_headers: Vec<String>,
 }
+fn auth_max_forward_header_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_AUTH_REQUEST_MAX_FORWARD_HEADER_BYTES",
+        16384usize,
+        4096,
+        262_144,
+    )
+}
+
+fn auth_max_identity_header_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_AUTH_REQUEST_MAX_IDENTITY_HEADER_BYTES",
+        4096usize,
+        1024,
+        65_536,
+    )
+}
+
+fn auth_max_identity_headers() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_AUTH_REQUEST_MAX_IDENTITY_HEADERS", 16usize, 1, 128)
+}
+
+fn auth_max_fails() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_AUTH_REQUEST_MAX_FAILS", 1usize, 0, 100)
+}
+
+fn auth_fail_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_AUTH_REQUEST_FAIL_TIMEOUT_SECS",
+        2u64,
+        1,
+        300,
+    ))
+}
+
 impl External {
     pub fn validate(&self) -> Result<()> {
         let url = url::Url::parse(&self.url)?;
@@ -54,11 +89,12 @@ impl External {
                 && url.fragment().is_none(),
             "auth URL requires HTTP/HTTPS without credentials or fragments"
         );
+        let max_hdrs = auth_max_identity_headers();
         ensure!(
             !self.timeout.is_zero()
                 && self.timeout <= Duration::from_secs(30)
-                && self.response_headers.len() <= 16,
-            "auth timeout must be 1ms..30s and at most 16 identity headers"
+                && self.response_headers.len() <= max_hdrs,
+            "auth timeout must be 1ms..30s and at most {max_hdrs} identity headers"
         );
         for header in &self.response_headers {
             http::header::HeaderName::from_bytes(header.as_bytes())?;
@@ -108,8 +144,9 @@ impl External {
             {
                 return Err(400);
             }
+            let max_fwd = auth_max_forward_header_bytes();
             if let Some(value) = request.headers.get("authorization") {
-                if value.len() > 16384 {
+                if value.len() > max_fwd {
                     return Err(400);
                 }
                 check = check.header("authorization", value);
@@ -122,7 +159,7 @@ impl External {
                     if !combined.is_empty() {
                         combined.push_str("; ");
                     }
-                    if combined.len() + part.len() > 16384 {
+                    if combined.len() + part.len() > max_fwd {
                         return Err(400);
                     }
                     combined.push_str(part);
@@ -157,8 +194,8 @@ impl External {
                     self.pool.as_ref().unwrap().record_result(
                         lease.address,
                         true,
-                        1,
-                        Duration::from_secs(2),
+                        auth_max_fails(),
+                        auth_fail_timeout(),
                     );
                 }
                 if attempt + 1 < attempts && tokio::time::Instant::now() < deadline {
@@ -176,10 +213,11 @@ impl External {
                 s if !s.is_success() => return Err(503),
                 _ => {}
             }
+            let max_id_bytes = auth_max_identity_header_bytes();
             let mut headers = BTreeMap::new();
             for name in &self.response_headers {
                 if let Some(value) = response.headers().get(name) {
-                    if value.len() > 4096 {
+                    if value.len() > max_id_bytes {
                         return Err(503);
                     }
                     headers.insert(name.clone(), value.to_str().map_err(|_| 503u16)?.to_owned());

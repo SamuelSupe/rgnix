@@ -36,7 +36,7 @@ theme:
     - search.highlight
     - search.suggest
 extra:
-  release: v2.3.3
+  release: v2.3.4
   scope: /rgnix/
 extra_css:
   - assets/manual.css
@@ -109,6 +109,7 @@ nav:
       - Performance & reproduction: performance.md
       - PGO builds: pgo.md
   - Releases:
+      - v2.3.4: releases/v2.3.4.md
       - v2.3.3: releases/v2.3.3.md
       - v2.3.2: releases/v2.3.2.md
       - v2.3.1: releases/v2.3.1.md

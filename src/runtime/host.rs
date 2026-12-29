@@ -195,7 +195,7 @@ fn worker_blocking_threads_with_override(
 ) -> usize {
     let base = name.strip_prefix("BG ").unwrap_or(name);
     if base.starts_with("http3-") {
-        http3_blocking_threads(threads)
+        env_override.unwrap_or_else(|| http3_blocking_threads(threads))
     } else if base.starts_with("hyper-") {
         env_override.unwrap_or(if use_io_uring { 2 } else { 4 })
     } else if base == "admission" {
@@ -212,12 +212,13 @@ fn should_use_io_uring(name: &str, explicit: bool, threads: usize, io_uring_acti
     threads == 1 && io_uring_active && (explicit || base.starts_with("hyper-"))
 }
 
-fn metric_service_slots(name: &str, threads: usize) -> usize {
+fn metric_service_slots(name: &str, threads: usize, blocking_override: Option<usize>) -> usize {
     let name = name.strip_prefix("BG ").unwrap_or(name);
     if name.starts_with("hyper-") {
         1
     } else if name.starts_with("http3-") {
-        1 + (if threads > 1 { threads } else { 0 }) + http3_blocking_threads(threads)
+        1 + (if threads > 1 { threads } else { 0 })
+            + blocking_override.unwrap_or_else(|| http3_blocking_threads(threads))
     } else {
         0
     }
@@ -297,7 +298,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
             for (service, heartbeat) in services.into_iter().zip(heartbeats) {
                 let name = service.name.clone();
                 let threads = service.threads.unwrap_or(1).max(1);
-                let metric_slots = metric_service_slots(&name, threads);
+                let metric_slots = metric_service_slots(&name, threads, blocking_override);
                 let metric_slot = if metric_slots > 0 {
                     next_metric_slot
                 } else {
@@ -372,7 +373,7 @@ fn run(services: Vec<Service>, shared: Arc<Shared>, limits: Limits) -> Result<()
                                 builder
                             } else {
                                 let mut builder = tokio::runtime::Builder::new_multi_thread();
-                                builder.worker_threads(threads);
+                                builder.worker_threads(threads).event_interval(event_interval);
                                 builder
                             };
                             let park_shared = worker_shared.clone();
@@ -546,14 +547,15 @@ mod tests {
         let ranges: Vec<_> = services
             .iter()
             .map(|service| {
-                let count = metric_service_slots(&service.name, 2);
+                let count = metric_service_slots(&service.name, 2, None);
                 let range = next..next + count;
                 next += count;
                 range
             })
             .collect();
         assert_eq!(ranges, [0..0, 0..1, 1..2, 2..3, 3..4, 4..9]);
-        assert_eq!(metric_service_slots("http3-127.0.0.1:8443", 1), 3);
+        assert_eq!(metric_service_slots("http3-127.0.0.1:8443", 1, None), 3);
+        assert_eq!(metric_service_slots("http3-127.0.0.1:8443", 2, Some(8)), 11);
     }
 
     #[test]

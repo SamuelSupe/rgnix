@@ -188,12 +188,30 @@ pub struct History {
     max_secret_revisions: Option<usize>,
     _lock: File,
 }
+pub(crate) fn max_revisions() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_HISTORY_MAX_REVISIONS", 9usize, 2, 128)
+}
+
+fn max_history_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_HISTORY_MAX_BYTES",
+        64 * 1024 * 1024usize,
+        8 * 1024 * 1024,
+        1024 * 1024 * 1024,
+    )
+}
+
+fn lock_timeout_ms() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_HISTORY_LOCK_TIMEOUT_MS", 250u64, 25, 30_000)
+}
+
 fn read(directory: &Path, keyring: Option<&HistoryKeyRing>) -> Result<Option<Journal>> {
     let path = directory.join("history.json");
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = crate::controls::read_bounded(&path, 96 * 1024 * 1024)?;
+    let read_cap = max_history_bytes().saturating_mul(3) / 2;
+    let bytes = crate::controls::read_bounded(&path, read_cap.max(96 * 1024 * 1024))?;
     let plaintext = if let Ok(env) = serde_json::from_slice::<EncryptedEnvelope>(&bytes) {
         let Some(kr) = keyring else {
             bail!("history.json is encrypted; provide --history-key-file to open it");
@@ -203,7 +221,11 @@ fn read(directory: &Path, keyring: Option<&HistoryKeyRing>) -> Result<Option<Jou
         bytes
     };
     let journal: Journal = serde_json::from_slice(&plaintext)?;
-    ensure!(journal.revisions.len() <= 9, "invalid history length");
+    let max_rev = max_revisions();
+    ensure!(
+        journal.revisions.len() <= max_rev,
+        "invalid history length (exceeds {max_rev})"
+    );
     Ok(Some(journal))
 }
 fn encode_journal(journal: &Journal, keyring: Option<&HistoryKeyRing>) -> Result<Vec<u8>> {
@@ -298,7 +320,8 @@ pub fn initial_with_options(
 }
 fn acquire_lock(lock: &File) -> Result<()> {
     let fd = lock.as_raw_fd();
-    for attempt in 0..5 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(lock_timeout_ms());
+    loop {
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(());
         }
@@ -306,13 +329,12 @@ fn acquire_lock(lock: &File) -> Result<()> {
         if err.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 4 {
+        if err.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
         }
         anyhow::bail!("history directory already in use");
     }
-    anyhow::bail!("history directory already in use")
 }
 
 pub fn migrate(
@@ -320,8 +342,18 @@ pub fn migrate(
     source: &Path,
     previous: Option<&Path>,
 ) -> Result<serde_json::Value> {
+    migrate_with_key(directory, source, previous, None)
+}
+
+pub fn migrate_with_key(
+    directory: &Path,
+    source: &Path,
+    previous: Option<&Path>,
+    key_file: Option<&Path>,
+) -> Result<serde_json::Value> {
     let logical = std::path::absolute(source)?;
     let previous = previous.map(std::path::absolute).transpose()?;
+    let keyring = key_file.map(HistoryKeyRing::load).transpose()?;
     std::fs::metadata(&logical)
         .with_context(|| format!("configuration file not found: {}", logical.display()))?;
     ensure!(
@@ -336,8 +368,8 @@ pub fn migrate(
         .mode(0o600)
         .open(directory.join("lock"))?;
     acquire_lock(&lock)?;
-    let mut journal =
-        read(directory, None)?.context("history directory does not contain history.json")?;
+    let mut journal = read(directory, keyring.as_ref())?
+        .context("history directory does not contain history.json")?;
     ensure!(
         matches_source(&journal.source, &logical, previous.as_deref()),
         "{}",
@@ -347,9 +379,10 @@ pub fn migrate(
     let migrated = previous_source != logical;
     if migrated {
         journal.source = logical.clone();
+        let encoded = encode_journal(&journal, keyring.as_ref())?;
         crate::controls::write_atomic(
             &directory.join("history.json"),
-            &serde_json::to_vec(&journal)?,
+            &encoded,
             Some(0o600),
             true,
         )?;
@@ -362,6 +395,7 @@ pub fn migrate(
         "previous_source": previous_source,
         "source": logical,
         "migrated": migrated,
+        "encrypted": keyring.is_some(),
         "versions": versions,
     }))
 }
@@ -532,7 +566,10 @@ impl History {
                 last.version
             );
         }
-        const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+        let max_bytes = max_history_bytes();
+        let max_rev = max_revisions();
+        let max_assets = max_bytes / 2;
+        let max_config = max_bytes / 8;
         revisions.push(Revision {
             version: snapshot.version,
             bundle,
@@ -547,17 +584,17 @@ impl History {
             }
         }
         while revisions.len() > 1
-            && (revisions.len() > 9
+            && (revisions.len() > max_rev
                 || revisions
                     .iter()
                     .map(|r| r.bundle.assets.values().map(Vec::len).sum::<usize>())
                     .sum::<usize>()
-                    > 32 * 1024 * 1024
+                    > max_assets
                 || revisions
                     .iter()
                     .map(|r| r.bundle.config_bytes())
                     .sum::<usize>()
-                    > 8 * 1024 * 1024)
+                    > max_config)
         {
             revisions.remove(0);
         }
@@ -566,13 +603,13 @@ impl History {
             revisions,
         };
         let mut encoded = encode_journal(&journal, self.keyring.as_ref())?;
-        while encoded.len() > MAX_HISTORY_BYTES && journal.revisions.len() > 1 {
+        while encoded.len() > max_bytes && journal.revisions.len() > 1 {
             journal.revisions.remove(0);
             encoded = encode_journal(&journal, self.keyring.as_ref())?;
         }
         ensure!(
-            encoded.len() <= MAX_HISTORY_BYTES,
-            "history journal exceeds 64 MiB"
+            encoded.len() <= max_bytes,
+            "history journal exceeds {max_bytes} bytes"
         );
         crate::controls::write_atomic(
             &self.directory.join("history.json"),
@@ -1008,6 +1045,40 @@ mod tests {
         assert!(!raw_purged.contains("PRIVATE KEY"));
         let loaded = initial_with_options(&conf_path, Some(&purge_hist), &purge_opts, &compiler)?;
         assert_eq!(loaded.version, 3);
+
+        // 4) migrate_with_key migrates an encrypted history.json journal cleanly.
+        let enc_mig_dir = dir.path().join("hist-enc-mig");
+        let old_conf = write_return_conf(dir.path(), "old-enc.conf", 18111, "enc-old")?;
+        let new_conf = write_return_conf(dir.path(), "new-enc.conf", 18111, "enc-new")?;
+        let enc_key_path = dir.path().join("mig-key.json");
+        std::fs::write(
+            &enc_key_path,
+            serde_json::json!({ "active_key_id": "k1", "keys": { "k1": k1 } }).to_string(),
+        )?;
+        let mig_opts = HistoryOptions {
+            key_file: Some(enc_key_path.clone()),
+            ..Default::default()
+        };
+        let mut h_em = History::open_with_options(&enc_mig_dir, &old_conf, &mig_opts)?;
+        let mut em_snap = Arc::new(Bundle::capture(&old_conf)?).compile(&compiler, 1)?;
+        em_snap.version = 1;
+        h_em.record(&em_snap)?;
+        drop(h_em);
+
+        // Without key_file, migrating an encrypted journal fails closed.
+        assert!(migrate(&enc_mig_dir, &new_conf, Some(&old_conf)).is_err());
+        // With key_file, migration succeeds and re-encrypts the journal under the new path.
+        let mig_rep = migrate_with_key(
+            &enc_mig_dir,
+            &new_conf,
+            Some(&old_conf),
+            Some(&enc_key_path),
+        )?;
+        assert_eq!(mig_rep["migrated"], true);
+        assert_eq!(mig_rep["encrypted"], true);
+        assert_eq!(mig_rep["versions"], serde_json::json!([1]));
+        let h_after = History::open_with_options(&enc_mig_dir, &new_conf, &mig_opts)?;
+        assert_eq!(h_after.versions(), vec![1]);
         Ok(())
     }
 }

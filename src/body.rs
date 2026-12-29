@@ -7,6 +7,18 @@ pub const MAX_INSPECT_BYTES: usize = 256 * 1024;
 pub const MODE_ANNOTATION: &str = "rgnix.io/request-body";
 pub const TIMEOUT_ANNOTATION: &str = "rgnix.io/request-body-timeout";
 
+pub fn max_inspect_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_MAX_BODY_INSPECT_BYTES",
+            MAX_INSPECT_BYTES,
+            4096,
+            16 * 1024 * 1024,
+        )
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Inspection {
     #[default]
@@ -54,9 +66,10 @@ impl Inspection {
             "request body expects off, full SIZE or prefix SIZE"
         );
         let limit = crate::config::size(args[1])?;
+        let max_bytes = max_inspect_bytes();
         ensure!(
-            (1..=MAX_INSPECT_BYTES as u64).contains(&limit),
-            "request body inspection size must be 1 byte to 256 KiB"
+            (1..=max_bytes as u64).contains(&limit),
+            "request body inspection size must be 1 byte to {max_bytes} bytes"
         );
         match args[0] {
             "full" => Ok(Self::Full(limit as usize)),
@@ -88,9 +101,10 @@ impl BodyPolicy {
     }
 
     pub fn validate(&self) -> bool {
+        let max_bytes = max_inspect_bytes();
         let limit_valid = match self.inspection {
             Inspection::Off => true,
-            Inspection::Full(n) | Inspection::Prefix(n) => (1..=MAX_INSPECT_BYTES).contains(&n),
+            Inspection::Full(n) | Inspection::Prefix(n) => (1..=max_bytes).contains(&n),
         };
         limit_valid && !self.timeout.is_zero() && self.timeout <= Duration::from_secs(60)
     }

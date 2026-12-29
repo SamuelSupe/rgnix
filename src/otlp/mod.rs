@@ -26,10 +26,53 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-const MAX_RECORD_BYTES: usize = 16 * 1024;
-const MAX_BATCH_BYTES: usize = 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_RECORD_BYTES: usize = 16 * 1024;
+const DEFAULT_MAX_BATCH_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+fn max_record_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_OTLP_MAX_RECORD_BYTES",
+        DEFAULT_MAX_RECORD_BYTES,
+        4 * 1024,
+        1024 * 1024,
+    )
+}
+
+fn max_batch_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_OTLP_MAX_BATCH_BYTES",
+        DEFAULT_MAX_BATCH_BYTES,
+        64 * 1024,
+        16 * 1024 * 1024,
+    )
+}
+
+fn max_response_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_OTLP_MAX_RESPONSE_BYTES",
+        DEFAULT_MAX_RESPONSE_BYTES,
+        4 * 1024,
+        4 * 1024 * 1024,
+    )
+}
+
+fn shutdown_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_OTLP_SHUTDOWN_TIMEOUT_SECS",
+        5u64,
+        1,
+        120,
+    ))
+}
+
+fn max_retries() -> u32 {
+    crate::runtime::env_parse_clamped("RGNIX_OTLP_MAX_RETRIES", 2u32, 0, 10)
+}
+
+fn retry_base_ms() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_OTLP_RETRY_BASE_MS", 200u64, 10, 10_000)
+}
 
 crate::telemetry::define_metrics! {
     #[derive(Clone)]
@@ -111,7 +154,7 @@ impl Exporter {
                     tokio::select! {
                         _ = &mut work => {},
                         _ = stopping => {
-                            if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut work).await.is_err() {
+                            if tokio::time::timeout(shutdown_timeout(), &mut work).await.is_err() {
                                 let remaining = worker_metrics.pending.get().max(0) as usize;
                                 worker_metrics.drop_records(remaining, "shutdown");
                                 worker_metrics.pending.set(0);
@@ -144,7 +187,7 @@ impl Exporter {
     }
     fn record(&self, record: Record) {
         let encoded_len = record.encoded_len();
-        if encoded_len > MAX_RECORD_BYTES {
+        if encoded_len > max_record_bytes() {
             self.metrics.drop_records(1, "record_too_large");
             return;
         }
@@ -190,24 +233,30 @@ pub(crate) fn retry_backoff_with_jitter(
     jitter_ms: u8,
 ) -> Duration {
     let shift = attempt.min(16);
-    let raw = Duration::from_millis((200u64 << shift) + u64::from(jitter_ms));
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let raw = Duration::from_millis(
+        retry_base_ms()
+            .saturating_mul(factor)
+            .saturating_add(u64::from(jitter_ms)),
+    );
     raw.min(retry_backoff_cap(per_attempt))
 }
 
 pub(crate) fn batch_export_budget(per_attempt: Duration) -> Duration {
-    // Reserve exact worst-case internal retry backoff (attempts 0 and 1 with max 255ms jitter)
-    // plus small scheduling slack so attempt 2 is never starved for ANY timeout in 1ms..=300s.
-    let max_b0 = retry_backoff_with_jitter(0, per_attempt, u8::MAX);
-    let max_b1 = retry_backoff_with_jitter(1, per_attempt, u8::MAX);
-    let exact_slack = max_b0
-        .saturating_add(max_b1)
-        .saturating_add(Duration::from_millis(50));
+    let retries = max_retries();
+    let mut exact_slack = Duration::from_millis(50);
+    for attempt in 0..retries {
+        exact_slack =
+            exact_slack.saturating_add(retry_backoff_with_jitter(attempt, per_attempt, u8::MAX));
+    }
     let backoff_slack = if per_attempt >= Duration::from_secs(1) {
         Duration::from_millis(1500).max(exact_slack)
     } else {
         exact_slack
     };
-    per_attempt.saturating_mul(3).saturating_add(backoff_slack)
+    per_attempt
+        .saturating_mul(retries.saturating_add(1))
+        .saturating_add(backoff_slack)
 }
 
 fn retry_backoff(attempt: u32, per_attempt: Duration) -> Duration {
@@ -225,9 +274,12 @@ async fn run(
         let mut records = Vec::with_capacity(config.batch_size.min(64));
         records.push(first);
         let deadline = tokio::time::Instant::now() + config.interval;
+        let batch_budget = max_batch_bytes()
+            .saturating_sub(max_record_bytes())
+            .saturating_sub(65536)
+            .max(16 * 1024);
         // Leave space for a maximum-sized record, Resource and Scope protobuf envelopes.
-        while records.len() < config.batch_size && size < MAX_BATCH_BYTES - MAX_RECORD_BYTES - 65536
-        {
+        while records.len() < config.batch_size && size < batch_budget {
             match tokio::time::timeout_at(deadline, receiver.recv()).await {
                 Ok(Some((record, len))) => {
                     size += len;
@@ -327,8 +379,9 @@ async fn export(
         }
         *next_allowed_export = None;
     }
+    let retries = max_retries();
     let batch_deadline = tokio::time::Instant::now() + batch_export_budget(config.timeout);
-    for attempt in 0..3u32 {
+    for attempt in 0..=retries {
         let now = tokio::time::Instant::now();
         let remaining = batch_deadline.saturating_duration_since(now);
         if remaining.is_zero() {
@@ -360,7 +413,7 @@ async fn export(
                     *next_allowed_export =
                         Some(next_allowed_export.map_or(until, |prev| prev.max(until)));
                 }
-                if attempt >= 2 {
+                if attempt >= retries {
                     return None;
                 }
                 let backoff = retry_after.unwrap_or_else(|| retry_backoff(attempt, config.timeout));
@@ -443,11 +496,12 @@ async fn send(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.split(';').next().unwrap_or("").trim().to_owned());
+    let max_resp = max_response_bytes();
     if !matches!(status, 200 | 202 | 204)
         || !is_accepted_otlp_content_type(content_type.as_deref())
         || response
             .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+            .is_some_and(|len| len > max_resp as u64)
     {
         return Attempt::Failed;
     }
@@ -455,7 +509,7 @@ async fn send(
     if status != 204 {
         loop {
             match response.chunk().await {
-                Ok(Some(chunk)) if body.len() + chunk.len() <= MAX_RESPONSE_BYTES => {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= max_resp => {
                     body.extend_from_slice(&chunk)
                 }
                 Ok(None) => break,

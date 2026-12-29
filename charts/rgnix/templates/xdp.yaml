@@ -1,5 +1,9 @@
 {{- if .Values.xdp.enabled }}
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
+{{- $xdpHostPaths := mergeOverwrite (dict "bpf" "/sys/fs/bpf" "locks" "/run/rgnix-xdp" "history" "/var/lib/rgnix-xdp") (dig "hostPaths" (dict) (default dict .Values.xdp)) }}
+{{- $xdpProbes := mergeOverwrite (dict "readiness" (dict "periodSeconds" 5) "liveness" (dict "periodSeconds" 10)) (dig "probes" (dict) (default dict .Values.xdp)) }}
+{{- $xdpPullSecrets := default .Values.imagePullSecrets .Values.xdp.imagePullSecrets }}
+{{- $xdpInitRes := ternary .Values.xdp.initResources .Values.xdp.resources (gt (len (default dict .Values.xdp.initResources)) 0) }}
 {{- $banGid := 10101 }}
 {{- if ne (dig "banSocketGid" nil (default dict .Values.xdp)) nil }}
 {{- $banGid = dig "banSocketGid" 10101 (default dict .Values.xdp) }}
@@ -25,6 +29,10 @@ spec:
       maxUnavailable: {{ .Values.xdp.maxUnavailable }}
   template:
     metadata:
+      {{- with .Values.xdp.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       labels:
         app.kubernetes.io/name: rgnix-xdp
         app.kubernetes.io/instance: {{ .Release.Name }}
@@ -32,7 +40,20 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 40
+      terminationGracePeriodSeconds: {{ default 40 .Values.xdp.terminationGracePeriodSeconds }}
+      {{- with $xdpPullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        {{- if kindIs "string" . }}
+        - name: {{ . | quote }}
+        {{- else }}
+        - name: {{ .name | quote }}
+        {{- end }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.xdp.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       nodeSelector:
         {{- toYaml .Values.xdp.nodeSelector | nindent 8 }}
       tolerations:
@@ -51,6 +72,8 @@ spec:
               add: [BPF, NET_ADMIN, PERFMON]
             seccompProfile:
               type: Unconfined
+          resources:
+            {{- toYaml $xdpInitRes | nindent 12 }}
           volumeMounts:
             - name: policy
               mountPath: /policy
@@ -78,13 +101,16 @@ spec:
             {{- end }}
             {{- if .Values.xdp.history }}
             - --history-dir
-            - /var/lib/rgnix-xdp
+            - {{ $xdpHostPaths.history | quote }}
             {{- end }}
             {{- if $xdpBan.enabled }}
             - --ban-socket
             - {{ printf "%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename | quote }}
             - --ban-socket-gid
             - {{ $banGid | quote }}
+            {{- end }}
+            {{- range .Values.xdp.extraArgs }}
+            - {{ . | quote }}
             {{- end }}
           env:
             - name: NODE_NAME
@@ -104,7 +130,10 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.xdp.otlpHeadersSecret }}
-                  key: headers
+                  key: {{ default "headers" .Values.xdp.otlpHeadersSecretKey | quote }}
+            {{- end }}
+            {{- with .Values.xdp.extraEnv }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           securityContext:
             runAsUser: 0
@@ -121,22 +150,28 @@ spec:
           readinessProbe:
             exec:
               command: [rgnix, xdp, status, --ready, --admin, {{ .Values.xdp.admin | quote }}]
-            periodSeconds: 5
+            periodSeconds: {{ dig "readiness" "periodSeconds" 5 $xdpProbes }}
+            {{- with (dig "readiness" "timeoutSeconds" nil $xdpProbes) }}
+            timeoutSeconds: {{ . }}
+            {{- end }}
           livenessProbe:
             exec:
               command: [rgnix, xdp, status, --health, --admin, {{ .Values.xdp.admin | quote }}]
-            periodSeconds: 10
+            periodSeconds: {{ dig "liveness" "periodSeconds" 10 $xdpProbes }}
+            {{- with (dig "liveness" "timeoutSeconds" nil $xdpProbes) }}
+            timeoutSeconds: {{ . }}
+            {{- end }}
           volumeMounts:
             - name: policy
               mountPath: /policy
               readOnly: true
             - name: bpf
-              mountPath: /sys/fs/bpf
+              mountPath: {{ $xdpHostPaths.bpf | quote }}
             - name: locks
-              mountPath: /run/rgnix-xdp
+              mountPath: {{ $xdpHostPaths.locks | quote }}
             {{- if .Values.xdp.history }}
             - name: history
-              mountPath: /var/lib/rgnix-xdp
+              mountPath: {{ $xdpHostPaths.history | quote }}
             {{- end }}
             {{- if $xdpBan.enabled }}
             - name: ban-socket
@@ -148,16 +183,16 @@ spec:
             name: {{ required "xdp.policyConfigMap is required" .Values.xdp.policyConfigMap }}
         - name: bpf
           hostPath:
-            path: /sys/fs/bpf
+            path: {{ $xdpHostPaths.bpf | quote }}
             type: Directory
         - name: locks
           hostPath:
-            path: /run/rgnix-xdp
+            path: {{ $xdpHostPaths.locks | quote }}
             type: DirectoryOrCreate
         {{- if .Values.xdp.history }}
         - name: history
           hostPath:
-            path: /var/lib/rgnix-xdp
+            path: {{ $xdpHostPaths.history | quote }}
             type: DirectoryOrCreate
         {{- end }}
         {{- if $xdpBan.enabled }}

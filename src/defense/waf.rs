@@ -13,6 +13,26 @@ pub const MAX_EXTRACTED_FIELDS: usize = 128;
 pub const MAX_JSON_DEPTH: usize = 16;
 pub const MAX_CUSTOM_RULES: usize = 64;
 pub const MAX_EXCLUSIONS: usize = 64;
+
+pub(crate) fn max_extracted_fields() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_WAF_MAX_EXTRACTED_FIELDS",
+            MAX_EXTRACTED_FIELDS,
+            32,
+            4096,
+        )
+    })
+}
+
+pub(crate) fn max_custom_rules() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_CUSTOM_RULES", MAX_CUSTOM_RULES, 1, 2048)
+}
+
+pub(crate) fn max_exclusions() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_EXCLUSIONS", MAX_EXCLUSIONS, 1, 2048)
+}
 pub const ALL_RULESETS: &[&str] = &[
     "sqli",
     "xss",
@@ -423,7 +443,7 @@ pub fn fast_scan_request(
                 return false;
             }
             let bytes = raw;
-            if mode == CleanMode::Query && bytes.len() >= MAX_EXTRACTED_FIELDS {
+            if mode == CleanMode::Query && bytes.len() >= max_extracted_fields() {
                 q_long = true;
             }
             let mt = &tbl.mode_trig[mode as usize];
@@ -494,14 +514,14 @@ fn check_aux_fields(fields: &[(&[u8], CleanMode)], aux_mask: u64, q_long: bool) 
         }
         let b = &raw[..raw.len().min(MAX_FIELD_BYTES)];
         let aux_flagged = (aux_mask & (1u64 << fi.min(63))) != 0;
+        let max_fields = max_extracted_fields();
         let hit = match mode {
-            CleanMode::Query if q_long && b.len() >= MAX_EXTRACTED_FIELDS => {
-                b.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS
+            CleanMode::Query if q_long && b.len() >= max_fields => {
+                b.iter().filter(|&&c| c == b'&').count() >= max_fields
             }
             CleanMode::Header if aux_flagged => aux_suspicious::<true>(b),
             CleanMode::Cookie if aux_flagged => {
-                (b.len() >= MAX_EXTRACTED_FIELDS
-                    && b.iter().filter(|&&c| c == b';').count() >= MAX_EXTRACTED_FIELDS)
+                (b.len() >= max_fields && b.iter().filter(|&&c| c == b';').count() >= max_fields)
                     || aux_suspicious::<false>(b)
             }
             _ => false,
@@ -819,12 +839,13 @@ pub(crate) fn is_strictly_clean_portable(
     if (acc & 0x3f) != 0 {
         return false;
     }
+    let max_fields = max_extracted_fields();
     let q_ovf = mode == CleanMode::Query
-        && bytes.len() >= MAX_EXTRACTED_FIELDS
-        && bytes.iter().filter(|&&c| c == b'&').count() >= MAX_EXTRACTED_FIELDS;
+        && bytes.len() >= max_fields
+        && bytes.iter().filter(|&&c| c == b'&').count() >= max_fields;
     let c_ovf = mode == CleanMode::Cookie
-        && bytes.len() >= MAX_EXTRACTED_FIELDS
-        && bytes.iter().filter(|&&c| c == b';').count() >= MAX_EXTRACTED_FIELDS;
+        && bytes.len() >= max_fields
+        && bytes.iter().filter(|&&c| c == b';').count() >= max_fields;
     let aux = (acc & 0xc0) != 0
         && if mode == CleanMode::Header {
             aux_suspicious::<true>(bytes)

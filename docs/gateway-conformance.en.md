@@ -25,7 +25,7 @@ Other unsupported features remain `ListenerSet`, `UDPRoute`, `ExtensionRef`, bac
 
 ## Behavioral checks and upstream conformance { #running-the-behavioral-gateway-harness }
 
-1. **Multi-node behavior checks.** The [v2.3.3 release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.3+event%3Apush) runs `scripts/gateway_e2e.py` on a multi-node kind cluster. See [Production readiness](production-readiness.md) for images, namespaces and checks.
+1. **Multi-node behavior checks.** The [v2.3.4 release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.4+event%3Apush) runs `scripts/gateway_e2e.py` on a multi-node kind cluster. See [Production readiness](production-readiness.md) for images, namespaces and checks.
 2. **Gateway API v1.6.1 conformance suite.** The repository includes a [Go test suite](../tests/gateway-conformance/conformance_test.go) pinned to `sigs.k8s.io/gateway-api/conformance v1.6.1` and a [wrapper script](../scripts/gateway_conformance.py). They support the `GATEWAY-HTTP` and `GATEWAY-GRPC` profiles and generate a standard YAML `ConformanceReport`. In v2.2.0 live cluster validation against `rgnix operator`, `HTTPRouteSimpleSameNamespace`, `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`, `HTTPRouteRequestPercentageMirror`, `GatewayInfrastructure`, `GatewayFrontendClientCertificateValidation`, and `TLSRouteSimpleSameNamespace` passed (**7/7**); `HTTPRouteCORS` passed **13/17** subtests (the remaining 4 belong to upstream's `cors-wildcard-methods-headers` route combining `allowOrigins: ["*"]` with `allowCredentials: true`, intentionally rejected fail-closed per CWE-942).
 
 ```sh

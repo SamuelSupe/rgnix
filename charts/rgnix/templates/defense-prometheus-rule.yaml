@@ -16,7 +16,7 @@ metadata:
 spec:
   groups:
     - name: rgnix.defense.waf_honeypot
-      interval: 30s
+      interval: {{ .Values.metrics.defensePrometheusRule.interval | default "30s" }}
       rules:
         - alert: RgnixDefenseBlockSpike
           expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="block"}[5m])) > {{ .Values.metrics.defensePrometheusRule.blockRateThreshold | default 10 }}
@@ -82,7 +82,7 @@ spec:
             summary: "Forensic OTLP log rate limiter dropping defense events"
             description: "Raise `forensic.maxEventsPerSecond` if full forensic capture is needed during an incident."
         - alert: RgnixDefenseGossipInvalidPackets
-          expr: rate(rgnix_defense_gossip_packets_total{direction="received",result="invalid"}[5m]) > 0.1
+          expr: rate(rgnix_defense_gossip_packets_total{direction="received",result="invalid"}[5m]) > {{ .Values.metrics.defensePrometheusRule.gossipInvalidRateThreshold | default 0.1 }}
           for: 2m
           labels:
             severity: critical
@@ -109,7 +109,7 @@ spec:
             summary: "Gateway replica fleet has not converged on the target configuration digest"
             description: "One or more serving replicas have not acknowledged the target configuration generation/digest within 2 minutes."
         - alert: RgnixSecurityPolicyWatchStale
-          expr: rgnix_config_fresh == 0 or max(rgnix_control_watch_unhealthy_seconds{kind=~"SecurityPolicy|Secret|Gateway"}) > 30
+          expr: rgnix_config_fresh == 0 or max(rgnix_control_watch_unhealthy_seconds{kind=~"SecurityPolicy|Secret|Gateway"}) > {{ .Values.metrics.defensePrometheusRule.watchStaleSecondsThreshold | default 30 }}
           for: 1m
           labels:
             severity: critical

@@ -7,7 +7,11 @@ pub fn doctor(interface: &str) -> Result<()> {
         !interface.is_empty() && interface.len() < libc::IFNAMSIZ,
         "invalid interface"
     );
-    let output = std::process::Command::new("ip")
+    let ip_bin = std::env::var("RGNIX_XDP_IP_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ip".to_owned());
+    let output = std::process::Command::new(ip_bin)
         .args(["-j", "-d", "link", "show", "dev", interface])
         .output()
         .context("iproute2 is required for interface diagnostics")?;
@@ -44,9 +48,11 @@ pub fn doctor(interface: &str) -> Result<()> {
 }
 pub fn status(admin: SocketAddr, ready: bool, health: bool) -> Result<()> {
     crate::tls_policy::init_crypto_provider();
+    let timeout_secs =
+        crate::runtime::env_parse_clamped("RGNIX_XDP_STATUS_TIMEOUT_SECS", 3u64, 1, 60);
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()?;
     if ready || health {
         client
@@ -70,7 +76,19 @@ pub fn status(admin: SocketAddr, ready: bool, health: bool) -> Result<()> {
 }
 pub fn replay(source: &Path, pcap: &Path, config: Option<&Path>, clang: &Path) -> Result<()> {
     let loaded = Loaded::configured(Inputs::read(source, config)?.prepare(clang, None)?, None)?;
-    let bytes = config::read_bounded(pcap, 64 * 1024 * 1024)?;
+    let max_pcap = crate::runtime::env_parse_clamped(
+        "RGNIX_XDP_REPLAY_MAX_BYTES",
+        64 * 1024 * 1024usize,
+        1024 * 1024,
+        512 * 1024 * 1024,
+    );
+    let max_frames = crate::runtime::env_parse_clamped(
+        "RGNIX_XDP_REPLAY_MAX_FRAMES",
+        10_000usize,
+        100,
+        1_000_000,
+    );
+    let bytes = config::read_bounded(pcap, max_pcap)?;
     ensure!(bytes.len() >= 24, "truncated PCAP header");
     let little = match &bytes[..4] {
         [0xd4, 0xc3, 0xb2, 0xa1] | [0x4d, 0x3c, 0xb2, 0xa1] => true,
@@ -90,8 +108,8 @@ pub fn replay(source: &Path, pcap: &Path, config: Option<&Path>, clang: &Path) -
     let mut index = 0;
     while offset < bytes.len() {
         ensure!(
-            index < 10000 && offset + 16 <= bytes.len(),
-            "PCAP exceeds 10000 frames or has a truncated record"
+            index < max_frames && offset + 16 <= bytes.len(),
+            "PCAP exceeds {max_frames} frames or has a truncated record"
         );
         let size = word(offset + 8) as usize;
         ensure!(

@@ -155,14 +155,20 @@ impl Bundle {
                 }
                 return Ok(existing.clone());
             }
+            let max_bundle = crate::runtime::env_parse_clamped(
+                "RGNIX_BUNDLE_MAX_BYTES",
+                16 * 1024 * 1024usize,
+                1024 * 1024,
+                256 * 1024 * 1024,
+            );
             let name = format!("asset-{}.{}", bundle.assets.len(), ext);
-            let remaining = (16 * 1024 * 1024usize).saturating_sub(*asset_bytes);
+            let remaining = max_bundle.saturating_sub(*asset_bytes);
             let bytes = crate::controls::read_bounded(original, remaining)
                 .with_context(|| original.display().to_string())?;
             *asset_bytes = asset_bytes.saturating_add(bytes.len());
             ensure!(
-                *asset_bytes <= 16 * 1024 * 1024,
-                "configuration assets exceed 16 MiB"
+                *asset_bytes <= max_bundle,
+                "configuration assets exceed {max_bundle} bytes"
             );
             bundle.assets.insert(name.clone(), bytes);
             if is_secret {
@@ -192,7 +198,11 @@ impl Bundle {
                         | "proxy_ssl_certificate_key"
                         | "proxy_ssl_trusted_certificate"
                 );
-                let asset = is_secret_directive || node.name == "rgnix_script";
+                let asset = is_secret_directive
+                    || matches!(
+                        node.name.as_str(),
+                        "rgnix_script" | "rgnix_acme_ca_certificate"
+                    );
                 if asset && node.args.len() == 1 && node.args[0] != "off" {
                     let original = base.join(&node.args[0]);
                     let ext = original
@@ -263,6 +273,18 @@ impl Bundle {
                                 seen,
                             )?;
                             *arg = format!("jwks={name}");
+                        } else if let Some(path) = arg.strip_prefix("ca_file=") {
+                            let original = base.join(path);
+                            let name = capture_asset(
+                                &original,
+                                "pem",
+                                false,
+                                secret_mode,
+                                bundle,
+                                asset_bytes,
+                                seen,
+                            )?;
+                            *arg = format!("ca_file={name}");
                         }
                     }
                 }
@@ -298,9 +320,15 @@ impl Bundle {
                 {
                     *path = base.join(&*path).to_string_lossy().into();
                 }
+                let max_bundle = crate::runtime::env_parse_clamped(
+                    "RGNIX_BUNDLE_MAX_BYTES",
+                    16 * 1024 * 1024usize,
+                    1024 * 1024,
+                    256 * 1024 * 1024,
+                );
                 ensure!(
-                    *asset_bytes <= 16 * 1024 * 1024,
-                    "configuration assets exceed 16 MiB"
+                    *asset_bytes <= max_bundle,
+                    "configuration assets exceed {max_bundle} bytes"
                 );
             }
             Ok(())

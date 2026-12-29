@@ -712,7 +712,13 @@ pub struct Watch(pub Arc<crate::runtime::Shared>);
 #[async_trait]
 impl BackgroundService for Watch {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let watch_ms = crate::runtime::env_parse_clamped(
+            "RGNIX_CONTROL_WATCH_INTERVAL_MS",
+            1000u64,
+            100,
+            60_000,
+        );
+        let mut tick = tokio::time::interval(Duration::from_millis(watch_ms));
         let mut last_errors = [String::new(), String::new(), String::new(), String::new()];
         let sync_auth_gauges = || {
             let auth = self.0.controls.auth.load();

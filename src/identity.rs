@@ -97,9 +97,11 @@ impl IdentityPolicy {
             .is_none_or(|r| r.allow)
     }
     pub fn validate(&self) -> Result<()> {
+        let max_cidrs =
+            crate::runtime::env_parse_clamped("RGNIX_IDENTITY_MAX_CIDRS", 256usize, 16, 65_536);
         ensure!(
-            self.trusted.len() <= 256 && self.access.len() <= 256,
-            "too many trusted proxies or access rules (maximum 256)"
+            self.trusted.len() <= max_cidrs && self.access.len() <= max_cidrs,
+            "too many trusted proxies or access rules (maximum {max_cidrs})"
         );
         http::header::HeaderName::from_bytes(self.header.as_bytes())?;
         Ok(())

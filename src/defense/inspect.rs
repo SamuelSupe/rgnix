@@ -75,7 +75,12 @@ struct EvalState<'a> {
 const MAX_HITS_PER_REQUEST: usize = 64;
 const WINDOW_OVERLAP_BYTES: usize = 512;
 const MAX_TOTAL_INSPECTED_BYTES: usize = crate::body::MAX_INSPECT_BYTES * 3;
-const MAX_DECOMPRESS_RATIO: usize = 32;
+fn max_decompress_ratio() -> usize {
+    static RATIO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RATIO.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_DECOMPRESS_RATIO", 32usize, 4, 1024)
+    })
+}
 const MIN_RATIO_CHECK_OUTPUT: usize = 4096;
 
 impl<'a> EvalState<'a> {
@@ -327,7 +332,7 @@ impl<'a> EvalState<'a> {
     ) {
         let mut overflowed = false;
         for (i, (key, val)) in url::form_urlencoded::parse(bytes).enumerate() {
-            if i >= waf::MAX_EXTRACTED_FIELDS {
+            if i >= waf::max_extracted_fields() {
                 overflowed = true;
                 self.tags.insert("hpp_overflow");
                 if hpp_hit {
@@ -415,7 +420,7 @@ impl<'a> EvalState<'a> {
                     let _ = IgnoredAny::deserialize(de)?;
                     return Ok(());
                 }
-                if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                if *self.seen >= waf::max_extracted_fields() {
                     *self.overflowed = true;
                     let _ = IgnoredAny::deserialize(de)?;
                     return Ok(());
@@ -451,7 +456,7 @@ impl<'a> EvalState<'a> {
             }
             fn visit_str<E>(self, s: &str) -> std::result::Result<(), E> {
                 if !s.is_empty() {
-                    if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                    if *self.seen >= waf::max_extracted_fields() {
                         *self.overflowed = true;
                         return Ok(());
                     }
@@ -480,7 +485,7 @@ impl<'a> EvalState<'a> {
             }
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<(), M::Error> {
                 while let Some(KeyCow(k)) = map.next_key::<KeyCow<'de>>()? {
-                    if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                    if *self.seen >= waf::max_extracted_fields() {
                         *self.overflowed = true;
                         let _ = map.next_value::<IgnoredAny>()?;
                         continue;
@@ -522,7 +527,7 @@ impl<'a> EvalState<'a> {
             }
             fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<(), S::Error> {
                 let mut i = 0usize;
-                while let Some(()) = if *self.seen >= waf::MAX_EXTRACTED_FIELDS {
+                while let Some(()) = if *self.seen >= waf::max_extracted_fields() {
                     let elem = seq.next_element::<IgnoredAny>()?;
                     if elem.is_some() {
                         *self.overflowed = true;
@@ -634,7 +639,7 @@ fn is_valid_shallow_json(bytes: &[u8]) -> bool {
             i += rel;
             if i > start {
                 non_empty_strings += 1;
-                if non_empty_strings >= waf::MAX_EXTRACTED_FIELDS {
+                if non_empty_strings >= waf::max_extracted_fields() {
                     return false;
                 }
             }
@@ -884,7 +889,7 @@ fn read_bounded_decompressed(
 ) -> DecompressOutcome {
     let mut out = Vec::with_capacity(compressed_len.min(out_cap));
     let mut buf = [0u8; 4096];
-    let ratio_limit = compressed_len.saturating_mul(MAX_DECOMPRESS_RATIO);
+    let ratio_limit = compressed_len.saturating_mul(max_decompress_ratio());
     loop {
         let want = (out_cap + 1).saturating_sub(out.len()).min(buf.len());
         if want == 0 {
@@ -1023,7 +1028,7 @@ fn inspect_multipart_body(
                         &fname,
                     );
                 }
-                if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                if self.inspected_items >= waf::max_extracted_fields() {
                     self.overflowed = true;
                     continue;
                 }
@@ -1055,7 +1060,7 @@ fn inspect_multipart_body(
                 self.part_is_file = any_file;
             }
             for h in self.ct_headers.drain(..) {
-                if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                if self.inspected_items >= waf::max_extracted_fields() {
                     self.overflowed = true;
                     continue;
                 }
@@ -1082,7 +1087,7 @@ fn inspect_multipart_body(
             };
             if !slice.is_empty() {
                 if !self.part_body_counted {
-                    if self.inspected_items >= waf::MAX_EXTRACTED_FIELDS {
+                    if self.inspected_items >= waf::max_extracted_fields() {
                         self.overflowed = true;
                     } else {
                         self.inspected_items += 1;
@@ -1398,7 +1403,7 @@ pub(crate) fn evaluate_slow_waf(
             if has_c || !waf::is_strictly_clean(val.as_bytes(), CleanMode::Cookie, e) {
                 let mut cookie_overflow = false;
                 for (seen, part) in val.split(';').enumerate() {
-                    if seen >= waf::MAX_EXTRACTED_FIELDS {
+                    if seen >= waf::max_extracted_fields() {
                         cookie_overflow = true;
                         break;
                     }
@@ -1801,7 +1806,7 @@ fn has_canary_cookie_candidate(c: &CompiledDefense, req: &RequestData) -> bool {
         && req
             .headers
             .iter_all("cookie")
-            .any(|v| v.contains(gossip::CANARY_PREFIX))
+            .any(|v| v.contains(gossip::canary_prefix()))
 }
 
 #[inline]
@@ -1872,7 +1877,7 @@ pub(crate) fn fast_check_clean(
         }
         let m = match (nb.len(), nb.first().copied().unwrap_or(0)) {
             (6, b'c') if name == "cookie" => {
-                if has_canary && val.contains(gossip::CANARY_PREFIX) {
+                if has_canary && val.contains(gossip::canary_prefix()) {
                     ovf = true;
                 }
                 Some((CleanMode::Cookie, 1u8 << 3))
@@ -2059,7 +2064,7 @@ fn has_canary_cookie_candidate_http(c: &CompiledDefense, headers: &http::HeaderM
     !c.canary_cookie_names.is_empty()
         && headers.get_all(http::header::COOKIE).iter().any(|v| {
             v.to_str()
-                .map_or(true, |s| s.contains(gossip::CANARY_PREFIX))
+                .map_or(true, |s| s.contains(gossip::canary_prefix()))
         })
 }
 
@@ -2195,7 +2200,7 @@ pub(crate) fn fast_check_clean_http(c: &CompiledDefense, view: &HttpDefenseView<
             }
             let m = match (nb.len(), nb.first().copied().unwrap_or(0)) {
                 (6, b'c') if name == "cookie" => {
-                    if has_canary && val.contains(gossip::CANARY_PREFIX) {
+                    if has_canary && val.contains(gossip::canary_prefix()) {
                         return false;
                     }
                     Some((CleanMode::Cookie, 1u8 << 3))

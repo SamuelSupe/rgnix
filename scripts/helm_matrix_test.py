@@ -406,7 +406,97 @@ def main() -> None:
             "mode=gateway", "metrics.experiments.enabled=true",
             f"metrics.experiments.{key}={invalid}",
         )
-    print("PASS: Helm mode/TLS/admission/RBAC/experiment metrics matrix tests passed")
+
+    # 6. OpenShift podSecurityContext=null, imagePullSecrets, custom ServiceAccount & runtime knobs.
+    os_docs = render(
+        "os",
+        "edge",
+        "mode=gateway",
+        "podSecurityContext=null",
+        "imagePullSecrets[0]=regcred",
+        "serviceAccount.create=true",
+        "serviceAccount.name=custom-sa",
+        "serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn=arn:aws:iam::123:role/gw",
+        "pdb.maxUnavailable=1",
+        "maxMirrors=128",
+        "rateLimitTableCapacity=65536",
+        "defense.taintTableCapacity=32768",
+        "defense.maxTarpitConcurrent=256",
+        "defense.forensicRingCapacity=4096",
+        "storage.cache.enabled=true",
+        "storage.cache.keysSizeBytes=33554432",
+        "storage.emptyDir.sizeLimit=2Gi",
+    )
+    os_deploy = find_one(os_docs, "Deployment", "os")
+    os_pod = os_deploy["spec"]["template"]["spec"]
+    assert "securityContext" not in os_pod, f"podSecurityContext=null must omit Pod securityContext: {os_pod.get('securityContext')}"
+    assert os_pod["imagePullSecrets"] == [{"name": "regcred"}]
+    assert os_pod["serviceAccountName"] == "custom-sa"
+    os_sa = find_one(os_docs, "ServiceAccount", "custom-sa")
+    assert os_sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] == "arn:aws:iam::123:role/gw"
+    os_pdb = find_one(os_docs, "PodDisruptionBudget", "os")
+    assert os_pdb["spec"]["maxUnavailable"] == 1 and "minAvailable" not in os_pdb["spec"]
+    os_args = os_pod["containers"][0]["args"]
+    for expected_flag in (
+        "--max-mirrors=128",
+        "--rate-limit-table-capacity=65536",
+        "--taint-table-capacity=32768",
+        "--max-tarpit-concurrent=256",
+        "--forensic-ring-capacity=4096",
+        "--cache-keys-size=33554432",
+    ):
+        assert expected_flag in os_args, f"missing {expected_flag} in {os_args}"
+    cache_vol = next(v for v in os_pod["volumes"] if v["name"] == "cache-storage")
+    assert cache_vol["emptyDir"]["sizeLimit"] == "2Gi"
+
+    # 7. Operator mode propagates extraArgs, reportReplicas, adminListen, listenHost, and imagePullSecrets.
+    op_ext_docs = render(
+        "op",
+        "rgnix-system",
+        "mode=operator",
+        "reportReplicas=true",
+        "adminListen=[::]:9091",
+        "imagePullSecrets[0]=corp-reg",
+        "extraArgs[0]=--data-plane-extra-arg=--require-pqc",
+        "operator.dataPlane.listenHost=::",
+        "operator.dataPlane.runtime.http3=true",
+    )
+    op_ext_deploy = find_one(op_ext_docs, "Deployment", "op")
+    op_ext_pod = op_ext_deploy["spec"]["template"]["spec"]
+    op_ext_args = op_ext_pod["containers"][0]["args"]
+    assert op_ext_pod["imagePullSecrets"] == [{"name": "corp-reg"}]
+    for expected_flag in (
+        "--admin-listen=[::]:9091",
+        "--admin-port=9091",
+        "--report-replicas=true",
+        "--data-plane-listen-host=::",
+        "--data-plane-image-pull-secret=corp-reg",
+        "--data-plane-extra-arg=--require-pqc",
+    ):
+        assert expected_flag in op_ext_args, f"missing {expected_flag} in {op_ext_args}"
+    op_ext_gpc = find_one(op_ext_docs, "GatewayProxyConfig", "op-dataplane-defaults", "rgnix-system")
+    assert op_ext_gpc["spec"]["runtime"]["http3"] is True
+
+    # 8. XDP DaemonSet initContainer sets resources and honors imagePullSecrets + custom hostPaths.
+    xdp_docs = render(
+        "edge",
+        "rgnix-system",
+        "xdp.enabled=true",
+        "xdp.image.tag=2.3.4",
+        "xdp.policyConfigMap=xdp-policy",
+        "imagePullSecrets[0]=xdp-reg",
+        "xdp.hostPaths.bpf=/custom/bpf",
+    )
+    xdp_ds = find_one(xdp_docs, "DaemonSet", "edge-xdp", "rgnix-system")
+    xdp_pod = xdp_ds["spec"]["template"]["spec"]
+    assert xdp_pod["imagePullSecrets"] == [{"name": "xdp-reg"}]
+    init_c = xdp_pod["initContainers"][0]
+    assert init_c["name"] == "verify-policy"
+    assert init_c["resources"]["limits"]["memory"] == "256Mi"
+    bpf_vol = next(v for v in xdp_pod["volumes"] if v["name"] == "bpf")
+    assert bpf_vol["hostPath"]["path"] == "/custom/bpf"
+
+    print("PASS: Helm mode/TLS/admission/RBAC/experiment/OpenShift/operator/XDP matrix tests passed")
 
 
 if __name__ == "__main__":

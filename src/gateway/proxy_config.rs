@@ -326,6 +326,25 @@ pub struct RuntimeConfigSpec {
     pub max_inflight: Option<u32>,
     pub max_plugin_instances: Option<u32>,
     pub extra_args: Vec<String>,
+    pub listen_host: Option<String>,
+    pub http_container_port: Option<u16>,
+    pub https_container_port: Option<u16>,
+    pub extra_port_base: Option<u16>,
+    pub http3: Option<bool>,
+    pub report_replicas: Option<bool>,
+}
+
+pub(crate) fn validate_listen_host(host: &str) -> Result<()> {
+    let trimmed = host.trim();
+    ensure!(!trimmed.is_empty(), "listenHost must not be empty");
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<std::net::IpAddr>().with_context(|| {
+        format!("listenHost must be an IP address (e.g. 0.0.0.0 or ::): {host:?}")
+    })?;
+    Ok(())
 }
 
 impl RuntimeConfigSpec {
@@ -345,6 +364,18 @@ impl RuntimeConfigSpec {
                 "runtime.maxPluginInstances must be 1..=1024"
             );
         }
+        if let Some(h) = &self.listen_host {
+            validate_listen_host(h)?;
+        }
+        if let Some(p) = self.http_container_port {
+            ensure!(p > 0, "runtime.httpContainerPort must be 1..=65535");
+        }
+        if let Some(p) = self.https_container_port {
+            ensure!(p > 0, "runtime.httpsContainerPort must be 1..=65535");
+        }
+        if let Some(p) = self.extra_port_base {
+            ensure!(p >= 1024, "runtime.extraPortBase must be 1024..=65535");
+        }
         ensure!(
             self.extra_args.len() <= 64,
             "runtime.extraArgs allows at most 64 entries"
@@ -361,6 +392,12 @@ impl RuntimeConfigSpec {
             max_inflight: ov.max_inflight.or(self.max_inflight),
             max_plugin_instances: ov.max_plugin_instances.or(self.max_plugin_instances),
             extra_args,
+            listen_host: ov.listen_host.clone().or_else(|| self.listen_host.clone()),
+            http_container_port: ov.http_container_port.or(self.http_container_port),
+            https_container_port: ov.https_container_port.or(self.https_container_port),
+            extra_port_base: ov.extra_port_base.or(self.extra_port_base),
+            http3: ov.http3.or(self.http3),
+            report_replicas: ov.report_replicas.or(self.report_replicas),
         }
     }
 }
@@ -383,11 +420,19 @@ pub(crate) fn validate_data_plane_extra_args(args: &[String]) -> Result<()> {
 pub struct ProxyConfigSpec {
     pub replicas: Option<i32>,
     pub image: Option<String>,
+    pub image_pull_policy: Option<String>,
+    pub image_pull_secrets: Vec<String>,
     pub service_account_name: Option<String>,
     pub priority_class_name: Option<String>,
     pub pod_annotations: BTreeMap<String, String>,
     pub resources: Option<Value>,
     pub pod_security_context: Option<Value>,
+    pub env: Vec<Value>,
+    pub volumes: Vec<Value>,
+    pub volume_mounts: Vec<Value>,
+    pub strategy: Option<Value>,
+    pub min_ready_seconds: Option<i32>,
+    pub probes: Option<Value>,
     pub node_selector: BTreeMap<String, String>,
     pub tolerations: Vec<Value>,
     pub affinity: Option<Value>,
@@ -414,7 +459,7 @@ impl ProxyConfigSpec {
 
     pub fn validate(&self) -> Result<()> {
         if let Some(r) = self.replicas {
-            ensure!((1..=100).contains(&r), "replicas must be 1..=100");
+            ensure!((1..=1000).contains(&r), "replicas must be 1..=1000");
         }
         if let Some(img) = &self.image {
             ensure!(
@@ -422,6 +467,20 @@ impl ProxyConfigSpec {
                 "invalid data-plane image"
             );
         }
+        if let Some(pp) = &self.image_pull_policy {
+            ensure!(
+                matches!(pp.as_str(), "Always" | "IfNotPresent" | "Never"),
+                "imagePullPolicy must be Always, IfNotPresent, or Never"
+            );
+        }
+        ensure!(
+            self.image_pull_secrets.len() <= 32
+                && self
+                    .image_pull_secrets
+                    .iter()
+                    .all(|s| crate::tenancy::dns_subdomain_name(s)),
+            "invalid imagePullSecrets"
+        );
         if let Some(sa) = &self.service_account_name {
             ensure!(
                 crate::tenancy::dns_subdomain_name(sa),
@@ -439,6 +498,30 @@ impl ProxyConfigSpec {
         }
         if let Some(psc) = &self.pod_security_context {
             ensure!(psc.is_object(), "podSecurityContext must be an object");
+        }
+        ensure!(
+            self.env.len() <= 128 && self.env.iter().all(Value::is_object),
+            "env must contain at most 128 EnvVar objects"
+        );
+        ensure!(
+            self.volumes.len() <= 64 && self.volumes.iter().all(Value::is_object),
+            "volumes must contain at most 64 Volume objects"
+        );
+        ensure!(
+            self.volume_mounts.len() <= 64 && self.volume_mounts.iter().all(Value::is_object),
+            "volumeMounts must contain at most 64 VolumeMount objects"
+        );
+        if let Some(st) = &self.strategy {
+            ensure!(st.is_object(), "strategy must be an object");
+        }
+        if let Some(mrs) = self.min_ready_seconds {
+            ensure!(
+                (0..=3600).contains(&mrs),
+                "minReadySeconds must be 0..=3600"
+            );
+        }
+        if let Some(pr) = &self.probes {
+            ensure!(pr.is_object(), "probes must be an object");
         }
         if let Some(aff) = &self.affinity {
             ensure!(aff.is_object(), "affinity must be an object");
@@ -477,9 +560,24 @@ impl ProxyConfigSpec {
         pod_annotations.extend(ov.pod_annotations.clone());
         let mut node_selector = self.node_selector.clone();
         node_selector.extend(ov.node_selector.clone());
+        let mut env = self.env.clone();
+        env.extend(ov.env.clone());
+        let mut volumes = self.volumes.clone();
+        volumes.extend(ov.volumes.clone());
+        let mut volume_mounts = self.volume_mounts.clone();
+        volume_mounts.extend(ov.volume_mounts.clone());
         Self {
             replicas: ov.replicas.or(self.replicas),
             image: ov.image.clone().or_else(|| self.image.clone()),
+            image_pull_policy: ov
+                .image_pull_policy
+                .clone()
+                .or_else(|| self.image_pull_policy.clone()),
+            image_pull_secrets: if ov.image_pull_secrets.is_empty() {
+                self.image_pull_secrets.clone()
+            } else {
+                ov.image_pull_secrets.clone()
+            },
             service_account_name: ov
                 .service_account_name
                 .clone()
@@ -494,6 +592,12 @@ impl ProxyConfigSpec {
                 .pod_security_context
                 .clone()
                 .or_else(|| self.pod_security_context.clone()),
+            env,
+            volumes,
+            volume_mounts,
+            strategy: ov.strategy.clone().or_else(|| self.strategy.clone()),
+            min_ready_seconds: ov.min_ready_seconds.or(self.min_ready_seconds),
+            probes: ov.probes.clone().or_else(|| self.probes.clone()),
             node_selector,
             tolerations: if ov.tolerations.is_empty() {
                 self.tolerations.clone()

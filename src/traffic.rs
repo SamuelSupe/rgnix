@@ -31,6 +31,19 @@ pub struct ExternalRateLimit {
     pub ca_pem: Option<String>,
 }
 
+pub(crate) fn k8s_cluster_domain() -> String {
+    ["RGNIX_K8S_CLUSTER_DOMAIN", "KUBERNETES_CLUSTER_DOMAIN"]
+        .into_iter()
+        .find_map(|var| std::env::var(var).ok())
+        .map(|raw| raw.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|dom| {
+            !dom.is_empty()
+                && dom.len() <= 253
+                && dom.split('.').all(crate::tenancy::namespace_name)
+        })
+        .unwrap_or_else(|| "cluster.local".to_owned())
+}
+
 impl ExternalRateLimit {
     pub fn parse_args(args: &[&str]) -> Result<Self> {
         Self::parse_args_with_base(args, None)
@@ -551,6 +564,14 @@ const TOKEN_SCALE: u64 = 1_000_000_000;
 const IDLE_BUCKET_MAX_TTL_NS: u64 = 60_000_000_000;
 const SHARDS: usize = 256;
 
+#[inline]
+fn gossip_dirty_cap_per_shard() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_GOSSIP_DIRTY_CAP_PER_SHARD", 64usize, 16, 4096)
+    })
+}
+
 #[inline(always)]
 fn refill_tokens(tokens: u64, dt: Duration, rps: u32, bn: u64) -> u64 {
     let add = if dt.as_secs() == 0 {
@@ -608,7 +629,7 @@ impl Table {
                 }
                 if b.evict_at <= now {
                     if let Some(rm) = buckets.remove(&key) {
-                        if rm.gossip_pending > 0 && m.ev.len() < 64 {
+                        if rm.gossip_pending > 0 && m.ev.len() < gossip_dirty_cap_per_shard() {
                             m.ev.push(gossip::mk(key, rm.gossip_pending, rm.per_second, rm.burst));
                         }
                         removed += 1;
@@ -797,7 +818,7 @@ fn consume_rate(
     if r.scope == RateScope::Gossip {
         if b.gossip_pending > 0 {
             b.gossip_pending = b.gossip_pending.saturating_add(1);
-        } else if m.dirty.len() < 64 {
+        } else if m.dirty.len() < gossip_dirty_cap_per_shard() {
             m.dirty.push(id);
             b.gossip_pending = 1;
             has_gossip.store(true, Release);

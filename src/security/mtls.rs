@@ -100,7 +100,9 @@ fn min_remaining_secs_verified(
             check(cert);
         }
     }
-    min_secs.clamp(0, 60)
+    let max_secs =
+        crate::runtime::env_parse_clamped("RGNIX_MTLS_VERIFY_CACHE_MAX_SECS", 60i64, 0, 86_400);
+    min_secs.clamp(0, max_secs)
 }
 fn set_verify_store_shared(ssl: &mut SslRef, store: &X509StoreRef) -> Result<()> {
     unsafe extern "C" {

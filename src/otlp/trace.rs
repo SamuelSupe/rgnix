@@ -80,7 +80,9 @@ impl Trace {
     }
 
     pub fn push_custom_attribute(&mut self, key: &str, value: &str) {
-        if self.custom_attributes.len() < 8 {
+        let cap =
+            crate::runtime::env_parse_clamped("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", 8usize, 1, 256);
+        if self.custom_attributes.len() < cap {
             self.custom_attributes.push(string_attribute(key, value));
         }
     }

@@ -10,7 +10,14 @@ use std::{
     sync::{Arc, Weak, atomic::Ordering},
 };
 
-const LIMIT: usize = 2048;
+fn runtime_object_limit(telemetry_limit: usize) -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_TELEMETRY_RUNTIME_MAX_OBJECTS",
+        telemetry_limit.max(2048),
+        128,
+        65_536,
+    )
+}
 const GAUGES: &[(&str, &str, &[&str])] = &[
     ("rgnix_engine_info", "Selected HTTP engine", &["engine"]),
     (
@@ -147,7 +154,7 @@ impl RuntimeCollector {
                 limits.max_inflight,
                 limits.max_plugin_instances,
                 limits.max_mirrors,
-                2,
+                crate::runtime::max_concurrent_simulations(),
             ],
             descs: gauges()?
                 .values()
@@ -156,6 +163,16 @@ impl RuntimeCollector {
         })
     }
 }
+fn build_mode_label(file_mode: bool, has_gateway: bool) -> &'static str {
+    if file_mode {
+        "standalone"
+    } else if has_gateway {
+        "gateway"
+    } else {
+        "ingress"
+    }
+}
+
 impl Collector for RuntimeCollector {
     fn desc(&self) -> Vec<&Desc> {
         self.descs.iter().collect()
@@ -171,16 +188,13 @@ impl Collector for RuntimeCollector {
             metrics[name].with_label_values(labels).set(value);
         };
         let snapshot = shared.snapshot.load_full();
+        let object_limit = runtime_object_limit(shared.telemetry.label_limit());
         set("rgnix_engine_info", &["hyper"], 1.0);
         set(
             "rgnix_build_info",
             &[
                 env!("CARGO_PKG_VERSION"),
-                if shared.file_mode {
-                    "standalone"
-                } else {
-                    "ingress"
-                },
+                build_mode_label(shared.file_mode, snapshot.gateway.is_some()),
                 std::env::consts::ARCH,
                 std::env::consts::OS,
             ],
@@ -236,7 +250,7 @@ impl Collector for RuntimeCollector {
             );
             set("rgnix_budget_limit", &[budget], limit as f64);
         }
-        for (name, backend) in snapshot.backends.iter().take(LIMIT) {
+        for (name, backend) in snapshot.backends.iter().take(object_limit) {
             let value = backend.observation();
             for (state, count) in [
                 ("total", value.endpoints),
@@ -259,9 +273,9 @@ impl Collector for RuntimeCollector {
         set(
             "rgnix_metrics_omitted",
             &["backends"],
-            snapshot.backends.len().saturating_sub(LIMIT) as f64,
+            snapshot.backends.len().saturating_sub(object_limit) as f64,
         );
-        let (tenant_count, tenants) = shared.tenants.observations(LIMIT);
+        let (tenant_count, tenants) = shared.tenants.observations(object_limit);
         for tenant in tenants {
             let quota = tenant.quota.load();
             for ((resource, active), limit) in ["request", "plugin", "auth", "mirror"]
@@ -292,7 +306,7 @@ impl Collector for RuntimeCollector {
         set(
             "rgnix_metrics_omitted",
             &["namespaces"],
-            tenant_count.saturating_sub(LIMIT) as f64,
+            tenant_count.saturating_sub(object_limit) as f64,
         );
         if shared.file_mode {
             let (entries, capacity) = shared.traffic.observation();
@@ -315,7 +329,7 @@ impl Collector for RuntimeCollector {
                 )
             })
             .collect();
-        for (owner, state) in rollouts.iter().take(LIMIT) {
+        for (owner, state) in rollouts.iter().take(object_limit) {
             let progress = state.progress();
             let waiting = state
                 .policy
@@ -342,7 +356,7 @@ impl Collector for RuntimeCollector {
         set(
             "rgnix_metrics_omitted",
             &["rollouts"],
-            rollouts.len().saturating_sub(LIMIT) as f64,
+            rollouts.len().saturating_sub(object_limit) as f64,
         );
         let controls = shared.controls.active.load();
         let results = shared
@@ -385,7 +399,7 @@ impl Collector for RuntimeCollector {
             &[],
             shared.telemetry.label_limit() as f64,
         );
-        for host in snapshot.certificates.iter().take(LIMIT) {
+        for host in snapshot.certificates.iter().take(object_limit) {
             let listener = host.listener.to_string();
             let labels = [listener.as_str(), host.name.as_str()];
             set(
@@ -409,6 +423,53 @@ impl Collector for RuntimeCollector {
                 );
             }
         }
+        set(
+            "rgnix_metrics_omitted",
+            &["certificates"],
+            snapshot.certificates.len().saturating_sub(object_limit) as f64,
+        );
         metrics.values().flat_map(Collector::collect).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_collector_reports_gateway_mode_and_certificate_omissions() {
+        assert_eq!(build_mode_label(true, false), "standalone");
+        assert_eq!(build_mode_label(false, true), "gateway");
+        assert_eq!(build_mode_label(false, false), "ingress");
+
+        let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        snap.gateway = Some(crate::gateway::Routing::default());
+        let shared = Shared::for_test(snap);
+        let collector = RuntimeCollector::new(&shared, &Limits::for_test()).unwrap();
+        let families = collector.collect();
+        let build_info = families
+            .iter()
+            .find(|f| f.name() == "rgnix_build_info")
+            .expect("rgnix_build_info");
+        let mode_label = build_info.get_metric()[0]
+            .get_label()
+            .iter()
+            .find(|l| l.name() == "mode")
+            .map(|l| l.value())
+            .unwrap();
+        assert_eq!(mode_label, build_mode_label(shared.file_mode, true));
+
+        let omitted = families
+            .iter()
+            .find(|f| f.name() == "rgnix_metrics_omitted")
+            .expect("rgnix_metrics_omitted");
+        assert!(
+            omitted.get_metric().iter().any(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "kind" && l.value() == "certificates")
+            }),
+            "expected rgnix_metrics_omitted{{kind=\"certificates\"}}"
+        );
     }
 }

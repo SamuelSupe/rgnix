@@ -258,14 +258,26 @@ pub(crate) fn upgrade(
                     match first { Some(response) => Ok::<_, std::convert::Infallible>(response), None => super::request::serve(&listener, request.map(Payload::Incoming), peer, state).await }
                 }
             });
+            let max_hdr = super::downstream_max_header_buf_size();
             let mut builder = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
             builder
-                .timer(hyper_util::rt::TokioTimer::new())
-                .keep_alive_interval(Duration::from_secs(30))
-                .keep_alive_timeout(Duration::from_secs(15))
+                .timer(super::io::CoarseHyperTimer)
+                .keep_alive_interval(super::h2_keepalive_interval())
+                .keep_alive_timeout(super::h2_keepalive_timeout())
                 .keep_alive_while_idle(false)
-                .max_header_list_size(65536)
+                .max_concurrent_streams(super::h2_max_concurrent_streams())
+                .max_header_list_size(max_hdr.min(u32::MAX as usize) as u32)
+                .adaptive_window(super::h2_adaptive_window())
                 .enable_connect_protocol();
+            if let Some(win) = super::h2_initial_stream_window() {
+                builder.initial_stream_window_size(win);
+            }
+            if let Some(win) = super::h2_initial_conn_window() {
+                builder.initial_connection_window_size(win);
+            }
+            if let Some(frame) = super::h2_max_frame_size() {
+                builder.max_frame_size(frame);
+            }
             let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
             tokio::pin!(connection);
             tokio::select! {

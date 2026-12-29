@@ -28,6 +28,10 @@ pub(crate) fn max_admission_concurrency() -> usize {
     env_parse_clamped("RGNIX_MAX_ADMISSION_CONCURRENCY", 32, 1, 512)
 }
 
+pub(crate) fn max_concurrent_simulations() -> usize {
+    env_parse_clamped("RGNIX_MAX_CONCURRENT_SIMULATIONS", 2, 1, 128)
+}
+
 #[derive(Clone, clap::Args)]
 pub struct Limits {
     #[command(flatten)]
@@ -114,11 +118,17 @@ pub struct Limits {
     #[arg(long, env = "RGNIX_IO_URING_SEND_ZC", default_value_t = false)]
     pub io_uring_send_zc: bool,
     /// Maximum concurrent asynchronous deception tarpit streams process-wide.
-    #[arg(long, default_value_t = crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT)]
+    #[arg(long, env = "RGNIX_MAX_TARPIT_CONCURRENT", default_value_t = crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT)]
     pub max_tarpit_concurrent: usize,
     /// Maximum capacity of the dual-scope sharded TTL taint table.
-    #[arg(long, default_value_t = crate::defense::taint::DEFAULT_TAINT_CAPACITY)]
+    #[arg(long, env = "RGNIX_TAINT_TABLE_CAPACITY", default_value_t = crate::defense::taint::DEFAULT_TAINT_CAPACITY)]
     pub taint_table_capacity: usize,
+    /// Maximum entries retained in the in-memory WAF/honeypot forensic event ring buffer.
+    #[arg(long, env = "RGNIX_FORENSIC_RING_CAPACITY", default_value_t = crate::defense::forensic::DEFAULT_FORENSIC_RING_CAPACITY)]
+    pub forensic_ring_capacity: usize,
+    /// Maximum unique rate-limit keys tracked by the process-wide route rate limiter.
+    #[arg(long, env = "RGNIX_RATE_LIMIT_TABLE_CAPACITY", default_value_t = 16384)]
+    pub rate_limit_table_capacity: usize,
     /// Optional UDP bind address enabling HMAC-authenticated multi-replica taint gossip sync.
     #[arg(long, env = "RGNIX_DEFENSE_GOSSIP_BIND")]
     pub defense_gossip_bind: Option<SocketAddr>,
@@ -174,6 +184,8 @@ impl Limits {
             io_uring_send_zc: false,
             max_tarpit_concurrent: crate::defense::deception::DEFAULT_MAX_TARPIT_CONCURRENT,
             taint_table_capacity: crate::defense::taint::DEFAULT_TAINT_CAPACITY,
+            forensic_ring_capacity: crate::defense::forensic::DEFAULT_FORENSIC_RING_CAPACITY,
+            rate_limit_table_capacity: 16384,
             defense_gossip_bind: None,
             defense_gossip_port: crate::defense::gossip::DEFAULT_GOSSIP_PORT,
             defense_gossip_peers: vec![],

@@ -53,7 +53,7 @@ pub enum Command {
         kernel: bool,
         #[arg(long)]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "clang")]
+        #[arg(long, default_value = "clang", env = "RGNIX_XDP_CLANG")]
         clang: PathBuf,
     },
     /// Own one interface attachment until exit; SIGHUP atomically replaces this policy.
@@ -63,13 +63,13 @@ pub enum Command {
         interface: String,
         #[arg(long, value_enum, default_value = "native")]
         mode: Mode,
-        #[arg(long, default_value = "127.0.0.1:9191")]
+        #[arg(long, default_value = "127.0.0.1:9191", env = "RGNIX_XDP_ADMIN")]
         admin: SocketAddr,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(0..=3600))]
         watch_interval: u64,
-        #[arg(long)]
+        #[arg(long, env = "RGNIX_XDP_PIN_DIR")]
         pin_dir: Option<PathBuf>,
         #[arg(long, env = "RGNIX_XDP_LOCK_DIR")]
         lock_dir: Option<PathBuf>,
@@ -79,11 +79,11 @@ pub enum Command {
         history_dir: Option<PathBuf>,
         #[command(flatten)]
         otlp: crate::otlp::Options,
-        #[arg(long, default_value = "clang")]
+        #[arg(long, default_value = "clang", env = "RGNIX_XDP_CLANG")]
         clang: PathBuf,
-        #[arg(long)]
+        #[arg(long, env = "RGNIX_XDP_BAN_SOCKET")]
         ban_socket: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, env = "RGNIX_XDP_BAN_SOCKET_GID")]
         ban_socket_gid: Option<u32>,
     },
     /// Execute a raw Ethernet frame through the real kernel program without attaching.
@@ -105,7 +105,7 @@ pub enum Command {
     },
     /// Read the agent's actual and desired revisions, errors, and rule counters.
     Status {
-        #[arg(long, default_value = "127.0.0.1:9191")]
+        #[arg(long, default_value = "127.0.0.1:9191", env = "RGNIX_XDP_ADMIN")]
         admin: SocketAddr,
         #[arg(long, conflicts_with = "health")]
         ready: bool,

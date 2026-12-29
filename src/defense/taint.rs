@@ -16,12 +16,35 @@ use std::{
 const SHARDS: usize = 64;
 const MIN_FILTER_WORDS: usize = 8;
 const FILTER_BITS_PER_ENTRY: usize = 16;
-const XDP_BAN_COOLDOWN: Duration = Duration::from_secs(30);
 pub(crate) const MAX_TAINT_TTL: Duration = Duration::from_secs(30 * 86_400);
 pub const DEFAULT_TAINT_CAPACITY: usize = 65_536;
 pub const MIN_TAINT_CAPACITY: usize = 16;
 pub const MAX_TAINT_CAPACITY: usize = 1_048_576;
 const MAX_LIST_ENTRIES: usize = 500;
+
+fn xdp_ban_cooldown() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_DEFENSE_XDP_BAN_COOLDOWN_SECS",
+        30u64,
+        1,
+        3600,
+    ))
+}
+
+pub fn taint_ipv6_prefix() -> u8 {
+    crate::runtime::env_parse_clamped("RGNIX_DEFENSE_TAINT_IPV6_PREFIX", 64u8, 48, 128)
+}
+
+#[inline]
+pub(crate) fn mask_v6_prefix(v: Ipv6Addr, prefix: u8) -> u128 {
+    let prefix = prefix.clamp(48, 128);
+    let bits = u128::from(v);
+    if prefix == 128 {
+        bits
+    } else {
+        bits & (!0u128 << (128 - prefix))
+    }
+}
 
 #[cold]
 #[inline(never)]
@@ -101,6 +124,7 @@ impl TaintKeyMode {
 pub enum IpKey {
     V4(u32),
     V6Prefix64(u64),
+    V6Masked(u128, u8),
 }
 impl IpKey {
     /// Sentinel used for pure cookie-keyed entries (`TaintKeyMode::Cookie`) independent of client IP.
@@ -108,9 +132,21 @@ impl IpKey {
 
     #[inline]
     pub fn from_ip(ip: IpAddr) -> Self {
+        Self::from_ip_with_v6_prefix(ip, taint_ipv6_prefix())
+    }
+
+    #[inline]
+    pub fn from_ip_with_v6_prefix(ip: IpAddr, prefix: u8) -> Self {
         match crate::identity::canonical_ip(ip) {
             IpAddr::V4(v) => Self::V4(u32::from(v)),
-            IpAddr::V6(v) => Self::V6Prefix64((u128::from(v) >> 64) as u64),
+            IpAddr::V6(v) => {
+                let p = prefix.clamp(48, 128);
+                if p == 64 {
+                    Self::V6Prefix64((u128::from(v) >> 64) as u64)
+                } else {
+                    Self::V6Masked(mask_v6_prefix(v, p), p)
+                }
+            }
         }
     }
 
@@ -119,6 +155,8 @@ impl IpKey {
             Self::V4(0) => "<cookie>".into(),
             Self::V4(v) => Ipv4Addr::from(v).to_string(),
             Self::V6Prefix64(p) => format!("{}/64", Ipv6Addr::from(u128::from(p) << 64)),
+            Self::V6Masked(a, 128) => Ipv6Addr::from(a).to_string(),
+            Self::V6Masked(a, p) => format!("{}/{p}", Ipv6Addr::from(a)),
         }
     }
 }
@@ -133,7 +171,7 @@ fn canonical_taint_key_v6(ip: IpAddr) -> Option<IpKey> {
                 || v.is_unspecified()
                 || v.is_multicast()
                 || (v.segments()[0] & 0xffc0) == 0xfe80;
-            (!bad).then(|| IpKey::V6Prefix64((u128::from(v) >> 64) as u64))
+            (!bad).then(|| IpKey::from_ip_with_v6_prefix(IpAddr::V6(v), taint_ipv6_prefix()))
         }
     }
 }
@@ -213,6 +251,13 @@ impl TaintKey {
         let mut z = match ip {
             IpKey::V4(v) => base ^ u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15),
             IpKey::V6Prefix64(v) => base ^ v.wrapping_mul(0x517c_c1b7_2722_0a95),
+            IpKey::V6Masked(a, p) => {
+                let hi = (a >> 64) as u64;
+                let lo = a as u64;
+                base ^ hi.wrapping_mul(0x517c_c1b7_2722_0a95)
+                    ^ lo.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ u64::from(p)
+            }
         };
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -555,6 +600,10 @@ impl TaintTable {
             IpKey::V4(u) => canonical_taint_key(IpAddr::V4(Ipv4Addr::from(u))).is_some(),
             IpKey::V6Prefix64(p) => {
                 canonical_taint_key(IpAddr::V6(Ipv6Addr::from(u128::from(p) << 64))).is_some()
+            }
+            IpKey::V6Masked(a, p) => {
+                (48..=128).contains(&p)
+                    && canonical_taint_key(IpAddr::V6(Ipv6Addr::from(a))).is_some()
             }
         }
     }
@@ -910,7 +959,7 @@ impl TaintTable {
         e.level = e.level.max(min_lvl).max(comp);
         let cooled = e
             .last_xdp_ban
-            .is_none_or(|l| now.duration_since(l) >= XDP_BAN_COOLDOWN);
+            .is_none_or(|l| now.duration_since(l) >= xdp_ban_cooldown());
         let emit = e.level == TaintLevel::Banned && cooled;
         if emit {
             e.last_xdp_ban = Some(now);
@@ -1162,15 +1211,23 @@ type FeedbackMap = HashMap<(u64, IpKey, u64), FeedbackBucket>;
 
 pub struct ResponseFeedbackTracker {
     shards: [Mutex<FeedbackMap>; RF_SHARDS],
+    max_per_shard: usize,
 }
 impl Default for ResponseFeedbackTracker {
     fn default() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-        }
+        Self::with_capacity(RF_SHARDS * RF_MAX_PER_SHARD)
     }
 }
 impl ResponseFeedbackTracker {
+    pub fn with_capacity(total_capacity: usize) -> Self {
+        let per_shard = total_capacity
+            .clamp(RF_SHARDS, 2_097_152)
+            .div_ceil(RF_SHARDS);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            max_per_shard: per_shard,
+        }
+    }
     /// Records a 404 or 401/403 response (IP-only key) and returns `Some(trigger)` when threshold is reached.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
@@ -1231,9 +1288,9 @@ impl ResponseFeedbackTracker {
         let key = (rh, ipk, disc);
         let idx = (TaintKey::from_parts(scope, rh, ipk, disc).mix() as usize) & (RF_SHARDS - 1);
         let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= RF_MAX_PER_SHARD && !map.contains_key(&key) {
+        if map.len() >= self.max_per_shard && !map.contains_key(&key) {
             map.retain(|_, b| now.duration_since(b.window_start) < window);
-            if map.len() >= RF_MAX_PER_SHARD
+            if map.len() >= self.max_per_shard
                 && let Some(oldest) = map
                     .iter()
                     .min_by_key(|(_, b)| b.window_start)
@@ -1370,6 +1427,32 @@ mod tests {
         assert!(
             fps < 150,
             "Bloom filter FP rate too high at default capacity: {fps}/{probes}"
+        );
+    }
+
+    #[test]
+    fn ipv6_taint_prefix_supports_per_host_128_and_custom_masks() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        // Default /64 collapses both hosts into the same prefix key.
+        assert_eq!(
+            IpKey::from_ip_with_v6_prefix(a, 64),
+            IpKey::from_ip_with_v6_prefix(b, 64)
+        );
+        // /128 keeps distinct IPv6 hosts isolated.
+        assert_ne!(
+            IpKey::from_ip_with_v6_prefix(a, 128),
+            IpKey::from_ip_with_v6_prefix(b, 128)
+        );
+        // /56 masks both to the same /56 network while differing from another /56.
+        let c: IpAddr = "2001:db8:1:ff00::1".parse().unwrap();
+        assert_eq!(
+            IpKey::from_ip_with_v6_prefix(a, 56),
+            IpKey::from_ip_with_v6_prefix(b, 56)
+        );
+        assert_ne!(
+            IpKey::from_ip_with_v6_prefix(a, 56),
+            IpKey::from_ip_with_v6_prefix(c, 56)
         );
     }
 }

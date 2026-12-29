@@ -31,7 +31,7 @@ pub(super) async fn run(
 ) {
     let reporter = Reporter::new(client, options, telemetry.clone());
     let mut published_events = BTreeSet::new();
-    let mut ticker = tokio::time::interval(Duration::from_secs(10));
+    let mut ticker = tokio::time::interval(super::k8s::lease_renew_interval());
     loop {
         tokio::select! {
             _=shutdown.changed()=>break,
@@ -39,12 +39,13 @@ pub(super) async fn run(
             _=ticker.tick()=>{},
         }
         let (diagnostics, ingresses) = changed.borrow_and_update().clone();
+        let timeout = super::k8s::k8s_api_timeout();
         let (events, status) = tokio::select! {
             _ = shutdown.changed() => break,
             result = async {
                 tokio::join!(
                     tokio::time::timeout(
-                        Duration::from_secs(5),
+                        timeout,
                         reporter.events(diagnostics, &mut published_events),
                     ),
                     reporter.update_status(&ingresses),
@@ -162,7 +163,7 @@ impl Reporter {
         .await
     }
     async fn update_status(&self, ingresses: &[Arc<Ingress>]) -> Result<()> {
-        let timeout = Duration::from_secs(5);
+        let timeout = super::k8s::k8s_api_timeout();
         if !self.leader(timeout).await? {
             return Ok(());
         }
@@ -211,8 +212,8 @@ impl Reporter {
                 }
             })
             .collect();
-        let mut updates = stream::iter(updates).buffer_unordered(8);
-        let period = Duration::from_secs(10);
+        let mut updates = stream::iter(updates).buffer_unordered(super::k8s::status_concurrency());
+        let period = super::k8s::lease_renew_interval();
         let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tokio::select! {

@@ -490,20 +490,39 @@ impl Telemetry {
         self.files.access(path, line);
     }
     pub(crate) fn allow_plugin_log(&self, namespace: &str) -> bool {
+        static CONFIG: std::sync::OnceLock<(usize, f64, f64)> = std::sync::OnceLock::new();
+        let &(max_ns, rate, burst) = CONFIG.get_or_init(|| {
+            let max_ns = crate::runtime::env_parse_clamped(
+                "RGNIX_PLUGIN_LOG_MAX_NAMESPACES",
+                1024usize,
+                16,
+                65_536,
+            );
+            let rate = crate::runtime::env_parse_clamped(
+                "RGNIX_PLUGIN_LOG_RATE_PER_SEC",
+                100u64,
+                1,
+                100_000,
+            ) as f64;
+            let burst =
+                crate::runtime::env_parse_clamped("RGNIX_PLUGIN_LOG_BURST", 200u64, 1, 1_000_000)
+                    as f64;
+            (max_ns, rate, burst.max(rate))
+        });
         let mut buckets = self
             .plugin_log_bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
-        if buckets.len() >= 1024 && !buckets.contains_key(namespace) {
+        if buckets.len() >= max_ns && !buckets.contains_key(namespace) {
             buckets.retain(|_, (last, _)| now.duration_since(*last).as_secs() < 60);
-            if buckets.len() >= 1024 {
+            if buckets.len() >= max_ns {
                 return false;
             }
         }
-        let (last, tokens) = buckets.entry(namespace.to_owned()).or_insert((now, 100.0));
+        let (last, tokens) = buckets.entry(namespace.to_owned()).or_insert((now, rate));
         let elapsed = now.duration_since(*last).as_secs_f64();
-        *tokens = (*tokens + elapsed * 100.0).min(200.0);
+        *tokens = (*tokens + elapsed * rate).min(burst);
         *last = now;
         if *tokens >= 1.0 {
             *tokens -= 1.0;

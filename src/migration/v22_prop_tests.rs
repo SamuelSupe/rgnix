@@ -1169,6 +1169,7 @@ fn prop_topology_rbac_isolation_bounds_dedup_and_secret_minimization() {
                 "-----BEGIN CERTIFICATE-----\nSECRET_CA_PEM\n-----END CERTIFICATE-----".into(),
             ),
             check_interval_secs: 3600,
+            ..Default::default()
         });
         for i in 0..4usize {
             let addr: SocketAddr = format!("10.0.0.{}:8080", i + 1).parse().unwrap();

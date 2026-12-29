@@ -41,7 +41,53 @@ use tower_service::Service;
 pub const GRPC_PATH: &str = "/envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_INFLIGHT_RPCS: usize = 128;
-const DNS_CACHE_TTL: Duration = Duration::from_secs(15);
+fn rls_dns_cache_ttl() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_RLS_DNS_CACHE_TTL_SECS",
+        15u64,
+        1,
+        3600,
+    ))
+}
+
+fn rls_h2_keepalive_interval() -> Option<Duration> {
+    let secs =
+        crate::runtime::env_parse_clamped("RGNIX_RLS_H2_KEEPALIVE_INTERVAL_SECS", 30u64, 0, 600);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+fn rls_h2_keepalive_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_RLS_H2_KEEPALIVE_TIMEOUT_SECS",
+        10u64,
+        1,
+        300,
+    ))
+}
+
+fn rls_pool_idle_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_RLS_POOL_IDLE_TIMEOUT_SECS",
+        60u64,
+        5,
+        3600,
+    ))
+}
+
+fn rls_pool_max_idle_per_host() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_RLS_POOL_MAX_IDLE_PER_HOST", 16usize, 0, 1024)
+}
+
+fn rls_allow_cidrs() -> Vec<ipnet::IpNet> {
+    std::env::var("RGNIX_RLS_ALLOW_CIDRS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
 const MAX_CACHED_CLIENTS: usize = 64;
 const MAX_CACHED_DNS: usize = 128;
 const MAX_CACHED_ENDPOINTS: usize = 128;
@@ -397,18 +443,20 @@ impl Client {
         } else {
             None
         };
-        let built = Arc::new(
-            HyperClient::builder(TokioExecutor::new())
-                .timer(hyper_util::rt::TokioTimer::new())
-                .pool_timer(hyper_util::rt::TokioTimer::new())
-                .http2_only(true)
-                .http2_keep_alive_interval(Duration::from_secs(30))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
-                .http2_keep_alive_while_idle(true)
-                .pool_idle_timeout(Duration::from_secs(60))
-                .pool_max_idle_per_host(16)
-                .build(RlsConnector { tls: tls_cfg }),
-        );
+        let mut builder = HyperClient::builder(TokioExecutor::new());
+        builder
+            .timer(hyper_util::rt::TokioTimer::new())
+            .pool_timer(hyper_util::rt::TokioTimer::new())
+            .http2_only(true)
+            .pool_idle_timeout(rls_pool_idle_timeout())
+            .pool_max_idle_per_host(rls_pool_max_idle_per_host());
+        if let Some(interval) = rls_h2_keepalive_interval() {
+            builder
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_timeout(rls_h2_keepalive_timeout())
+                .http2_keep_alive_while_idle(true);
+        }
+        let built = Arc::new(builder.build(RlsConnector { tls: tls_cfg }));
         let mut guard = self.pools.write().unwrap_or_else(|e| e.into_inner());
         evict_oldest_if_full(&mut guard, MAX_CACHED_CLIENTS, |v| v.created);
         guard.insert(
@@ -429,7 +477,7 @@ impl Client {
         {
             let guard = self.dns.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&cache_key)
-                && entry.fetched.elapsed() < DNS_CACHE_TTL
+                && entry.fetched.elapsed() < rls_dns_cache_ttl()
                 && !entry.addrs.is_empty()
             {
                 let idx = self.rr.fetch_add(1, Ordering::Relaxed) % entry.addrs.len();
@@ -462,22 +510,34 @@ impl Client {
 }
 
 pub(crate) fn is_forbidden_dns_ip(ip: std::net::IpAddr) -> bool {
+    is_forbidden_dns_ip_with_allowlist(ip, &rls_allow_cidrs())
+}
+
+pub(crate) fn is_forbidden_dns_ip_with_allowlist(
+    ip: std::net::IpAddr,
+    allow_cidrs: &[ipnet::IpNet],
+) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
             let is_this_network = o[0] == 0; // 0.0.0.0/8 (RFC 1122)
-            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10 (RFC 6598 / cloud IMDS)
-            v4.is_unspecified()
+            let is_imds_v4 = o == [169, 254, 169, 254] || o == [100, 100, 100, 200];
+            if is_imds_v4
+                || v4.is_unspecified()
                 || is_this_network
-                || is_cgnat
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
+            {
+                return true;
+            }
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10 (RFC 6598)
+            is_cgnat && !allow_cidrs.iter().any(|net| net.contains(&ip))
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_dns_ip(std::net::IpAddr::V4(v4));
+                return is_forbidden_dns_ip_with_allowlist(std::net::IpAddr::V4(v4), allow_cidrs);
             }
             let segs = v6.segments();
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
@@ -771,7 +831,10 @@ pub(crate) fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, Str
         .take(128)
         .filter_map(|h| {
             let name = h.key.to_ascii_lowercase();
-            let allowed = name == "retry-after" || name.starts_with("x-ratelimit-");
+            let allowed = name == "retry-after"
+                || name.starts_with("x-ratelimit-")
+                || name.starts_with("ratelimit-")
+                || name == "ratelimit";
             if !allowed || h.value.len() > 1024 {
                 return None;
             }
@@ -1217,5 +1280,60 @@ mod tests {
                 "expected {allowed} to be permitted by is_forbidden_dns_ip"
             );
         }
+
+        // Opt-in CGNAT allowlist permits cluster Pod/Service CGNAT IPs while STILL
+        // unconditionally blocking Alibaba Cloud IMDS (100.100.100.200) and AWS/GCP IMDS.
+        let cgnat_allow = vec![crate::identity::network("100.64.0.0/10").unwrap()];
+        assert!(!is_forbidden_dns_ip_with_allowlist(
+            "100.64.10.5".parse().unwrap(),
+            &cgnat_allow
+        ));
+        assert!(is_forbidden_dns_ip_with_allowlist(
+            "100.100.100.200".parse().unwrap(),
+            &cgnat_allow
+        ));
+        assert!(is_forbidden_dns_ip_with_allowlist(
+            "169.254.169.254".parse().unwrap(),
+            &cgnat_allow
+        ));
+        assert!(is_forbidden_dns_ip_with_allowlist(
+            "127.0.0.1".parse().unwrap(),
+            &cgnat_allow
+        ));
+
+        // IETF draft RateLimit-* headers are permitted by sanitize_headers.
+        let headers = vec![
+            EnvoyHeaderValue {
+                key: "RateLimit-Limit".into(),
+                value: "100".into(),
+            },
+            EnvoyHeaderValue {
+                key: "RateLimit-Remaining".into(),
+                value: "42".into(),
+            },
+            EnvoyHeaderValue {
+                key: "RateLimit-Reset".into(),
+                value: "10".into(),
+            },
+            EnvoyHeaderValue {
+                key: "Retry-After".into(),
+                value: "5".into(),
+            },
+            EnvoyHeaderValue {
+                key: "Set-Cookie".into(),
+                value: "evil=1".into(),
+            },
+        ];
+        let clean = sanitize_headers(&headers);
+        let names: Vec<&str> = clean.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "ratelimit-limit",
+                "ratelimit-remaining",
+                "ratelimit-reset",
+                "retry-after"
+            ]
+        );
     }
 }

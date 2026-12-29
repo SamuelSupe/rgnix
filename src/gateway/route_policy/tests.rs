@@ -351,3 +351,102 @@ fn route_policy_external_rate_limit_enforces_reference_grant_group_empty_and_fai
     // Cross-namespace targetRef MUST NOT claim/DoS victim namespace's route.
     assert!(apply_empty(&policies, ("victim", "HTTPRoute", "r-victim"), &options).is_ok());
 }
+
+#[test]
+fn route_policy_supports_https_external_auth_custom_health_compression_levels_and_eddsa() {
+    let mut resources = Resources::new();
+    resources.insert(
+        "HTTPRoute".into(),
+        vec![dyn_obj(
+            "HTTPRoute",
+            "app",
+            "api",
+            json!({ "parentRefs": [{"name": "edge", "namespace": "edge"}] }),
+        )],
+    );
+    resources.insert(
+        POLICY_KIND.into(),
+        vec![dyn_obj(
+            POLICY_KIND,
+            "app",
+            "api-policy",
+            json!({
+                "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "api"}],
+                "compression": ["gzip", "br"],
+                "gzipLevel": 6,
+                "brotliLevel": 9,
+                "upstream": {
+                    "healthPath": "/readyz",
+                    "healthInterval": "5s",
+                    "healthTimeout": "2s",
+                    "healthStatus": 204
+                },
+                "security": {
+                    "externalAuth": {
+                        "service": "https://auth-svc:8443/verify",
+                        "timeout": "2s"
+                    }
+                }
+            }),
+        )],
+    );
+    let options = Options::for_test();
+    let mut updates = vec![];
+    let policies = Policies::build(&resources, &options, &mut updates);
+    assert_eq!(
+        updates[0].status["ancestors"][0]["conditions"][0]["reason"],
+        "Accepted"
+    );
+
+    // Build mock K8s Service + EndpointSlice for auth-svc so apply_resources resolves https://.
+    let mut k8s_res = crate::ingress::Resources {
+        ingresses: vec![],
+        classes: vec![],
+        services: vec![Arc::new(
+            serde_json::from_value(json!({
+                "metadata": {"name": "auth-svc", "namespace": "app"},
+                "spec": {"ports": [{"port": 8443, "targetPort": 8443}]}
+            }))
+            .unwrap(),
+        )],
+        slices: vec![Arc::new(
+            serde_json::from_value(json!({
+                "metadata": {
+                    "name": "auth-svc-slice",
+                    "namespace": "app",
+                    "labels": {"kubernetes.io/service-name": "auth-svc"}
+                },
+                "addressType": "IPv4",
+                "endpoints": [{"addresses": ["10.42.0.9"], "conditions": {"ready": true}}],
+                "ports": [{"port": 8443}]
+            }))
+            .unwrap(),
+        )],
+        secrets: vec![],
+        maps: vec![],
+    };
+    let bidx = crate::ingress::BackendResources::new(&k8s_res.services, &k8s_res.slices);
+    let mut settings = crate::model::Settings::default();
+    let mut upstream = crate::backend::Options::default();
+    let mut rollout = None;
+    policies
+        .apply(
+            ("app", "HTTPRoute", "api"),
+            &mut settings,
+            &mut upstream,
+            &mut rollout,
+            (&k8s_res, &bidx),
+            &options,
+        )
+        .unwrap();
+    assert_eq!(settings.compression.gzip, 6);
+    assert_eq!(settings.compression.brotli, 9);
+    let hc = upstream.health.as_ref().unwrap();
+    assert_eq!(hc.path, "/readyz");
+    assert_eq!(hc.interval, std::time::Duration::from_secs(5));
+    assert_eq!(hc.timeout, std::time::Duration::from_secs(2));
+    assert_eq!(hc.status, 204);
+    let ext = settings.security.external.as_ref().unwrap();
+    assert_eq!(ext.url, "https://10.42.0.9:8443/verify");
+    let _ = &mut k8s_res;
+}

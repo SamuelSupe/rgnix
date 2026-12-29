@@ -177,7 +177,79 @@ pub struct BackendTags {
     pub commit: Option<String>,
 }
 
-const DNS_STALE_GRACE: Duration = Duration::from_secs(60);
+fn dns_stale_grace() -> Duration {
+    static GRACE: OnceLock<Duration> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_DNS_STALE_GRACE_SECS",
+            60u64,
+            0,
+            86_400,
+        ))
+    })
+}
+
+fn dns_lookup_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_millis(crate::runtime::env_parse_clamped(
+            "RGNIX_DNS_TIMEOUT_MS",
+            2000u64,
+            100,
+            30_000,
+        ))
+    })
+}
+
+fn dns_min_ttl() -> Duration {
+    static TTL: OnceLock<Duration> = OnceLock::new();
+    *TTL.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_DNS_MIN_TTL_SECS",
+            1u64,
+            1,
+            3600,
+        ))
+    })
+}
+
+fn dns_retry_interval() -> Duration {
+    static RETRY: OnceLock<Duration> = OnceLock::new();
+    *RETRY.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_DNS_RETRY_SECS",
+            5u64,
+            1,
+            300,
+        ))
+    })
+}
+
+fn mirror_pool_max_idle_per_host() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_MIRROR_POOL_MAX_IDLE_PER_HOST", 16usize, 0, 4096)
+    })
+}
+
+fn mirror_connect_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_MIRROR_CONNECT_TIMEOUT_SECS",
+            5u64,
+            1,
+            120,
+        ))
+    })
+}
+
+fn tls_mirror_client_cache_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_TLS_MIRROR_CLIENT_CACHE_CAP", 64usize, 1, 1024)
+    })
+}
 
 #[inline]
 pub(crate) fn dns_stale_expired(
@@ -186,7 +258,7 @@ pub(crate) fn dns_stale_expired(
     finished: Instant,
 ) -> bool {
     let grace_start = valid_until.max(first_failure);
-    finished.saturating_duration_since(grace_start) > DNS_STALE_GRACE
+    finished.saturating_duration_since(grace_start) > dns_stale_grace()
 }
 
 #[derive(Clone, Debug)]
@@ -222,7 +294,7 @@ pub struct Backend {
     http_probe_client: OnceLock<reqwest::Client>,
     http_mirror_client: OnceLock<reqwest::Client>,
     h2c_mirror_client: OnceLock<H2cMirrorClient>,
-    tls_mirror_client: Mutex<Option<(String, SocketAddr, reqwest::Client)>>,
+    tls_mirror_clients: Mutex<HashMap<(String, SocketAddr), reqwest::Client>>,
 }
 #[derive(Debug)]
 struct Pool {
@@ -390,7 +462,7 @@ impl Backend {
             http_probe_client: OnceLock::new(),
             http_mirror_client: OnceLock::new(),
             h2c_mirror_client: OnceLock::new(),
-            tls_mirror_client: Mutex::new(None),
+            tls_mirror_clients: Mutex::new(HashMap::new()),
         }
     }
     pub(crate) fn resolve_origins(
@@ -575,9 +647,19 @@ impl Backend {
             }
             let mut builder = transport
                 .client_builder_for(false)?
-                .pool_max_idle_per_host(16);
+                .pool_max_idle_per_host(mirror_pool_max_idle_per_host());
             if transport.protocol == crate::upstream::Protocol::Http2 {
                 builder = builder.http2_prior_knowledge();
+                if let Some(interval) = crate::proxy::hyper::upstream_h2_keepalive_interval() {
+                    builder = builder
+                        .http2_keep_alive_interval(interval)
+                        .http2_keep_alive_timeout(
+                            crate::proxy::hyper::upstream_h2_keepalive_timeout(),
+                        )
+                        .http2_keep_alive_while_idle(
+                            crate::proxy::hyper::upstream_h2_keepalive_while_idle(),
+                        );
+                }
             }
             let client = builder.build()?;
             let _ = self.http_mirror_client.set(client.clone());
@@ -588,19 +670,20 @@ impl Backend {
             && let Some(sni) = server_name
         {
             let guard = self
-                .tls_mirror_client
+                .tls_mirror_clients
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_sni, cached_addr, client)) = guard.as_ref()
-                && cached_sni == sni
-                && *cached_addr == address
-            {
+            if let Some(client) = guard.get(&(sni.to_owned(), address)) {
                 return Ok(client.clone());
             }
         }
         let mut builder = transport
             .client_builder_for(self.tls)?
-            .pool_max_idle_per_host(if same_profile { 16 } else { 0 });
+            .pool_max_idle_per_host(if same_profile {
+                mirror_pool_max_idle_per_host()
+            } else {
+                0
+            });
         if self.tls
             && let Some(sni) = server_name
             && sni.parse::<std::net::IpAddr>().is_err()
@@ -609,17 +692,29 @@ impl Backend {
         }
         if transport.protocol == crate::upstream::Protocol::Http2 {
             builder = builder.http2_prior_knowledge();
+            if let Some(interval) = crate::proxy::hyper::upstream_h2_keepalive_interval() {
+                builder = builder
+                    .http2_keep_alive_interval(interval)
+                    .http2_keep_alive_timeout(crate::proxy::hyper::upstream_h2_keepalive_timeout())
+                    .http2_keep_alive_while_idle(
+                        crate::proxy::hyper::upstream_h2_keepalive_while_idle(),
+                    );
+            }
         }
         let client = builder.build()?;
         if self.tls
             && same_profile
             && let Some(sni) = server_name
         {
-            *self
-                .tls_mirror_client
+            let mut guard = self
+                .tls_mirror_clients
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                Some((sni.to_owned(), address, client.clone()));
+                .unwrap_or_else(|e| e.into_inner());
+            let cap = tls_mirror_client_cache_cap();
+            if guard.len() >= cap && !guard.contains_key(&(sni.to_owned(), address)) {
+                guard.clear();
+            }
+            guard.insert((sni.to_owned(), address), client.clone());
         }
         Ok(client)
     }
@@ -638,22 +733,35 @@ impl Backend {
         }
         let io_timeout = timeout.max(Duration::from_secs(30));
         let connector = crate::proxy::hyper::upstream::Connector::new(
-            Duration::from_secs(5).min(io_timeout),
+            mirror_connect_timeout().min(io_timeout),
             io_timeout,
             io_timeout,
             transport,
             self,
             None,
         )?;
+        let max_hdr = crate::proxy::hyper::upstream_max_header_buf_size(0);
         let mut builder =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
         builder
             .pool_timer(hyper_util::rt::TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(if same_profile { 16 } else { 0 })
+            .pool_max_idle_per_host(if same_profile {
+                mirror_pool_max_idle_per_host()
+            } else {
+                0
+            })
             .retry_canceled_requests(false)
             .http2_only(true)
-            .http2_max_header_list_size(65536);
+            .http2_max_header_list_size(max_hdr.min(u32::MAX as usize) as u32);
+        if let Some(interval) = crate::proxy::hyper::upstream_h2_keepalive_interval() {
+            builder
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_timeout(crate::proxy::hyper::upstream_h2_keepalive_timeout())
+                .http2_keep_alive_while_idle(
+                    crate::proxy::hyper::upstream_h2_keepalive_while_idle(),
+                );
+        }
         let client = builder.build(connector);
         if same_profile {
             let _ = self.h2c_mirror_client.set(client.clone());
@@ -734,7 +842,7 @@ impl Backend {
                 .any(|origin| origin.host.parse::<std::net::IpAddr>().is_err())
                 && now >= pool.next_dns;
             if dns {
-                pool.next_dns = now + Duration::from_secs(5);
+                pool.next_dns = now + dns_retry_interval();
             }
             dns
         };
@@ -763,7 +871,7 @@ impl Backend {
                     None => None,
                 };
                 let outcome =
-                    tokio::time::timeout(Duration::from_secs(2), resolver.lookup_ip(&origin.host))
+                    tokio::time::timeout(dns_lookup_timeout(), resolver.lookup_ip(&origin.host))
                         .await;
                 drop(_permit);
                 match outcome {
@@ -873,12 +981,12 @@ impl Backend {
             pool.swrr_primary.clear();
             pool.swrr_subsets.clear();
         }
+        let min_ttl = dns_min_ttl();
         if !any_failed {
-            pool.next_dns = until.max(finished + Duration::from_secs(1));
+            pool.next_dns = until.max(finished + min_ttl);
             pool.dns_success = finished;
         } else {
-            pool.next_dns = (finished + Duration::from_secs(5))
-                .min(until.max(finished + Duration::from_secs(1)));
+            pool.next_dns = (finished + dns_retry_interval()).min(until.max(finished + min_ttl));
         }
     }
     pub(crate) async fn maintain_health(

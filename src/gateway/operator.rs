@@ -37,16 +37,104 @@ use std::{
 use tokio::{task::JoinSet, time::Instant};
 
 const FM: &str = "rgnix-operator";
-const A0: &str = "0.0.0.0:";
 const GN: &str = "gateway.networking.k8s.io/gateway-name";
 const DEFAULT_LEASE_NAME: &str = "rgnix-operator-leader";
-const LEASE_DURATION_SECS: i32 = 30;
-const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
-const LEASE_TIMEOUT: Duration = Duration::from_secs(5);
-const RESYNC_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_QUEUE_KEYS: usize = 4096;
-const MAX_CONCURRENT_RECONCILES: usize = 4;
-const HEARTBEAT_STALL_SECS: i64 = 60;
+const DEFAULT_LEASE_DURATION_SECS: i32 = 30;
+const DEFAULT_LEASE_RENEW_SECS: u64 = 10;
+const DEFAULT_LEASE_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_RESYNC_SECS: u64 = 30;
+const DEFAULT_MAX_QUEUE_KEYS: usize = 4096;
+const DEFAULT_MAX_CONCURRENT_RECONCILES: usize = 4;
+const DEFAULT_HEARTBEAT_STALL_SECS: i64 = 60;
+const DEFAULT_CRD_REPROBE_SECS: u64 = 30;
+
+fn operator_lease_duration_secs() -> i32 {
+    std::env::var("RGNIX_OPERATOR_LEASE_DURATION_SECS")
+        .ok()
+        .or_else(|| std::env::var("RGNIX_LEASE_DURATION_SECS").ok())
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(5, 300))
+        .unwrap_or(DEFAULT_LEASE_DURATION_SECS)
+}
+
+fn operator_lease_renew() -> Duration {
+    Duration::from_secs(
+        std::env::var("RGNIX_OPERATOR_LEASE_RENEW_SECS")
+            .ok()
+            .or_else(|| std::env::var("RGNIX_LEASE_RENEW_SECS").ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(1, 120))
+            .unwrap_or(DEFAULT_LEASE_RENEW_SECS),
+    )
+}
+
+fn operator_lease_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("RGNIX_OPERATOR_LEASE_TIMEOUT_SECS")
+            .ok()
+            .or_else(|| std::env::var("RGNIX_K8S_API_TIMEOUT_SECS").ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(1, 60))
+            .unwrap_or(DEFAULT_LEASE_TIMEOUT_SECS),
+    )
+}
+
+fn operator_resync_interval() -> Duration {
+    Duration::from_secs(
+        std::env::var("RGNIX_OPERATOR_RESYNC_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(5, 3600))
+            .unwrap_or(DEFAULT_RESYNC_SECS),
+    )
+}
+
+fn operator_max_queue_keys() -> usize {
+    std::env::var("RGNIX_OPERATOR_MAX_QUEUE_KEYS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(64, 65_536))
+        .unwrap_or(DEFAULT_MAX_QUEUE_KEYS)
+}
+
+fn operator_max_concurrent_reconciles() -> usize {
+    std::env::var("RGNIX_OPERATOR_MAX_CONCURRENT_RECONCILES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 64))
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_RECONCILES)
+}
+
+fn operator_heartbeat_stall_secs() -> i64 {
+    std::env::var("RGNIX_OPERATOR_HEARTBEAT_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|v| v.clamp(10, 600))
+        .unwrap_or(DEFAULT_HEARTBEAT_STALL_SECS)
+}
+
+fn operator_crd_reprobe_interval() -> Duration {
+    Duration::from_secs(
+        std::env::var("RGNIX_OPERATOR_CRD_REPROBE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(5, 600))
+            .unwrap_or(DEFAULT_CRD_REPROBE_SECS),
+    )
+}
+
+fn format_listen_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
 
 type Opts = OperatorOptions;
 type GwKey = (String, String);
@@ -70,11 +158,16 @@ fn now_unix_secs() -> i64 {
 pub struct OperatorOptions {
     pub watch_namespaces: Vec<String>,
     pub data_plane_image: String,
+    pub data_plane_image_pull_policy: Option<String>,
+    pub data_plane_image_pull_secrets: Vec<String>,
+    pub data_plane_listen_host: String,
     pub service_account: String,
     pub replicas: i32,
     pub service_type: String,
     pub admin_port: u16,
+    pub admin_listen: Option<std::net::SocketAddr>,
     pub extra_args: Vec<String>,
+    pub report_replicas: bool,
     pub lease_namespace: Option<String>,
     pub lease_name: String,
     pub identity: Option<String>,
@@ -88,11 +181,16 @@ impl Default for OperatorOptions {
         Self {
             watch_namespaces: vec![],
             data_plane_image: img,
+            data_plane_image_pull_policy: None,
+            data_plane_image_pull_secrets: vec![],
+            data_plane_listen_host: "0.0.0.0".into(),
             service_account: "rgnix-dataplane".into(),
             replicas: 2,
             service_type: "LoadBalancer".into(),
             admin_port: 9090,
+            admin_listen: None,
             extra_args: vec![],
+            report_replicas: true,
             lease_namespace: None,
             lease_name: DEFAULT_LEASE_NAME.into(),
             identity: None,
@@ -103,6 +201,12 @@ impl Default for OperatorOptions {
 }
 
 impl OperatorOptions {
+    pub fn resolved_admin_listen(&self) -> std::net::SocketAddr {
+        self.admin_listen.unwrap_or_else(|| {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, self.admin_port))
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         let ok = |s: &str, lo: u8| !s.bytes().any(|b| b < lo || b == 0x7f);
         let own = "--gateway --publish-service --http-listen --https-listen --http-port --https-port --admin --gateway-extra-ports --watch-namespace --report-replicas";
@@ -110,6 +214,16 @@ impl OperatorOptions {
         let bad = |a: &String| !ok(a, b' ') || own.split_whitespace().any(|f| eq(a, f));
         let st = ["LoadBalancer", "ClusterIP", "NodePort"].contains(&self.service_type.as_str());
         let a = !self.data_plane_image.is_empty() && ok(&self.data_plane_image, b'!');
+        let pp_ok = self
+            .data_plane_image_pull_policy
+            .as_deref()
+            .is_none_or(|p| matches!(p, "Always" | "IfNotPresent" | "Never"));
+        let ps_ok = self.data_plane_image_pull_secrets.len() <= 32
+            && self
+                .data_plane_image_pull_secrets
+                .iter()
+                .all(|s| crate::tenancy::dns_subdomain_name(s));
+        let lh_ok = super::proxy_config::validate_listen_host(&self.data_plane_listen_host).is_ok();
         let b = crate::tenancy::dns_subdomain_name(&self.service_account) && self.admin_port > 0;
         let ln = crate::tenancy::dns_subdomain_name(&self.lease_name);
         let lns = self
@@ -125,7 +239,10 @@ impl OperatorOptions {
             .as_deref()
             .is_none_or(|s| crate::gateway::controller::validate_secret_label_selector(s).is_ok());
         let x = !self.extra_args.iter().any(bad);
-        ensure!(a && b && st && ln && lns && id_ok && sel_ok && x, "bad");
+        ensure!(
+            a && pp_ok && ps_ok && lh_ok && b && st && ln && lns && id_ok && sel_ok && x,
+            "bad"
+        );
         Ok(())
     }
 
@@ -213,6 +330,17 @@ pub fn compute_listener_bindings(gw: &Dyn) -> GatewayPortPlan {
 }
 
 pub fn compute_listener_bindings_with_admin(gw: &Dyn, admin: u16) -> GatewayPortPlan {
+    compute_listener_bindings_with_options(gw, admin, "0.0.0.0", None, None, None)
+}
+
+pub fn compute_listener_bindings_with_options(
+    gw: &Dyn,
+    admin: u16,
+    listen_host: &str,
+    http_container_port: Option<u16>,
+    https_container_port: Option<u16>,
+    extra_port_base: Option<u16>,
+) -> GatewayPortPlan {
     let ups = ["HTTP", "HTTPS", "TCP", "TLS"];
     let los = ["http", "https", "tcp", "tls"];
     let mut bp = Vec::<(u16, usize)>::with_capacity(8);
@@ -233,13 +361,30 @@ pub fn compute_listener_bindings_with_admin(gw: &Dyn, admin: u16) -> GatewayPort
         let st = sel(bad(p), 18080, p);
         h.map_or_else(|| (st..=u16::MAX).find(|&q| !bad(q)).unwrap_or(p), |x| x.0)
     };
-    let (hp, hc) = (pick(0, 80, 0), sel(admin == 8080, 8081, 8080));
-    let (sp, sc) = (pick(1, 443, hp), sel(admin == 8443, 8444, 8443));
+    let (hp, hc) = (
+        pick(0, 80, 0),
+        http_container_port
+            .filter(|&p| p > 0 && p != admin)
+            .unwrap_or_else(|| sel(admin == 8080, 8081, 8080)),
+    );
+    let (sp, sc) = (
+        pick(1, 443, hp),
+        https_container_port
+            .filter(|&p| p > 0 && p != admin && p != hc)
+            .unwrap_or_else(|| sel(admin == 8443 || hc == 8443, 8444, 8443)),
+    );
     bp.is_empty().then(|| bp.push((hp, 0)));
-    let (mut nx, mut ex, mut ports) = (Some(18000u16), vec![], Vec::with_capacity(bp.len()));
-    let (mut b1, mut b2) = ([0; 5], [0; 5]);
+    let (mut nx, mut ex, mut ports) = (
+        Some(extra_port_base.unwrap_or(18000)),
+        vec![],
+        Vec::with_capacity(bp.len()),
+    );
+    let mut b1 = [0; 5];
     let mut nxt = || {
-        let p = nx.and_then(|n| sel(n == admin, n.checked_add(1), Some(n)))?;
+        let mut p = nx?;
+        while p == admin || p == hc || p == sc {
+            p = p.checked_add(1)?;
+        }
         nx = p.checked_add(1);
         Some(p)
     };
@@ -247,8 +392,14 @@ pub fn compute_listener_bindings_with_admin(gw: &Dyn, admin: u16) -> GatewayPort
         let pri = (i == 0 && ext == hp) || (i == 1 && ext == sp);
         let cp_o = pri.then_some(sel(i == 0, hc, sc)).or_else(&mut nxt);
         let Some(cp) = cp_o else { break };
-        let (e, c) = (dec(ext, &mut b1), dec(cp, &mut b2));
-        (!pri).then(|| ex.push([los[i], ":", e, "=", A0, c].concat()));
+        let e = dec(ext, &mut b1);
+        if !pri {
+            ex.push(format!(
+                "{}:{e}={}",
+                los[i],
+                format_listen_addr(listen_host, cp)
+            ));
+        }
         ports.push(ListenerPortPlan {
             protocol: ups[i].into(),
             external_port: ext,
@@ -290,19 +441,11 @@ pub fn managed_resource_name(gw: &str) -> String {
     k8s_token(gw, false).into_owned()
 }
 
-fn static_subs() -> &'static [Value; 6] {
-    static SUBS: OnceLock<[Value; 6]> = OnceLock::new();
+fn static_subs() -> &'static [Value; 5] {
+    static SUBS: OnceLock<[Value; 5]> = OnceLock::new();
     SUBS.get_or_init(|| {
-        let env = |n: &str, f: &str| j!({"name": n, "valueFrom": {"fieldRef": {"fieldPath": f}}});
-        let mut pod_env = vec![env("POD_NAME", "metadata.name"), env("POD_IP", "status.podIP")];
-        for name in crate::telemetry::experiments::ENV {
-            if let Ok(value) = std::env::var(name) {
-                pod_env.push(j!({"name": name, "value": value}));
-            }
-        }
         let prb = |p: &str, i: u8, d: u8| j!({"httpGet": {"path": p, "port": 9090u16}, "initialDelaySeconds": i, "periodSeconds": d});
         [
-            Value::Array(pod_env),
             j!({"limits": {"memory": "512Mi"}, "requests": {"cpu": "100m", "memory": "128Mi"}}),
             j!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true}),
             j!({"runAsNonRoot": true, "seccompProfile": {"type": "RuntimeDefault"}}),
@@ -312,10 +455,65 @@ fn static_subs() -> &'static [Value; 6] {
     })
 }
 
+fn build_pod_env(extra_env: &[Value]) -> Value {
+    let field_ref = |n: &str, f: &str| j!({"name": n, "valueFrom": {"fieldRef": {"fieldPath": f}}});
+    let mut pod_env = vec![
+        field_ref("POD_NAME", "metadata.name"),
+        field_ref("POD_NAMESPACE", "metadata.namespace"),
+        field_ref("POD_IP", "status.podIP"),
+    ];
+    for name in crate::telemetry::experiments::ENV
+        .iter()
+        .copied()
+        .chain(["RGNIX_K8S_CLUSTER_DOMAIN", "KUBERNETES_CLUSTER_DOMAIN"])
+    {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            pod_env.push(j!({"name": name, "value": value}));
+        }
+    }
+    for entry in extra_env {
+        if let Some(name) = entry.get("name").and_then(Value::as_str)
+            && let Some(slot) = pod_env
+                .iter_mut()
+                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+        {
+            *slot = entry.clone();
+            continue;
+        }
+        pod_env.push(entry.clone());
+    }
+    Value::Array(pod_env)
+}
+
+fn udp_port_name(tcp_name: &str, external_port: u16) -> String {
+    let candidate = format!("{tcp_name}-udp");
+    if candidate.len() <= 15 {
+        candidate
+    } else {
+        format!("q-{external_port}")
+    }
+}
+
 pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> DesiredGatewayResources {
     let (ns, gw) = (nsf(g), g.metadata.name.as_deref().unwrap_or(""));
     let (res, lbl) = (k8s_token(gw, false), k8s_token(gw, true));
-    let plan = compute_listener_bindings_with_admin(g, o.admin_port);
+    let rt_cfg = cfg.and_then(|c| c.runtime.as_ref());
+    let listen_host = rt_cfg
+        .and_then(|r| r.listen_host.as_deref())
+        .unwrap_or(o.data_plane_listen_host.as_str());
+    let plan = compute_listener_bindings_with_options(
+        g,
+        o.admin_port,
+        listen_host,
+        rt_cfg.and_then(|r| r.http_container_port),
+        rt_cfg.and_then(|r| r.https_container_port),
+        rt_cfg.and_then(|r| r.extra_port_base),
+    );
+    let has_http3_flag = o.extra_args.iter().any(|a| a == "--hyper-http3")
+        || rt_cfg.is_some_and(|r| r.extra_args.iter().any(|a| a == "--hyper-http3"));
+    let http3_enabled = rt_cfg.and_then(|r| r.http3).unwrap_or(has_http3_flag);
     let inf = &g.data["spec"]["infrastructure"];
     let smap = |k: &str, f: bool| -> Map<String, Value> {
         let pfx =
@@ -379,26 +577,45 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     let sm = j!({"app.kubernetes.io/name": "rgnix", "gateway.networking.k8s.io/gateway-name": (lbl.as_ref())});
 
     let n = plan.ports.len();
-    let mut cp = Vec::with_capacity(n + 1);
-    let mut sp_v = Vec::with_capacity(n);
+    let mut cp = Vec::with_capacity(n * 2 + 1);
+    let mut sp_v = Vec::with_capacity(n * 2);
     for p in plan.ports {
-        let (c, e, pname) = (p.container_port, p.external_port, p.port_name);
+        let (c, e, pname, proto) = (p.container_port, p.external_port, p.port_name, p.protocol);
         j!(@ cp; {"containerPort": c, "name": (pname.as_str()), "protocol": "TCP"});
-        j!(@ sp_v; {"name": pname, "port": e, "protocol": "TCP", "targetPort": c});
+        j!(@ sp_v; {"name": (pname.as_str()), "port": e, "protocol": "TCP", "targetPort": c});
+        if http3_enabled && proto == "HTTPS" {
+            let uname = udp_port_name(&pname, e);
+            j!(@ cp; {"containerPort": c, "name": (uname.as_str()), "protocol": "UDP"});
+            j!(@ sp_v; {"name": uname, "port": e, "protocol": "UDP", "targetPort": c});
+        }
     }
 
-    let (ap, [env, default_res, csc, default_psc, l90, r90]) = (o.admin_port, static_subs());
+    let (ap, [default_res, csc, default_psc, l90, r90]) = (o.admin_port, static_subs());
     let (ef, ws) = (plan.extra_port_flags, &o.watch_namespaces);
     let mut b = [0; 5];
     let mut args = Vec::<Value>::new();
-    j!(@ args; "gateway", "--gateway", ([ns, "/", gw].concat()), "--publish-service", ([ns, "/", &res].concat()), "--http-listen", ([A0, dec(plan.http_container_port, &mut b)].concat()), "--https-listen", ([A0, dec(plan.https_container_port, &mut b)].concat()), "--http-port", (dec(plan.http_port, &mut b)), "--https-port", (dec(plan.https_port, &mut b)), "--admin", ([A0, dec(ap, &mut b)].concat()));
+    j!(@ args;
+        "gateway",
+        "--gateway", ([ns, "/", gw].concat()),
+        "--publish-service", ([ns, "/", &res].concat()),
+        "--http-listen", (format_listen_addr(listen_host, plan.http_container_port)),
+        "--https-listen", (format_listen_addr(listen_host, plan.https_container_port)),
+        "--http-port", (dec(plan.http_port, &mut b)),
+        "--https-port", (dec(plan.https_port, &mut b)),
+        "--admin", (format_listen_addr(listen_host, ap))
+    );
     if o.isolate_data_plane_namespace {
         args.push("--watch-namespace".into());
         args.push(ns.into());
     } else {
         j!(@f args, "--watch-namespace", ws.iter().map(String::as_str));
     }
-    args.push("--report-replicas".into());
+    let report_replicas = rt_cfg
+        .and_then(|r| r.report_replicas)
+        .unwrap_or(o.report_replicas);
+    if report_replicas {
+        args.push("--report-replicas".into());
+    }
     j!(@f args, "--gateway-extra-ports", ef);
 
     let shutdown_cfg = cfg.and_then(|c| c.shutdown.as_ref()).filter(|s| s.enabled);
@@ -411,7 +628,7 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         args.push("--secret-label-selector".into());
         args.push(sel.into());
     }
-    if let Some(rt) = cfg.and_then(|c| c.runtime.as_ref()) {
+    if let Some(rt) = rt_cfg {
         if let Some(t) = rt.threads {
             args.push(format!("--threads={t}").into());
         }
@@ -422,8 +639,11 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
             args.push(format!("--max-plugin-instances={mp}").into());
         }
     }
+    if http3_enabled && !has_http3_flag {
+        args.push("--hyper-http3".into());
+    }
     args.extend(o.extra_args.iter().map(|a| a.as_str().into()));
-    if let Some(rt) = cfg.and_then(|c| c.runtime.as_ref()) {
+    if let Some(rt) = rt_cfg {
         args.extend(rt.extra_args.iter().map(|a| a.as_str().into()));
     }
 
@@ -432,11 +652,45 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         let c = (ap != 9090).then(|| j!({"httpGet": {"path": p, "port": ap}, "initialDelaySeconds": i, "periodSeconds": d}));
         c.unwrap_or_else(|| d90.clone())
     };
-    let (lp, rp) = (prb("/healthz", 5, 10, l90), prb("/readyz", 2, 5, r90));
+    let (mut lp, mut rp) = (prb("/healthz", 5, 10, l90), prb("/readyz", 2, 5, r90));
+    let mut sp_probe: Option<Value> = None;
+    if let Some(probes) = cfg
+        .and_then(|c| c.probes.as_ref())
+        .and_then(Value::as_object)
+    {
+        if let Some(v) = probes
+            .get("livenessProbe")
+            .or_else(|| probes.get("liveness"))
+            .filter(|v| v.is_object())
+        {
+            lp = v.clone();
+        }
+        if let Some(v) = probes
+            .get("readinessProbe")
+            .or_else(|| probes.get("readiness"))
+            .filter(|v| v.is_object())
+        {
+            rp = v.clone();
+        }
+        if let Some(v) = probes
+            .get("startupProbe")
+            .or_else(|| probes.get("startup"))
+            .filter(|v| v.is_object())
+        {
+            sp_probe = Some(v.clone());
+        }
+    }
 
     let image = cfg
         .and_then(|c| c.image.as_deref())
         .unwrap_or(o.data_plane_image.as_str());
+    let image_pull_policy = cfg
+        .and_then(|c| c.image_pull_policy.as_deref())
+        .or(o.data_plane_image_pull_policy.as_deref());
+    let image_pull_secrets: &[String] = cfg
+        .filter(|c| !c.image_pull_secrets.is_empty())
+        .map(|c| c.image_pull_secrets.as_slice())
+        .unwrap_or(o.data_plane_image_pull_secrets.as_slice());
     let sa_name = cfg
         .and_then(|c| c.service_account_name.as_deref())
         .unwrap_or(o.service_account.as_str());
@@ -446,17 +700,27 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     let psc_val = cfg
         .and_then(|c| c.pod_security_context.clone())
         .unwrap_or_else(|| default_psc.clone());
+    let env = build_pod_env(cfg.map_or(&[], |c| c.env.as_slice()));
 
     let mut cont = Map::new();
     cont.insert("args".into(), Value::Array(args));
-    cont.insert("env".into(), env.clone());
+    cont.insert("env".into(), env);
     cont.insert("image".into(), Value::from(image));
+    if let Some(pp) = image_pull_policy {
+        cont.insert("imagePullPolicy".into(), Value::from(pp));
+    }
     cont.insert("livenessProbe".into(), lp);
     cont.insert("name".into(), "rgnix".into());
     cont.insert("ports".into(), Value::Array(cp));
     cont.insert("readinessProbe".into(), rp);
+    if let Some(stp) = sp_probe {
+        cont.insert("startupProbe".into(), stp);
+    }
     cont.insert("resources".into(), resources_val);
     cont.insert("securityContext".into(), csc.clone());
+
+    let mut volume_mounts: Vec<Value> = cfg.map_or_else(Vec::new, |c| c.volume_mounts.clone());
+    let mut volumes: Vec<Value> = cfg.map_or_else(Vec::new, |c| c.volumes.clone());
     if let Some(sh) = shutdown_cfg {
         let drain_file = sh.effective_drain_file();
         let drain_dir = sh.drain_mount_dir();
@@ -464,14 +728,36 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
             "lifecycle".into(),
             j!({"preStop": {"exec": {"command": ["rgnix", "drain-wait", "--file", drain_file, "--sleep", (sh.pre_stop_seconds.to_string())]}}} ),
         );
-        cont.insert(
-            "volumeMounts".into(),
-            j!([{"mountPath": drain_dir, "name": "drain"}]),
-        );
+        if !volume_mounts
+            .iter()
+            .any(|v| v.get("name").and_then(Value::as_str) == Some("drain"))
+        {
+            volume_mounts.push(j!({"mountPath": drain_dir, "name": "drain"}));
+        }
+        if !volumes
+            .iter()
+            .any(|v| v.get("name").and_then(Value::as_str) == Some("drain"))
+        {
+            volumes.push(j!({"emptyDir": {}, "name": "drain"}));
+        }
+    }
+    if !volume_mounts.is_empty() {
+        cont.insert("volumeMounts".into(), Value::Array(volume_mounts));
     }
 
     let mut pspec = Map::new();
     pspec.insert("containers".into(), Value::Array(vec![Value::Object(cont)]));
+    if !image_pull_secrets.is_empty() {
+        pspec.insert(
+            "imagePullSecrets".into(),
+            Value::Array(
+                image_pull_secrets
+                    .iter()
+                    .map(|name| j!({"name": (name.as_str())}))
+                    .collect(),
+            ),
+        );
+    }
     pspec.insert("securityContext".into(), psc_val);
     pspec.insert("serviceAccountName".into(), Value::from(sa_name));
     if let Some(sh) = shutdown_cfg {
@@ -479,7 +765,9 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
             "terminationGracePeriodSeconds".into(),
             Value::from(sh.termination_grace_period_seconds),
         );
-        pspec.insert("volumes".into(), j!([{"emptyDir": {}, "name": "drain"}]));
+    }
+    if !volumes.is_empty() {
+        pspec.insert("volumes".into(), Value::Array(volumes));
     }
     if let Some(c) = cfg {
         if let Some(pc) = &c.priority_class_name {
@@ -513,8 +801,19 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         let replicas = cfg
             .and_then(|c| c.replicas)
             .unwrap_or(o.replicas)
-            .clamp(1, 100);
+            .clamp(1, 1000);
         dep_spec.insert("replicas".into(), Value::from(replicas));
+    }
+    if let Some(mrs) = cfg.and_then(|c| c.min_ready_seconds) {
+        dep_spec.insert("minReadySeconds".into(), Value::from(mrs));
+    }
+    if let Some(st) = cfg.and_then(|c| c.strategy.clone()) {
+        dep_spec.insert("strategy".into(), st);
+    } else {
+        dep_spec.insert(
+            "strategy".into(),
+            j!({"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}}),
+        );
     }
     dep_spec.insert("selector".into(), j!({"matchLabels": (sm.clone())}));
     dep_spec.insert(
@@ -865,7 +1164,7 @@ impl OperatorHealth {
 
     pub fn is_live(&self) -> bool {
         let hb = self.last_loop_heartbeat_unix.load(Ordering::Acquire);
-        now_unix_secs().saturating_sub(hb) <= HEARTBEAT_STALL_SECS
+        now_unix_secs().saturating_sub(hb) <= operator_heartbeat_stall_secs()
     }
 
     pub fn is_synced(&self) -> bool {
@@ -1142,8 +1441,8 @@ impl OperatorBackend for KubeOperatorBackend {
             ns,
             name,
             id,
-            LEASE_DURATION_SECS,
-            LEASE_TIMEOUT,
+            operator_lease_duration_secs(),
+            operator_lease_timeout(),
         )
         .await
     }
@@ -1259,9 +1558,13 @@ async fn serve_health_on(
     }
 }
 
-async fn serve_health(port: u16, health: Arc<OperatorHealth>, shutdown: ShutdownWatch) {
-    let Ok(lis) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await else {
-        log::warn!("operator health listener failed to bind 0.0.0.0:{port}");
+async fn serve_health(
+    addr: std::net::SocketAddr,
+    health: Arc<OperatorHealth>,
+    shutdown: ShutdownWatch,
+) {
+    let Ok(lis) = tokio::net::TcpListener::bind(addr).await else {
+        log::warn!("operator health listener failed to bind {addr}");
         return;
     };
     serve_health_on(lis, health, shutdown).await;
@@ -1278,12 +1581,22 @@ struct CoordinatorTiming {
 
 impl Default for CoordinatorTiming {
     fn default() -> Self {
+        let base_ms = std::env::var("RGNIX_OPERATOR_BACKOFF_BASE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(100, 30_000))
+            .unwrap_or(1000);
+        let max_ms = std::env::var("RGNIX_OPERATOR_BACKOFF_MAX_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(base_ms, 600_000))
+            .unwrap_or(30_000);
         Self {
-            lease_renew: LEASE_RENEW_INTERVAL,
-            resync: RESYNC_INTERVAL,
-            base_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
-            max_concurrent: MAX_CONCURRENT_RECONCILES,
+            lease_renew: operator_lease_renew(),
+            resync: operator_resync_interval(),
+            base_backoff: Duration::from_millis(base_ms),
+            max_backoff: Duration::from_millis(max_ms),
+            max_concurrent: operator_max_concurrent_reconciles(),
         }
     }
 }
@@ -1355,7 +1668,11 @@ async fn run_coordinator(
     let mut ik = BTreeMap::<Option<String>, BTreeSet<GwKey>>::new();
     let mut gws = BTreeMap::<GwKey, Arc<Dyn>>::new();
     let mut seen = BTreeMap::<GwKey, (String, i64)>::new();
-    let mut queue = ReconcileQueue::new(MAX_QUEUE_KEYS, timing.base_backoff, timing.max_backoff);
+    let mut queue = ReconcileQueue::new(
+        operator_max_queue_keys(),
+        timing.base_backoff,
+        timing.max_backoff,
+    );
     let mut workers: JoinSet<(GwKey, (String, i64), Result<()>)> = JoinSet::new();
 
     let mut lease_tick = tokio::time::interval(timing.lease_renew);
@@ -1651,24 +1968,8 @@ async fn run_coordinator(
     health.set_leader(false, 0);
 }
 
-async fn build_gpc_stream(client: &Client, opts: &Opts) -> GwStream {
+fn build_gpc_watcher_stream(client: &Client, opts: &Opts, lease_ns: String) -> GwStream {
     let gpcr = super::controller::resource(PROXY_CONFIG_KIND);
-    let lease_ns = opts.resolved_lease_namespace();
-    let probe_api: Api<Dyn> = Api::namespaced_with(client.clone(), &lease_ns, &gpcr);
-    let available = matches!(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            probe_api.list(&ListParams::default().limit(1)),
-        )
-        .await,
-        Ok(Ok(_))
-    );
-    if !available {
-        log::info!(
-            "GatewayProxyConfig CRD not installed or unavailable; continuing with operator defaults"
-        );
-        return Box::pin(futures::stream::pending());
-    }
     if opts.watch_namespaces.is_empty() {
         Box::pin(
             watcher::watcher(
@@ -1700,6 +2001,74 @@ async fn build_gpc_stream(client: &Client, opts: &Opts) -> GwStream {
     }
 }
 
+async fn build_gpc_stream(client: &Client, opts: &Opts, mut shutdown: ShutdownWatch) -> GwStream {
+    let gpcr = super::controller::resource(PROXY_CONFIG_KIND);
+    let lease_ns = opts.resolved_lease_namespace();
+    let probe_api: Api<Dyn> = Api::namespaced_with(client.clone(), &lease_ns, &gpcr);
+    let probe_timeout = operator_lease_timeout();
+    let available = matches!(
+        tokio::time::timeout(
+            probe_timeout,
+            probe_api.list(&ListParams::default().limit(1))
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    if available {
+        return build_gpc_watcher_stream(client, opts, lease_ns);
+    }
+    let reprobe = operator_crd_reprobe_interval();
+    log::info!(
+        "GatewayProxyConfig CRD not installed or unavailable; continuing with operator defaults and re-probing every {}s",
+        reprobe.as_secs()
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<GwEvent>(256);
+    let client = client.clone();
+    let opts = opts.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(reprobe);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tx.closed() => return,
+                _ = interval.tick() => {
+                    let ready = matches!(
+                        tokio::time::timeout(
+                            probe_timeout,
+                            probe_api.list(&ListParams::default().limit(1)),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    );
+                    if ready {
+                        log::info!("GatewayProxyConfig CRD became available; starting live watch");
+                        break;
+                    }
+                }
+            }
+        }
+        let mut stream = build_gpc_watcher_stream(&client, &opts, lease_ns);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                item = stream.next() => match item {
+                    Some(ev) => {
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    });
+    Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
+}
+
 pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
     opts.validate()?;
     crate::tls_policy::init_crypto_provider();
@@ -1707,7 +2076,7 @@ pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
     let expected_gw_scopes = opts.watch_namespaces.len().max(1);
     let health = Arc::new(OperatorHealth::new(expected_gw_scopes));
     let health_task = tokio::spawn(serve_health(
-        opts.admin_port,
+        opts.resolved_admin_listen(),
         health.clone(),
         shutdown.clone(),
     ));
@@ -1743,7 +2112,7 @@ pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
                 .collect()
         },
     ));
-    let gpc_s = build_gpc_stream(&client, &opts).await;
+    let gpc_s = build_gpc_stream(&client, &opts, shutdown.clone()).await;
     let backend: Arc<dyn OperatorBackend> = Arc::new(KubeOperatorBackend::new(client));
     run_coordinator(
         opts,
@@ -1945,6 +2314,7 @@ mod tests {
                 max_inflight: Some(4096),
                 max_plugin_instances: Some(64),
                 extra_args: vec!["--require-pqc".into()],
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -2645,5 +3015,101 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert!(!args_none.contains(&"--secret-label-selector"));
+    }
+
+    #[test]
+    fn operator_supports_ipv6_http3_pull_secrets_custom_env_volumes_probes_and_strategy() {
+        let gw: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "edge-v6", "namespace": "prod", "uid": "uid-v6" },
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [
+                    { "name": "http", "protocol": "HTTP", "port": 80 },
+                    { "name": "https", "protocol": "HTTPS", "port": 443 }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let cfg = ProxyConfigSpec {
+            replicas: Some(150),
+            image_pull_policy: Some("Always".into()),
+            image_pull_secrets: vec!["corp-reg".into()],
+            env: vec![json!({"name": "RGNIX_MAX_URI_BYTES", "value": "32768"})],
+            volumes: vec![json!({"name": "custom-ca", "configMap": {"name": "corp-ca"}})],
+            volume_mounts: vec![
+                json!({"name": "custom-ca", "mountPath": "/etc/ssl/corp", "readOnly": true}),
+            ],
+            strategy: Some(
+                json!({"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1, "maxSurge": 2}}),
+            ),
+            min_ready_seconds: Some(10),
+            probes: Some(json!({
+                "startupProbe": {"httpGet": {"path": "/healthz", "port": 9090}, "failureThreshold": 30}
+            })),
+            runtime: Some(RuntimeConfigSpec {
+                listen_host: Some("::".into()),
+                http_container_port: Some(18080),
+                https_container_port: Some(18443),
+                http3: Some(true),
+                report_replicas: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+
+        let opts = OperatorOptions::default();
+        let bundle = desired_bundle(&gw, &opts, Some(&cfg));
+        assert_eq!(bundle.deployment["spec"]["replicas"], 150);
+        assert_eq!(bundle.deployment["spec"]["minReadySeconds"], 10);
+        assert_eq!(
+            bundle.deployment["spec"]["strategy"]["rollingUpdate"]["maxSurge"],
+            2
+        );
+        let pod_spec = &bundle.deployment["spec"]["template"]["spec"];
+        assert_eq!(pod_spec["imagePullSecrets"], json!([{"name": "corp-reg"}]));
+        assert_eq!(pod_spec["volumes"][0]["name"], "custom-ca");
+        let cont = &pod_spec["containers"][0];
+        assert_eq!(cont["imagePullPolicy"], "Always");
+        assert_eq!(cont["startupProbe"]["failureThreshold"], 30);
+        assert_eq!(cont["volumeMounts"][0]["mountPath"], "/etc/ssl/corp");
+
+        let env_names: Vec<&str> = cont["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(env_names.contains(&"POD_NAMESPACE"));
+        assert!(env_names.contains(&"RGNIX_MAX_URI_BYTES"));
+
+        let args: Vec<&str> = cont["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(args.contains(&"[::]:18080"));
+        assert!(args.contains(&"[::]:18443"));
+        assert!(args.contains(&"[::]:9090"));
+        assert!(args.contains(&"--hyper-http3"));
+        assert!(!args.contains(&"--report-replicas"));
+
+        // Both container ports and Service ports must expose UDP for HTTPS listener when http3=true.
+        let cports = cont["ports"].as_array().unwrap();
+        assert!(
+            cports
+                .iter()
+                .any(|p| p["containerPort"] == 18443 && p["protocol"] == "UDP")
+        );
+        let sports = bundle.service["spec"]["ports"].as_array().unwrap();
+        assert!(
+            sports
+                .iter()
+                .any(|p| p["port"] == 443 && p["protocol"] == "UDP" && p["targetPort"] == 18443)
+        );
     }
 }

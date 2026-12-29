@@ -8,6 +8,56 @@ use std::{sync::OnceLock, time::Duration};
 
 pub(crate) const MIRROR_LOOP_HEADER: &str = "x-rgnix-mirror-hop";
 
+fn max_mirror_body_bytes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_MIRROR_MAX_BODY_BYTES",
+            1024 * 1024,
+            64 * 1024,
+            16 * 1024 * 1024,
+        )
+    })
+}
+
+fn default_gw_mirror_body_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_MIRROR_DEFAULT_BODY_BYTES",
+            64 * 1024,
+            1024,
+            16 * 1024 * 1024,
+        )
+    })
+}
+
+fn default_gw_mirror_timeout_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_MIRROR_DEFAULT_TIMEOUT_MS", 500u64, 10, 60_000)
+    })
+}
+
+fn default_forensic_mirror_body_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_FORENSIC_MIRROR_MAX_BODY_BYTES",
+            256 * 1024,
+            1024,
+            16 * 1024 * 1024,
+        )
+    })
+}
+
+fn default_forensic_mirror_timeout_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_FORENSIC_MIRROR_TIMEOUT_MS", 5000u64, 50, 60_000)
+    })
+}
+
 fn mirror_loop_token() -> &'static str {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
@@ -215,8 +265,8 @@ impl Proxy {
             } else {
                 &gw.mirrors
             };
-            let lim = gw_guard.map_or(64 * 1024, |g| g.max_body_bytes);
-            let to = gw_guard.map_or(500, |g| g.timeout_ms);
+            let lim = gw_guard.map_or_else(default_gw_mirror_body_bytes, |g| g.max_body_bytes);
+            let to = gw_guard.map_or_else(default_gw_mirror_timeout_ms, |g| g.timeout_ms);
             for p in ms {
                 let need = p.denominator > 0 && p.numerator < p.denominator;
                 let d = if need {
@@ -253,8 +303,8 @@ impl Proxy {
                 .capabilities
                 .max_mirrors_per_request
                 .min(4);
-            let lim = guard.map_or(256 * 1024, |g| g.max_body_bytes);
-            let to = guard.map_or(5000, |g| g.timeout_ms);
+            let lim = guard.map_or_else(default_forensic_mirror_body_bytes, |g| g.max_body_bytes);
+            let to = guard.map_or_else(default_forensic_mirror_timeout_ms, |g| g.timeout_ms);
             let mut n = 0usize;
             for be in &ctx.script_mirrors {
                 if n >= cap {
@@ -265,7 +315,13 @@ impl Proxy {
             }
         }
         if let Some(be) = ctx.defense_mirror.as_deref() {
-            push(be, 256 * 1024, 5000, false, true);
+            push(
+                be,
+                default_forensic_mirror_body_bytes(),
+                default_forensic_mirror_timeout_ms(),
+                false,
+                true,
+            );
         }
         if sel.is_empty() {
             return;
@@ -295,8 +351,8 @@ impl Proxy {
             .iter()
             .map(|t| t.1)
             .max()
-            .unwrap_or(64 * 1024)
-            .min(256 * 1024);
+            .unwrap_or_else(default_gw_mirror_body_bytes)
+            .min(max_mirror_body_bytes());
         let ct = ctx.request.headers.get("content-type");
         let grpc = ct.is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
         let looped = ctx.mirror_loop_detected
@@ -1445,5 +1501,14 @@ mod tests {
             body2.is_empty(),
             "omit_body: true must forward empty body, got {body2:?}"
         );
+    }
+
+    #[test]
+    fn mirror_max_body_bytes_allows_up_to_1_mib_without_silent_256k_clamp() {
+        assert_eq!(max_mirror_body_bytes(), 1024 * 1024);
+        assert_eq!(default_gw_mirror_body_bytes(), 64 * 1024);
+        assert_eq!(default_gw_mirror_timeout_ms(), 500);
+        assert_eq!(default_forensic_mirror_body_bytes(), 256 * 1024);
+        assert_eq!(default_forensic_mirror_timeout_ms(), 5000);
     }
 }

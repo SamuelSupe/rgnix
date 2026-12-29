@@ -6,7 +6,7 @@ mod tests;
 
 use super::ZoneConfig;
 use anyhow::{Context, Result, ensure};
-use codec::{META_LIMIT, SUFFIX};
+use codec::{SUFFIX, meta_limit};
 use http::{HeaderMap, HeaderName};
 use index::{Entry, Index};
 use io::unlink_paths;
@@ -223,7 +223,7 @@ impl Zone {
                 file.read_exact(&mut bytes)?;
                 let length = u64::from_le_bytes(bytes);
                 ensure!(
-                    length <= META_LIMIT && length <= size - 8,
+                    length <= meta_limit() && length <= size - 8,
                     "invalid cache metadata length"
                 );
                 file.seek(SeekFrom::End(-8 - length as i64))?;

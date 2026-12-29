@@ -27,6 +27,24 @@ pub const DEFAULT_MAX_MEMORY_ENTRIES: usize = 64;
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 128 * 1024 * 1024;
 
+pub(crate) fn max_artifact_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_ARTIFACT_MAX_BYTES",
+        MAX_ARTIFACT_BYTES,
+        256 * 1024,
+        64 * 1024 * 1024,
+    )
+}
+
+fn fetch_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_ARTIFACT_FETCH_TIMEOUT_SECS",
+        FETCH_TIMEOUT.as_secs(),
+        2,
+        300,
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactPolicy {
     pub allowed_registries: Vec<String>,
@@ -45,8 +63,18 @@ impl Default for ArtifactPolicy {
             allowed_hosts: Vec::new(),
             cache_dir: None,
             ca_cert_path: None,
-            max_memory_entries: DEFAULT_MAX_MEMORY_ENTRIES,
-            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_memory_entries: crate::runtime::env_parse_clamped(
+                "RGNIX_PLUGIN_MEMORY_CACHE_ENTRIES",
+                DEFAULT_MAX_MEMORY_ENTRIES,
+                8,
+                4096,
+            ),
+            max_memory_bytes: crate::runtime::env_parse_clamped(
+                "RGNIX_PLUGIN_MEMORY_CACHE_BYTES",
+                DEFAULT_MAX_MEMORY_BYTES,
+                4 * 1024 * 1024,
+                2 * 1024 * 1024 * 1024,
+            ),
             max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
         }
     }
@@ -402,7 +430,7 @@ impl ArtifactStore {
         crate::tls_policy::init_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(FETCH_TIMEOUT);
+            .timeout(fetch_timeout());
         if let Some(pem) = ca_pem {
             let certs = reqwest::Certificate::from_pem_bundle(pem)
                 .context("invalid artifact CA certificate bundle")?;
@@ -444,8 +472,9 @@ impl ArtifactStore {
         compiler: Option<&Arc<Compiler>>,
     ) -> Result<Arc<[u8]>> {
         let parsed = policy.validate_url(&req.url)?;
+        let max_bytes = max_artifact_bytes();
         ensure!(
-            req.max_bytes > 0 && req.max_bytes <= MAX_ARTIFACT_BYTES,
+            req.max_bytes > 0 && req.max_bytes <= max_bytes,
             "invalid artifact size limit"
         );
         let authenticated = req.pull_auth.is_some();
@@ -1164,7 +1193,7 @@ fn build_pinned_client(
     // Pinned client is only constructed for direct (non-proxied) SSRF-checked targets.
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(FETCH_TIMEOUT)
+        .timeout(fetch_timeout())
         .no_proxy()
         .resolve_to_addrs(host, addrs);
     if let Some(pem) = ca_pem {
@@ -1574,10 +1603,10 @@ fn read_disk_cache_scoped(
     let Ok(file) = std::fs::File::open(&wasm_path) else {
         return Ok(None);
     };
+    let max_bytes = max_artifact_bytes();
     let mut bytes = Vec::new();
-    file.take(MAX_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_ARTIFACT_BYTES || !has_wasm_magic(&bytes) {
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes || !has_wasm_magic(&bytes) {
         let _ = std::fs::remove_file(&wasm_path);
         return Ok(None);
     }

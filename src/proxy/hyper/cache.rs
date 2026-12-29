@@ -713,7 +713,7 @@ impl Session {
                                     rewrite_path: None,
                                 };
                                 let raw = scope_cache_key(ctx, expand_default_key(ctx, &target));
-                                if raw.len() <= cache::MAX_CACHE_KEY_LEN {
+                                if raw.len() <= cache::max_cache_key_len() {
                                     zone.invalidate(&cache::digest(&raw));
                                 }
                             }

@@ -422,9 +422,11 @@ impl DefensePolicy {
                 "unknown ruleset in rulesetModes {rs:?}"
             );
         }
+        let max_rules = waf::max_custom_rules();
+        let max_excl = waf::max_exclusions();
         let ok_len = w.extra_headers.len() <= 16
-            && w.custom_rules.len() <= waf::MAX_CUSTOM_RULES
-            && w.exclusions.len() <= waf::MAX_EXCLUSIONS;
+            && w.custom_rules.len() <= max_rules
+            && w.exclusions.len() <= max_excl;
         ensure!(ok_len, "waf list limit exceeded");
         for h in &w.extra_headers {
             http::header::HeaderName::from_bytes(h.as_bytes())?;

@@ -9,7 +9,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const SEND_ZC_MIN: usize = 16 * 1024;
+fn send_zc_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_IO_URING_SEND_ZC_MIN_BYTES",
+            16 * 1024usize,
+            1024,
+            1024 * 1024,
+        )
+    })
+}
 const MAX_WRITE_CHUNK: usize = 64 * 1024;
 const UIO_MAXIOV: usize = 1024;
 
@@ -273,7 +283,7 @@ impl UringTcpStream {
                 return Poll::Ready(Ok(0));
             }
             if self.ring.send_zc_enabled
-                && total >= SEND_ZC_MIN
+                && total >= send_zc_min()
                 && let Some(build) = copy.take()
             {
                 let take = total.min(MAX_WRITE_CHUNK);

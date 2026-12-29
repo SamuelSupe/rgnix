@@ -323,37 +323,116 @@ pub fn extract_client_hello_sni(buf: &[u8]) -> Pr<'_> {
     };
     read_rec(buf).map_or_else(|e| e, run)
 }
-pub(crate) struct Listener(Arc<Shared>, Sa, L4Mode, StdL);
+fn relay_buf_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_L4_RELAY_BUF_BYTES",
+            16 * 1024usize,
+            4096,
+            1024 * 1024,
+        )
+    })
+}
+
+pub(crate) struct Listener {
+    shared: Arc<Shared>,
+    addr: Sa,
+    mode: L4Mode,
+    socket: StdL,
+    drain_timeout: Duration,
+    pub(crate) worker: usize,
+}
 impl Listener {
+    #[cfg(test)]
     pub fn bind(shared: Arc<Shared>, addr: Sa, mode: L4Mode) -> Result<Self> {
         let l = std::net::TcpListener::bind(addr).with_context(|| format!("L4 {addr}"))?;
         l.set_nonblocking(true)?;
-        Ok(Self(shared, addr, mode, Mutex::new(Some(l))))
+        Ok(Self {
+            shared,
+            addr,
+            mode,
+            socket: Mutex::new(Some(l)),
+            drain_timeout: Duration::from_secs(25),
+            worker: 0,
+        })
+    }
+
+    pub(crate) fn bind_workers(
+        shared: Arc<Shared>,
+        addr: Sa,
+        mode: L4Mode,
+        limits: &crate::runtime::Limits,
+    ) -> Result<Vec<Self>> {
+        let count = limits.threads.max(1);
+        let drain_timeout = Duration::from_secs(limits.shutdown_timeout_seconds.max(1));
+        let mut listeners = Vec::with_capacity(count);
+        #[cfg(target_os = "linux")]
+        let mut bind_addr = addr;
+        for worker in 0..count {
+            #[cfg(target_os = "linux")]
+            let socket = {
+                let s = socket2::Socket::new(
+                    socket2::Domain::for_address(addr),
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )?;
+                s.set_reuse_address(true)?;
+                s.set_reuse_port(worker > 0)?;
+                s.set_nonblocking(true)?;
+                s.bind(&bind_addr.into())
+                    .with_context(|| format!("L4 {bind_addr}"))?;
+                s.set_reuse_port(count > 1)?;
+                s.listen(crate::proxy::hyper::listen_backlog())?;
+                let l = std::net::TcpListener::from(s);
+                bind_addr = l.local_addr()?;
+                l
+            };
+            #[cfg(not(target_os = "linux"))]
+            let socket = if let Some(first) = listeners.first() {
+                let first: &Self = first;
+                first.socket.lock().unwrap().as_ref().unwrap().try_clone()?
+            } else {
+                let l = std::net::TcpListener::bind(addr).with_context(|| format!("L4 {addr}"))?;
+                l.set_nonblocking(true)?;
+                l
+            };
+            listeners.push(Self {
+                shared: shared.clone(),
+                addr,
+                mode,
+                socket: Mutex::new(Some(socket)),
+                drain_timeout,
+                worker,
+            });
+        }
+        Ok(listeners)
     }
 }
 #[async_trait::async_trait]
 impl BackgroundService for Listener {
     async fn start(&self, mut stop: Sw) {
-        let sl = self.3.lock().ok().and_then(|mut g| g.take());
+        let sl = self.socket.lock().ok().and_then(|mut g| g.take());
         if let Some(l) = sl.and_then(|l| TcpListener::from_std(l).ok()) {
             let mut tasks = tokio::task::JoinSet::new();
+            let drain_timeout = self.drain_timeout;
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
                     _ = tasks.join_next(), if !tasks.is_empty() => {}
                     res = l.accept() => match res {
                         Ok((s, peer)) => {
-                            if self.0.publication_failed() {
+                            if self.shared.publication_failed() {
                                 continue;
                             }
-                            let Ok(lease) = self.0.hyper_admission.acquire(self.1, peer.ip()) else {
+                            let Ok(lease) = self.shared.hyper_admission.acquire(self.addr, peer.ip()) else {
                                 continue;
                             };
                             let _ = s.set_nodelay(true);
-                            let (sh, a, m, st) = (self.0.clone(), self.1, self.2, stop.clone());
+                            let (sh, a, m, st) = (self.shared.clone(), self.addr, self.mode, stop.clone());
                             tasks.spawn(async move {
                                 let _lease = lease;
-                                handle(sh, a, m, s, st, &_lease).await;
+                                handle(sh, a, m, s, st, &_lease, drain_timeout).await;
                             });
                         }
                         Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -361,9 +440,10 @@ impl BackgroundService for Listener {
                 }
             }
             drop(l);
-            let _ = tokio::time::timeout(Duration::from_secs(6), async {
-                while tasks.join_next().await.is_some() {}
-            })
+            let _ = tokio::time::timeout(
+                drain_timeout.saturating_add(Duration::from_secs(1)),
+                async { while tasks.join_next().await.is_some() {} },
+            )
             .await;
             tasks.abort_all();
         }
@@ -371,7 +451,7 @@ impl BackgroundService for Listener {
 }
 async fn relay(mut r: ReadHalf<'_>, mut w: WriteHalf<'_>, act: &AtomicBool) -> Result<(), ()> {
     let idle = idle_timeout();
-    let mut b = vec![0u8; 16 * 1024];
+    let mut b = vec![0u8; relay_buf_bytes()];
     loop {
         match timeout(idle, r.read(&mut b)).await {
             Ok(Ok(0)) => {
@@ -395,6 +475,7 @@ async fn handle(
     mut ds: TcpStream,
     mut s: Sw,
     admission: &crate::proxy::hyper::admission::Lease,
+    drain_timeout: Duration,
 ) -> Option<()> {
     if sh.publication_failed() || *s.borrow() {
         return None;
@@ -463,7 +544,7 @@ async fn handle(
     let mut io = std::pin::pin!(async {
         let _ = tokio::try_join!(relay(dr, uw, &act), relay(ur, dw, &act));
     });
-    tokio::select! { _ = &mut io => {}, _ = s.changed() => { let _ = timeout(Duration::from_secs(5), io).await; } }
+    tokio::select! { _ = &mut io => {}, _ = s.changed() => { let _ = timeout(drain_timeout, io).await; } }
     Some(())
 }
 
@@ -711,5 +792,24 @@ mod tests {
             .unwrap();
         assert_eq!(shared.telemetry.traffic.hyper_connections.get(), 0);
         up_task.abort();
+    }
+
+    #[test]
+    fn l4_bind_workers_shards_across_threads_and_honors_shutdown_timeout() {
+        let mut snap = crate::model::RuntimeSnapshot::empty(vec![]);
+        snap.ready = true;
+        let shared = Shared::for_test(snap);
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let mut limits = crate::runtime::Limits::for_test();
+        limits.threads = 2;
+        limits.shutdown_timeout_seconds = 42;
+        let listeners = Listener::bind_workers(shared, addr, L4Mode::Tcp, &limits).unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(listeners[0].worker, 0);
+        assert_eq!(listeners[1].worker, 1);
+        assert_eq!(listeners[0].drain_timeout, Duration::from_secs(42));
+        assert_eq!(listeners[1].drain_timeout, Duration::from_secs(42));
     }
 }

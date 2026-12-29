@@ -123,10 +123,25 @@ fn truncate(value: &str, limit: usize) -> &str {
     }
     &value[..end]
 }
+fn attr_value_limit(key: &str) -> usize {
+    static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let custom = *CONFIGURED.get_or_init(|| {
+        crate::runtime::env_parse_opt_clamped::<usize>(
+            "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT",
+            64,
+            65_536,
+        )
+    });
+    if let Some(lim) = custom {
+        return lim;
+    }
+    if key == "url.path" { 4096 } else { 1024 }
+}
+
 pub(super) fn string_attribute(key: &str, value: &str) -> KeyValue {
     attribute(
         key,
-        Value::StringValue(truncate(value, if key == "url.path" { 4096 } else { 1024 }).into()),
+        Value::StringValue(truncate(value, attr_value_limit(key)).into()),
     )
 }
 pub(super) fn attribute(key: &str, value: Value) -> KeyValue {

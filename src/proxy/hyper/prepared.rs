@@ -366,7 +366,25 @@ impl Prepared {
                             .retry_canceled_requests(false)
                             .http1_max_buf_size(max_buf_size)
                             .http2_only(transport.protocol == crate::upstream::Protocol::Http2)
-                            .http2_max_header_list_size(max_buf_size.min(u32::MAX as usize) as u32);
+                            .http2_max_header_list_size(max_buf_size.min(u32::MAX as usize) as u32)
+                            .http2_adaptive_window(super::h2_adaptive_window());
+                        if let Some(interval) = super::upstream_h2_keepalive_interval() {
+                            builder
+                                .http2_keep_alive_interval(interval)
+                                .http2_keep_alive_timeout(super::upstream_h2_keepalive_timeout())
+                                .http2_keep_alive_while_idle(
+                                    super::upstream_h2_keepalive_while_idle(),
+                                );
+                        }
+                        if let Some(win) = super::h2_initial_stream_window() {
+                            builder.http2_initial_stream_window_size(win);
+                        }
+                        if let Some(win) = super::h2_initial_conn_window() {
+                            builder.http2_initial_connection_window_size(win);
+                        }
+                        if let Some(frame) = super::h2_max_frame_size() {
+                            builder.http2_max_frame_size(frame);
+                        }
                         let observer_telemetry = telemetry.clone();
                         let label = name.clone();
                         let observed = backend.clone();

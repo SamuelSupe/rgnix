@@ -540,12 +540,15 @@ pub fn serve(
         }
     }
     for ((mode, ext_port), addr) in l4_ports {
-        let mut l4_service = background_service(
-            &format!("l4-{mode:?}-{ext_port}-{addr}"),
-            crate::proxy::l4::Listener::bind(shared.clone(), addr, mode)?,
-        );
-        l4_service.threads = Some(1);
-        server.add_service(l4_service);
+        for worker in crate::proxy::l4::Listener::bind_workers(shared.clone(), addr, mode, &limits)?
+        {
+            let mut l4_service = background_service(
+                &format!("l4-{mode:?}-{ext_port}-{addr}-{}", worker.worker),
+                worker,
+            );
+            l4_service.threads = Some(1);
+            server.add_service(l4_service);
+        }
     }
     let admin_cert = match (&diagnostics.admin_tls_cert, &diagnostics.admin_tls_key) {
         (Some(cert), Some(key)) => Some(crate::admission::tls::ReloadingCertificate::new_for(

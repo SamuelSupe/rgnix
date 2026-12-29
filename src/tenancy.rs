@@ -53,6 +53,32 @@ impl Default for Quota {
         }
     }
 }
+fn tenancy_max_body_bytes() -> u64 {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_TENANCY_MAX_BODY_BYTES",
+        1024u64 * 1024 * 1024,
+        1024 * 1024,
+        1024u64 * 1024 * 1024 * 1024,
+    )
+}
+
+fn tenancy_max_timeout_secs() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_TENANCY_MAX_TIMEOUT_SECS", 3600u64, 1, 86_400)
+}
+
+fn tenancy_max_namespaces() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_TENANCY_MAX_NAMESPACES", 1024usize, 16, 16_384)
+}
+
+fn tenancy_max_policy_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_TENANCY_MAX_POLICY_BYTES",
+        1024usize * 1024,
+        64 * 1024,
+        16 * 1024 * 1024,
+    )
+}
+
 impl Quota {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -63,8 +89,8 @@ impl Quota {
         );
         ensure!(
             self.max_body_bytes > 0
-                && self.max_body_bytes <= 1024 * 1024 * 1024
-                && (1..=3600).contains(&self.max_timeout_seconds)
+                && self.max_body_bytes <= tenancy_max_body_bytes()
+                && (1..=tenancy_max_timeout_secs()).contains(&self.max_timeout_seconds)
                 && self.max_script_bytes <= 1024 * 1024
                 && self.max_wasm_bytes <= 2 * 1024 * 1024
                 && (1..=600).contains(&self.max_compilations_per_minute),
@@ -118,16 +144,17 @@ pub struct Policy {
 }
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = crate::controls::read_bounded(path, 1024 * 1024)?;
+        let bytes = crate::controls::read_bounded(path, tenancy_max_policy_bytes())?;
         Self::parse_bytes(&bytes)
     }
 
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
         let raw: serde_json::Value = serde_json::from_slice(bytes)?;
         let mut policy: Self = serde_json::from_value(raw.clone())?;
+        let max_ns = tenancy_max_namespaces();
         ensure!(
-            policy.namespaces.len() <= 1024,
-            "at most 1024 namespace policies"
+            policy.namespaces.len() <= max_ns,
+            "at most {max_ns} namespace policies"
         );
         if policy.profile == Profile::Strict {
             ensure!(

@@ -57,10 +57,36 @@ impl FloodConfig {
     }
 }
 
+fn flood_tracker_capacity() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_XDP_TLS_FLOOD_CAPACITY",
+        FLOOD_TRACKER_CAPACITY,
+        64,
+        262_144,
+    )
+}
+
+fn ban_cooldown_secs() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_XDP_BAN_COOLDOWN_SECS", 30u64, 1, 3600)
+}
+
+fn ban_socket_timeout() -> Duration {
+    Duration::from_millis(crate::runtime::env_parse_clamped(
+        "RGNIX_XDP_BAN_SOCKET_TIMEOUT_MS",
+        500u64,
+        100,
+        30_000,
+    ))
+}
+
+fn ban_queue_cap() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_XDP_BAN_QUEUE_CAP", 512usize, 32, 32_768)
+}
+
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct EbpfHandoffArgs {
     /// Unix domain socket exposed by privileged `rgnix xdp run --ban-socket` for sub-ms L7 dynamic bans.
-    #[arg(long)]
+    #[arg(long, env = "RGNIX_EBPF_BAN_SOCKET")]
     pub ebpf_ban_socket: Option<PathBuf>,
 }
 
@@ -141,10 +167,11 @@ impl FloodTracker {
         }
         let ip = flood_key(ip, self.config.ipv6_prefix);
         let stale_secs = self.config.window_secs.max(60);
-        if self.entries.len() >= FLOOD_TRACKER_CAPACITY && !self.entries.contains_key(&ip) {
+        let cap = flood_tracker_capacity();
+        if self.entries.len() >= cap && !self.entries.contains_key(&ip) {
             self.entries
                 .retain(|_, v| now.duration_since(v.last_seen).as_secs() < stale_secs);
-            if self.entries.len() >= FLOOD_TRACKER_CAPACITY
+            if self.entries.len() >= cap
                 && let Some(evict) = self
                     .entries
                     .iter()
@@ -173,7 +200,7 @@ impl FloodTracker {
         if entry.failures >= self.config.threshold {
             let cooldown_ok = entry
                 .last_banned
-                .is_none_or(|t| now.duration_since(t).as_secs() >= 30);
+                .is_none_or(|t| now.duration_since(t).as_secs() >= ban_cooldown_secs());
             if cooldown_ok {
                 entry.last_banned = Some(now);
                 return true;
@@ -210,8 +237,9 @@ impl BanClient {
         let Some(socket_path) = socket_path else {
             return (Arc::new(Self::disabled()), None, None);
         };
-        let (upsert_tx, upsert_rx) = tokio::sync::mpsc::channel::<BanOp>(512);
-        let (delete_tx, delete_rx) = tokio::sync::mpsc::channel::<String>(1024);
+        let qcap = ban_queue_cap();
+        let (upsert_tx, upsert_rx) = tokio::sync::mpsc::channel::<BanOp>(qcap);
+        let (delete_tx, delete_rx) = tokio::sync::mpsc::channel::<String>(qcap.saturating_mul(2));
         let client = Arc::new(Self {
             upsert_tx: Some(upsert_tx),
             delete_tx: Some(delete_tx),
@@ -376,20 +404,18 @@ async fn send_unix_http(
     allow_404: bool,
 ) -> std::result::Result<(), DispatchError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::net::UnixStream::connect(path),
-    )
-    .await
-    .map_err(|_| DispatchError::retryable("ban socket connect timed out"))?
-    .map_err(|e| DispatchError::retryable(format!("ban socket connect failed: {e}")))?;
-    tokio::time::timeout(Duration::from_millis(500), stream.write_all(msg))
+    let io_timeout = ban_socket_timeout();
+    let mut stream = tokio::time::timeout(io_timeout, tokio::net::UnixStream::connect(path))
+        .await
+        .map_err(|_| DispatchError::retryable("ban socket connect timed out"))?
+        .map_err(|e| DispatchError::retryable(format!("ban socket connect failed: {e}")))?;
+    tokio::time::timeout(io_timeout, stream.write_all(msg))
         .await
         .map_err(|_| DispatchError::retryable("ban socket write timed out"))?
         .map_err(|e| DispatchError::retryable(format!("ban socket write failed: {e}")))?;
     let mut buf = Vec::with_capacity(256);
     let mut chunk = [0u8; 256];
-    let read_res = tokio::time::timeout(Duration::from_millis(500), async {
+    let read_res = tokio::time::timeout(io_timeout, async {
         while buf.len() < 512 && !buf.contains(&b'\n') {
             let n = stream.read(&mut chunk).await?;
             if n == 0 {

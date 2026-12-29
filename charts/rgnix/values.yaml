@@ -5,8 +5,14 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.3.3"
+  tag: "2.3.4"
   pullPolicy: IfNotPresent
+imagePullSecrets: []
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: null
 ingressClass: rgnix
 mode: ingress
 gateway:
@@ -52,7 +58,20 @@ operator:
   dataPlane:
     replicas: 2
     createDefaultConfig: false
+    image: ""
+    imagePullPolicy: ""
+    imagePullSecrets: []
+    serviceAccountName: ""
+    serviceAccountAnnotations: {}
+    listenHost: ""
     resources: {}
+    podSecurityContext: {}
+    env: []
+    volumes: []
+    volumeMounts: []
+    strategy: {}
+    minReadySeconds: null
+    probes: {}
     nodeSelector: {}
     tolerations: []
     affinity: {}
@@ -90,12 +109,24 @@ podAnnotations: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+topologySpreadConstraints: []
 priorityClassName: ""
+minReadySeconds: 2
+strategy: {}
+probes:
+  startup:
+    failureThreshold: 60
+    periodSeconds: 2
+  readiness:
+    periodSeconds: 2
+  liveness:
+    periodSeconds: 10
 extraArgs: []
 extraEnv: []
 pdb:
   enabled: true
   minAvailable: 1
+  maxUnavailable: null
 tls:
   requirePqc: false
 metrics:
@@ -115,15 +146,21 @@ metrics:
     labels: {}
     interval: 30s
     scrapeTimeout: 10s
+    honorLabels: false
+    relabelings: []
+    metricRelabelings: []
     tlsConfig: {}
   defensePrometheusRule:
     enabled: false
     labels: {}
+    interval: 30s
     # Alert thresholds (tunable per cluster traffic volume)
     blockRateThreshold: 10
     honeypotRateThreshold: 5
     xdpBanRateThreshold: 2
     taintEvictionRateThreshold: 5
+    gossipInvalidRateThreshold: 0.1
+    watchStaleSecondsThreshold: 30
 resources:
   requests:
     cpu: 100m
@@ -136,6 +173,7 @@ shutdown:
   enabled: false
   drainFile: /var/run/rgnix/drain
   preStopSeconds: 10
+  defaultPreStopSeconds: 5
   graceSeconds: 5
   timeoutSeconds: 25
   terminationGracePeriodSeconds: 60
@@ -158,10 +196,14 @@ storage:
   cache:
     enabled: false
     maxSizeBytes: 268435456
+    keysSizeBytes: null
     inactiveSeconds: 600
   uploadTemp:
     enabled: false
     maxBytes: 0  # Per-process in-flight request spool bytes; 0 disables the limit.
+  emptyDir:
+    medium: ""
+    sizeLimit: ""
 # Optional Gateway Wasm plugin artifact allowlist, disk cache and custom CA.
 artifacts:
   allowedRegistries: []
@@ -175,6 +217,12 @@ artifacts:
 upstreamKeepalivePoolSize: null
 maxInflight: 1024
 maxPluginInstances: 32
+maxMirrors: null
+rateLimitTableCapacity: null
+defense:
+  taintTableCapacity: null
+  maxTarpitConcurrent: null
+  forensicRingCapacity: null
 upstreamMaxFails: 3
 upstreamFailTimeoutSeconds: 10
 
@@ -239,10 +287,14 @@ admission:
   # Set false during first enablement to start the TLS server before registration.
   register: true
   tlsSecret: ""
+  clientCaConfigMap:
+    name: ""
+    key: ca.crt
   caBundle: ""
   # Optional existing cert-manager Certificate in this namespace; cainjector manages caBundle.
   certManagerCertificate: ""
   failurePolicy: Fail
+  timeoutSeconds: 10
   namespaceSelector: {}
 
 # The node agent is independent of the HTTP Deployment. Use an image
@@ -253,6 +305,7 @@ xdp:
     repository: ghcr.io/samuelsupe/rgnix
     tag: ""
     pullPolicy: IfNotPresent
+  imagePullSecrets: []
   policyConfigMap: ""
   policyKey: edge.o
   configKey: policy.json
@@ -264,17 +317,33 @@ xdp:
   history: true
   maxUnavailable: 1
   minReadySeconds: 10
+  terminationGracePeriodSeconds: 40
+  priorityClassName: ""
+  podAnnotations: {}
   nodeSelector:
     kubernetes.io/os: linux
     rgnix.io/xdp: enabled
   tolerations: []
+  hostPaths:
+    bpf: /sys/fs/bpf
+    locks: /run/rgnix-xdp
+    history: /var/lib/rgnix-xdp
+  probes:
+    readiness:
+      periodSeconds: 5
+    liveness:
+      periodSeconds: 10
   otlpLogsEndpoint: ""
   otlpHeadersSecret: ""
+  otlpHeadersSecretKey: headers
+  extraArgs: []
+  extraEnv: []
   banSocketGid: 10101
   banSocket:
     enabled: false
     hostPath: /run/rgnix-xdp-bans
     filename: ban.sock
+  initResources: {}
   resources:
     requests:
       cpu: 50m

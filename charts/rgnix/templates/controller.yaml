@@ -1,4 +1,4 @@
-{{- $shutdown := mergeOverwrite (dict "enabled" false "drainFile" "/var/run/rgnix/drain" "preStopSeconds" 10 "graceSeconds" 5 "timeoutSeconds" 25 "terminationGracePeriodSeconds" 60) (default dict .Values.shutdown) }}
+{{- $shutdown := mergeOverwrite (dict "enabled" false "drainFile" "/var/run/rgnix/drain" "preStopSeconds" 10 "defaultPreStopSeconds" 5 "graceSeconds" 5 "timeoutSeconds" 25 "terminationGracePeriodSeconds" 60) (default dict .Values.shutdown) }}
 {{- $drainFile := default "/var/run/rgnix/drain" $shutdown.drainFile }}
 {{- $drainDir := dir $drainFile }}
 {{- if dig "secret" "name" "" (default dict .Values.globalRateLimit) }}
@@ -15,10 +15,14 @@
 {{- fail "Hyper is the only supported engine; set engine=hyper or leave it unset" }}
 {{- end }}
 {{- $hyper := mergeOverwrite (dict "maxConnections" 16384 "maxConnectionsPerIp" 0 "maxConnectionsPerListener" 0 "maxHandshakes" 0 "maxHandshakesPerIp" 0 "workerStallTimeoutSeconds" 5 "http3" false) (default dict .Values.hyper) (default dict .Values.experimentalHyper) }}
-{{- $storage := mergeOverwrite (dict "cache" (dict "enabled" false "maxSizeBytes" 268435456 "inactiveSeconds" 600) "uploadTemp" (dict "enabled" false)) (default dict .Values.storage) }}
+{{- $storage := mergeOverwrite (dict "cache" (dict "enabled" false "maxSizeBytes" 268435456 "keysSizeBytes" nil "inactiveSeconds" 600) "uploadTemp" (dict "enabled" false) "emptyDir" (dict "medium" "" "sizeLimit" "")) (default dict .Values.storage) }}
 {{- $artifacts := mergeOverwrite (dict "allowedRegistries" (list) "allowedHosts" (list) "cache" (dict "enabled" false "maxSizeBytes" 134217728) "caConfigMap" (dict "name" "" "key" "ca.crt")) (default dict .Values.artifacts) }}
 {{- $tls := mergeOverwrite (dict "requirePqc" false) (default dict .Values.tls) }}
-{{- $pdb := mergeOverwrite (dict "enabled" true "minAvailable" 1) (default dict .Values.pdb) }}
+{{- $pdb := mergeOverwrite (dict "enabled" true "minAvailable" 1 "maxUnavailable" nil) (default dict .Values.pdb) }}
+{{- $defense := mergeOverwrite (dict "taintTableCapacity" nil "maxTarpitConcurrent" nil "forensicRingCapacity" nil) (default dict .Values.defense) }}
+{{- $probes := mergeOverwrite (dict "startup" (dict "failureThreshold" 60 "periodSeconds" 2) "readiness" (dict "periodSeconds" 2) "liveness" (dict "periodSeconds" 10)) (default dict .Values.probes) }}
+{{- $sa := mergeOverwrite (dict "create" true "name" "" "annotations" (dict) "automountServiceAccountToken" nil) (default dict .Values.serviceAccount) }}
+{{- $saName := default .Release.Name $sa.name }}
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
 {{- $adminTls := dig "tlsSecret" "" (default dict .Values.admin) }}
 {{- $adminAuthMaxStale := dig "authMaxStaleSeconds" 0 (default dict .Values.admin) | int }}
@@ -47,7 +51,8 @@
 {{- if and .Values.requireMultipleNodes (lt (int .Values.replicaCount) 2) }}
 {{- fail "requireMultipleNodes requires at least two replicas" }}
 {{- end }}
-{{- $dpServiceAccount := printf "%s-dataplane" .Release.Name }}
+{{- $opDp := mergeOverwrite (dict "replicas" 2 "createDefaultConfig" false "image" "" "imagePullPolicy" "" "imagePullSecrets" (list) "serviceAccountName" "" "serviceAccountAnnotations" (dict) "listenHost" "" "resources" (dict) "podSecurityContext" (dict) "env" (list) "volumes" (list) "volumeMounts" (list) "strategy" (dict) "minReadySeconds" nil "probes" (dict) "nodeSelector" (dict) "tolerations" (list) "affinity" (dict) "topologySpreadConstraints" (list) "priorityClassName" "" "podAnnotations" (dict) "autoscaling" (dict) "pdb" (dict) "shutdown" (dict) "service" (dict) "runtime" (dict)) (dig "dataPlane" (dict) (default dict .Values.operator)) }}
+{{- $dpServiceAccount := default (printf "%s-dataplane" .Release.Name) $opDp.serviceAccountName }}
 {{- $watchNamespaces := default (list) .Values.watchNamespaces | uniq }}
 {{- $allowClusterWideWatch := true }}
 {{- if hasKey (default dict .Values.rbac) "allowClusterWideWatch" }}
@@ -66,14 +71,23 @@
 {{- $dpNamespaces := ternary $watchNamespaces (list .Release.Namespace) (gt (len $watchNamespaces) 0) }}
 {{- $operatorCrossNs := dig "operatorCrossNamespaceWatch" false (default dict .Values.rbac) }}
 {{- $isolateDpNs := and (eq .Values.mode "operator") (gt (len $watchNamespaces) 0) (not $operatorCrossNs) }}
-{{- $opDp := mergeOverwrite (dict "replicas" 2 "createDefaultConfig" false "resources" (dict) "nodeSelector" (dict) "tolerations" (list) "affinity" (dict) "topologySpreadConstraints" (list) "priorityClassName" "" "podAnnotations" (dict) "autoscaling" (dict) "pdb" (dict) "shutdown" (dict) "service" (dict) "runtime" (dict)) (dig "dataPlane" (dict) (default dict .Values.operator)) }}
-{{- $opDpHasOverrides := or $opDp.createDefaultConfig (gt (len $opDp.resources) 0) (gt (len $opDp.nodeSelector) 0) (gt (len $opDp.tolerations) 0) (gt (len $opDp.affinity) 0) (gt (len $opDp.topologySpreadConstraints) 0) (ne $opDp.priorityClassName "") (gt (len $opDp.podAnnotations) 0) (gt (len $opDp.autoscaling) 0) (gt (len $opDp.pdb) 0) (gt (len $opDp.shutdown) 0) (gt (len $opDp.service) 0) (gt (len $opDp.runtime) 0) }}
+{{- $opDpHasOverrides := or $opDp.createDefaultConfig (ne $opDp.image "") (ne $opDp.imagePullPolicy "") (gt (len $opDp.imagePullSecrets) 0) (gt (len $opDp.resources) 0) (gt (len $opDp.podSecurityContext) 0) (gt (len $opDp.env) 0) (gt (len $opDp.volumes) 0) (gt (len $opDp.volumeMounts) 0) (gt (len $opDp.strategy) 0) (ne $opDp.minReadySeconds nil) (gt (len $opDp.probes) 0) (gt (len $opDp.nodeSelector) 0) (gt (len $opDp.tolerations) 0) (gt (len $opDp.affinity) 0) (gt (len $opDp.topologySpreadConstraints) 0) (ne $opDp.priorityClassName "") (gt (len $opDp.podAnnotations) 0) (gt (len $opDp.autoscaling) 0) (gt (len $opDp.pdb) 0) (gt (len $opDp.shutdown) 0) (gt (len $opDp.service) 0) (gt (len $opDp.runtime) 0) }}
 {{- $opDpConfigName := printf "%s-dataplane-defaults" .Release.Name }}
+{{- $admissionClientCa := dig "clientCaConfigMap" (dict "name" "" "key" "ca.crt") (default dict .Values.admission) }}
+{{- if $sa.create }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ $saName }}
+  {{- with $sa.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- if ne $sa.automountServiceAccountToken nil }}
+automountServiceAccountToken: {{ $sa.automountServiceAccountToken }}
+{{- end }}
 ---
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -122,7 +136,7 @@ roleRef:
   name: {{ .Release.Namespace }}-{{ .Release.Name }}
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}
+    name: {{ $saName }}
     namespace: {{ .Release.Namespace }}
 {{- range $watchNamespaces }}
 ---
@@ -160,7 +174,7 @@ roleRef:
   name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-watch
 subjects:
   - kind: ServiceAccount
-    name: {{ $.Release.Name }}
+    name: {{ $saName }}
     namespace: {{ $.Release.Namespace }}
 {{- if and $splitNamedSecrets (ne $.Values.mode "operator") }}
 ---
@@ -189,7 +203,7 @@ roleRef:
   name: {{ $.Release.Namespace }}-{{ $.Release.Name }}-secrets
 subjects:
   - kind: ServiceAccount
-    name: {{ $.Release.Name }}
+    name: {{ $saName }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
@@ -224,7 +238,7 @@ roleRef:
   name: {{ .Release.Name }}-operator-leader
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}
+    name: {{ $saName }}
     namespace: {{ .Release.Namespace | quote }}
 {{- range $dpNamespaces }}
 ---
@@ -233,6 +247,10 @@ kind: ServiceAccount
 metadata:
   name: {{ $dpServiceAccount }}
   namespace: {{ . | quote }}
+  {{- with $opDp.serviceAccountAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -427,7 +445,7 @@ roleRef:
   name: {{ .Release.Name }}-leader
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}
+    name: {{ $saName }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
 ---
@@ -467,8 +485,51 @@ spec:
   {{- if not (or (dig "enabled" false $opDp.autoscaling) (dig "externalManaged" false $opDp.autoscaling)) }}
   replicas: {{ $opDp.replicas }}
   {{- end }}
+  {{- with $opDp.image }}
+  image: {{ . | quote }}
+  {{- end }}
+  {{- with $opDp.imagePullPolicy }}
+  imagePullPolicy: {{ . | quote }}
+  {{- end }}
+  {{- with $opDp.imagePullSecrets }}
+  imagePullSecrets:
+    {{- range . }}
+    {{- if kindIs "string" . }}
+    - {{ . | quote }}
+    {{- else }}
+    - {{ .name | quote }}
+    {{- end }}
+    {{- end }}
+  {{- end }}
   {{- with $opDp.resources }}
   resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.podSecurityContext }}
+  podSecurityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.env }}
+  env:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.volumes }}
+  volumes:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.volumeMounts }}
+  volumeMounts:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $opDp.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if ne $opDp.minReadySeconds nil }}
+  minReadySeconds: {{ $opDp.minReadySeconds }}
+  {{- end }}
+  {{- with $opDp.probes }}
+  probes:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- with $opDp.nodeSelector }}
@@ -534,12 +595,17 @@ metadata:
   name: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  minReadySeconds: 2
+  minReadySeconds: {{ default 2 .Values.minReadySeconds }}
+  {{- if .Values.strategy }}
+  strategy:
+    {{- toYaml .Values.strategy | nindent 4 }}
+  {{- else }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
@@ -553,7 +619,17 @@ spec:
         app.kubernetes.io/name: rgnix
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
-      serviceAccountName: {{ .Release.Name }}
+      serviceAccountName: {{ $saName }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        {{- if kindIs "string" . }}
+        - name: {{ . | quote }}
+        {{- else }}
+        - name: {{ .name | quote }}
+        {{- end }}
+        {{- end }}
+      {{- end }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -570,6 +646,10 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       terminationGracePeriodSeconds: {{ $shutdown.terminationGracePeriodSeconds }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+      {{- else }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -585,6 +665,7 @@ spec:
             matchLabels:
               app.kubernetes.io/name: rgnix
               app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- end }}
       {{- if kindIs "map" .Values.podSecurityContext }}
       {{- $psc := dict }}
       {{- range $k, $v := .Values.podSecurityContext }}
@@ -596,13 +677,6 @@ spec:
       securityContext:
         {{- toYaml $psc | nindent 8 }}
       {{- end }}
-      {{- else }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10101
-        runAsGroup: 10101
-        seccompProfile:
-          type: RuntimeDefault
       {{- end }}
       containers:
         - name: rgnix
@@ -611,11 +685,25 @@ spec:
           args:
             {{- if eq .Values.mode "operator" }}
             - operator
-            - --data-plane-image={{ .Values.image.repository }}:{{ .Values.image.tag }}
+            - --data-plane-image={{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) $opDp.image }}
+            - --data-plane-image-pull-policy={{ default .Values.image.pullPolicy $opDp.imagePullPolicy }}
+            {{- $dpPullSecrets := ternary $opDp.imagePullSecrets .Values.imagePullSecrets (gt (len $opDp.imagePullSecrets) 0) }}
+            {{- range $dpPullSecrets }}
+            {{- if kindIs "string" . }}
+            - --data-plane-image-pull-secret={{ . }}
+            {{- else }}
+            - --data-plane-image-pull-secret={{ .name }}
+            {{- end }}
+            {{- end }}
+            {{- with $opDp.listenHost }}
+            - {{ printf "--data-plane-listen-host=%s" . | quote }}
+            {{- end }}
             - --service-account={{ $dpServiceAccount }}
             - --replicas={{ $opDp.replicas }}
             - --service-type={{ .Values.service.type }}
             - --admin-port={{ $adminContainerPort }}
+            - {{ printf "--admin-listen=%s" $adminListen | quote }}
+            - --report-replicas={{ .Values.reportReplicas }}
             - --lease-namespace={{ .Release.Namespace }}
             - --lease-name={{ .Release.Name }}-operator-leader
             {{- if $isolateDpNs }}
@@ -657,7 +745,10 @@ spec:
             - --admission-listen={{ $admissionListen }}
             - --admission-tls-cert=/etc/rgnix/admission/tls.crt
             - --admission-tls-key=/etc/rgnix/admission/tls.key
-            - --admission-controller-user=system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}
+            {{- if $admissionClientCa.name }}
+            - --admission-client-ca=/etc/rgnix/admission-client-ca/ca.crt
+            {{- end }}
+            - --admission-controller-user=system:serviceaccount:{{ .Release.Namespace }}:{{ $saName }}
             {{- end }}
             - --threads={{ .Values.threads }}
             {{- if .Values.engine }}
@@ -677,6 +768,9 @@ spec:
             {{- if $storage.cache.enabled }}
             - --cache-dir=/var/cache/rgnix/proxy
             - --cache-max-size={{ $storage.cache.maxSizeBytes }}
+            {{- if ne $storage.cache.keysSizeBytes nil }}
+            - --cache-keys-size={{ $storage.cache.keysSizeBytes }}
+            {{- end }}
             - --cache-inactive-secs={{ $storage.cache.inactiveSeconds }}
             {{- end }}
             {{- with $storage.uploadTemp.maxBytes }}
@@ -721,6 +815,21 @@ spec:
             {{- end }}
             - --max-inflight={{ .Values.maxInflight }}
             - --max-plugin-instances={{ .Values.maxPluginInstances }}
+            {{- if ne .Values.maxMirrors nil }}
+            - --max-mirrors={{ .Values.maxMirrors }}
+            {{- end }}
+            {{- if ne .Values.rateLimitTableCapacity nil }}
+            - --rate-limit-table-capacity={{ .Values.rateLimitTableCapacity }}
+            {{- end }}
+            {{- if ne $defense.taintTableCapacity nil }}
+            - --taint-table-capacity={{ $defense.taintTableCapacity }}
+            {{- end }}
+            {{- if ne $defense.maxTarpitConcurrent nil }}
+            - --max-tarpit-concurrent={{ $defense.maxTarpitConcurrent }}
+            {{- end }}
+            {{- if ne $defense.forensicRingCapacity nil }}
+            - --forensic-ring-capacity={{ $defense.forensicRingCapacity }}
+            {{- end }}
             - --upstream-max-fails={{ .Values.upstreamMaxFails }}
             - --upstream-fail-timeout-secs={{ .Values.upstreamFailTimeoutSeconds }}
             - --real-ip-header={{ .Values.forwarding.header }}
@@ -751,9 +860,9 @@ spec:
             {{- if $pluginTrustCm.name }}
             - --plugin-trust-policy-file=/etc/rgnix/plugin-trust/plugin-trust.json
             {{- end }}
+            {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
-            {{- end }}
             {{- end }}
           env:
             - name: RGNIX_ENGINE
@@ -876,20 +985,35 @@ spec:
               path: /healthz
               port: admin
               scheme: {{ $adminScheme }}
-            failureThreshold: 60
-            periodSeconds: 2
+            failureThreshold: {{ dig "startup" "failureThreshold" 60 $probes }}
+            periodSeconds: {{ dig "startup" "periodSeconds" 2 $probes }}
+            {{- with (dig "startup" "timeoutSeconds" nil $probes) }}
+            timeoutSeconds: {{ . }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
               port: admin
               scheme: {{ $adminScheme }}
-            periodSeconds: 2
+            periodSeconds: {{ dig "readiness" "periodSeconds" 2 $probes }}
+            {{- with (dig "readiness" "timeoutSeconds" nil $probes) }}
+            timeoutSeconds: {{ . }}
+            {{- end }}
+            {{- with (dig "readiness" "failureThreshold" nil $probes) }}
+            failureThreshold: {{ . }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
               port: admin
               scheme: {{ $adminScheme }}
-            periodSeconds: 10
+            periodSeconds: {{ dig "liveness" "periodSeconds" 10 $probes }}
+            {{- with (dig "liveness" "timeoutSeconds" nil $probes) }}
+            timeoutSeconds: {{ . }}
+            {{- end }}
+            {{- with (dig "liveness" "failureThreshold" nil $probes) }}
+            failureThreshold: {{ . }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           lifecycle:
@@ -898,7 +1022,7 @@ spec:
                 {{- if and (ne .Values.mode "operator") $shutdown.enabled }}
                 command: ["rgnix", "drain-wait", "--file", {{ $drainFile | quote }}, "--sleep", {{ printf "%v" $shutdown.preStopSeconds | quote }}]
                 {{- else }}
-                command: ["rgnix", "drain-wait", "--sleep", "5"]
+                command: ["rgnix", "drain-wait", "--sleep", {{ printf "%v" $shutdown.defaultPreStopSeconds | quote }}]
                 {{- end }}
           {{- if ne .Values.mode "operator" }}
           volumeMounts:
@@ -926,6 +1050,11 @@ spec:
             - name: admission-tls
               mountPath: /etc/rgnix/admission
               readOnly: true
+            {{- if $admissionClientCa.name }}
+            - name: admission-client-ca
+              mountPath: /etc/rgnix/admission-client-ca
+              readOnly: true
+            {{- end }}
             {{- end }}
             {{- if .Values.rolloutMetrics.secret.name }}
             - name: release-metrics
@@ -974,6 +1103,14 @@ spec:
         - name: admission-tls
           secret:
             secretName: {{ required "admission.tlsSecret is required" .Values.admission.tlsSecret | quote }}
+        {{- if $admissionClientCa.name }}
+        - name: admission-client-ca
+          configMap:
+            name: {{ $admissionClientCa.name | quote }}
+            items:
+              - key: {{ default "ca.crt" $admissionClientCa.key | quote }}
+                path: ca.crt
+        {{- end }}
         {{- end }}
         {{- if .Values.rolloutMetrics.secret.name }}
         - name: release-metrics
@@ -1041,7 +1178,19 @@ spec:
         {{- end }}
         {{- if or $storage.cache.enabled $storage.uploadTemp.enabled $artifacts.cache.enabled }}
         - name: cache-storage
-          emptyDir: {}
+          emptyDir:
+            {{- $ed := dict }}
+            {{- with $storage.emptyDir.medium }}
+            {{- $_ := set $ed "medium" . }}
+            {{- end }}
+            {{- with $storage.emptyDir.sizeLimit }}
+            {{- $_ := set $ed "sizeLimit" . }}
+            {{- end }}
+            {{- if $ed }}
+            {{- toYaml $ed | nindent 12 }}
+            {{- else }}
+            {}
+            {{- end }}
         {{- end }}
         {{- if $artifacts.caConfigMap.name }}
         - name: artifact-ca
@@ -1128,7 +1277,11 @@ kind: PodDisruptionBudget
 metadata:
   name: {{ .Release.Name }}
 spec:
+  {{- if ne $pdb.maxUnavailable nil }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else }}
   minAvailable: {{ $pdb.minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: rgnix
@@ -1166,7 +1319,7 @@ webhooks:
     sideEffects: None
     failurePolicy: {{ .Values.admission.failurePolicy }}
     matchPolicy: Equivalent
-    timeoutSeconds: 10
+    timeoutSeconds: {{ default 10 .Values.admission.timeoutSeconds }}
     matchConditions:
       - name: selected-controller
         expression: >-

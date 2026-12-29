@@ -382,24 +382,41 @@ pub(super) fn config(
         builder.with_no_client_auth()
     };
     let mut tls = builder.with_cert_resolver(Arc::new(Certificates { certificates, keys }));
-    // Match TCP TLS mTLS policy: disable session tickets/resumption on listeners
-    // with any mTLS host so client certificates are freshly verified per handshake.
-    if has_mtls {
+    // Match TCP TLS mTLS & resumption policy: disable session tickets/resumption on listeners
+    // with any mTLS host (or when RGNIX_TLS_SESSION_CACHE_SIZE=0).
+    let cache_size = super::tls::tls_session_cache_size();
+    let tickets = super::tls::tls_session_tickets();
+    if has_mtls || cache_size == 0 {
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         tls.send_tls13_tickets = 0;
     } else {
-        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
-        tls.send_tls13_tickets = 2;
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(cache_size);
+        tls.send_tls13_tickets = tickets;
     }
     tls.max_early_data_size = 0;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = ServerCrypto::new(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(128u32.into());
-    transport.max_concurrent_uni_streams(16u32.into());
-    transport.stream_receive_window((1024 * 1024u32).into());
-    transport.receive_window((8 * 1024 * 1024u32).into());
+    let max_bidi =
+        crate::runtime::env_parse_clamped("RGNIX_H3_MAX_BIDI_STREAMS", 128u32, 1, 65_536);
+    let max_uni = crate::runtime::env_parse_clamped("RGNIX_H3_MAX_UNI_STREAMS", 16u32, 1, 65_536);
+    let stream_win = crate::runtime::env_parse_clamped(
+        "RGNIX_H3_STREAM_WINDOW_BYTES",
+        1024 * 1024u32,
+        64 * 1024,
+        64 * 1024 * 1024,
+    );
+    let conn_win = crate::runtime::env_parse_clamped(
+        "RGNIX_H3_CONN_WINDOW_BYTES",
+        8 * 1024 * 1024u32,
+        256 * 1024,
+        256 * 1024 * 1024,
+    );
+    transport.max_concurrent_bidi_streams(max_bidi.into());
+    transport.max_concurrent_uni_streams(max_uni.into());
+    transport.stream_receive_window(stream_win.into());
+    transport.receive_window(conn_win.into());
     let max_idle_timeout = max_idle_timeout.clamp(MIN_QUIC_IDLE_TIMEOUT, MAX_QUIC_IDLE_TIMEOUT);
     transport.max_idle_timeout(Some(max_idle_timeout.try_into()?));
     if let Some(keep_alive) = keep_alive_interval_for(max_idle_timeout) {

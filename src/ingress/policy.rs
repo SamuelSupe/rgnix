@@ -46,6 +46,11 @@ pub(crate) fn parse(
     };
     let mut upstream = backend::Options::default();
     let mut tls = false;
+    let mut health_interval: Option<Duration> = None;
+    let mut health_timeout: Option<Duration> = None;
+    let mut health_status: Option<u16> = None;
+    let mut gzip_level: Option<u32> = None;
+    let mut brotli_level: Option<u32> = None;
     for (key, value) in values {
         ensure!(value.len() <= 8192, "annotation {key} exceeds 8 KiB");
         let Some(key) = key.strip_prefix("rgnix.io/") else {
@@ -172,8 +177,8 @@ pub(crate) fn parse(
             }
             "jwt-algorithm" => {
                 ensure!(
-                    matches!(value.as_str(), "RS256" | "ES256"),
-                    "JWT algorithm must be RS256 or ES256"
+                    crate::security::jwt::is_supported_algorithm(value),
+                    "unsupported JWT algorithm {value} (expected RS256/RS384/RS512/PS256/PS384/PS512/ES256/ES384/EdDSA)"
                 );
             }
             "verify-client" => {
@@ -184,7 +189,7 @@ pub(crate) fn parse(
                 };
             }
             "auth-service" => {
-                auth_service(value)?;
+                auth_service_with_scheme(value)?;
             }
             "auth-timeout" => {
                 let timeout = crate::config::duration(value)?;
@@ -216,6 +221,20 @@ pub(crate) fn parse(
                     timeout: Duration::from_secs(1),
                     status: 200,
                 })
+            }
+            "health-interval" => {
+                health_interval = Some(crate::config::duration(value)?);
+            }
+            "health-timeout" => {
+                health_timeout = Some(crate::config::duration(value)?);
+            }
+            "health-status" => {
+                let code: u16 = value.parse().context("invalid health-status")?;
+                ensure!(
+                    (100..=599).contains(&code),
+                    "health-status must be 100..=599"
+                );
+                health_status = Some(code);
             }
             "limit-rate" | "limit-conn" => {
                 let args: Vec<_> = value.split_whitespace().collect();
@@ -277,6 +296,16 @@ pub(crate) fn parse(
                     }
                     _ => bail!("compression expects off, gzip, br or gzip br"),
                 };
+            }
+            "gzip-level" => {
+                let level: u32 = value.parse().context("invalid gzip-level")?;
+                ensure!((1..=9).contains(&level), "gzip-level must be 1..=9");
+                gzip_level = Some(level);
+            }
+            "brotli-level" => {
+                let level: u32 = value.parse().context("invalid brotli-level")?;
+                ensure!((1..=11).contains(&level), "brotli-level must be 1..=11");
+                brotli_level = Some(level);
             }
             "external-rate-limit" => {
                 if value == "off" {
@@ -375,6 +404,29 @@ pub(crate) fn parse(
             }
             _ => bail!("unsupported rgnix annotation {key}"),
         }
+    }
+    if let Some(health) = upstream.health.as_mut() {
+        if let Some(interval) = health_interval {
+            health.interval = interval;
+        }
+        if let Some(timeout) = health_timeout {
+            health.timeout = timeout;
+        }
+        if let Some(status) = health_status {
+            health.status = status;
+        }
+    } else if health_interval.is_some() || health_timeout.is_some() || health_status.is_some() {
+        bail!("health-interval/health-timeout/health-status require rgnix.io/health-path");
+    }
+    if let Some(level) = gzip_level
+        && settings.compression.gzip > 0
+    {
+        settings.compression.gzip = level;
+    }
+    if let Some(level) = brotli_level
+        && settings.compression.brotli > 0
+    {
+        settings.compression.brotli = level;
     }
     if let Some(port) = values.get("rgnix.io/https-port") {
         let port: u16 = port.parse()?;
@@ -489,7 +541,7 @@ pub(crate) fn apply_resources(
         settings.security.jwt = Some(crate::security::jwt::Jwt::from_bytes(spec, bytes)?);
     }
     if let Some(value) = values.get("rgnix.io/auth-service") {
-        let (service, path) = auth_service(value)?;
+        let (service, path, use_tls) = auth_service_with_scheme(value)?;
         let (backend, warning) = backends.resolve(namespace, &service);
         ensure!(warning.is_none(), "auth Service unavailable");
         ensure!(
@@ -498,8 +550,9 @@ pub(crate) fn apply_resources(
         );
         let endpoints = backend.endpoints.iter().map(|e| e.address).collect();
         let address = backend.endpoints[0].address;
+        let scheme = if use_tls { "https" } else { "http" };
         let auth = crate::security::External {
-            url: format!("http://{address}{path}"),
+            url: format!("{scheme}://{address}{path}"),
             endpoints,
             pool: Some(std::sync::Arc::new(backend)),
             timeout: values
@@ -520,6 +573,23 @@ pub(crate) fn apply_resources(
         settings.security.external = Some(auth);
     }
     Ok(())
+}
+pub(crate) fn auth_service_with_scheme(
+    value: &str,
+) -> Result<(
+    k8s_openapi::api::networking::v1::IngressServiceBackend,
+    String,
+    bool,
+)> {
+    let (use_tls, rest) = if let Some(r) = value.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = value.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, value)
+    };
+    let (svc, path) = auth_service(rest)?;
+    Ok((svc, path, use_tls))
 }
 pub(crate) fn auth_service(
     value: &str,
@@ -592,7 +662,7 @@ pub(crate) fn dependencies(
         }
     }
     if let Some(value) = values.get("rgnix.io/auth-service")
-        && let Ok((backend, _)) = auth_service(value)
+        && let Ok((backend, _, _)) = auth_service_with_scheme(value)
     {
         services.insert((namespace.into(), backend.name));
     }

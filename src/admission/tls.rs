@@ -86,7 +86,9 @@ impl ReloadingCertificate {
 #[async_trait]
 impl BackgroundService for ReloadingCertificate {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let watch_secs =
+            crate::runtime::env_parse_clamped("RGNIX_CERT_WATCH_INTERVAL_SECS", 2u64, 1, 300);
+        let mut tick = tokio::time::interval(Duration::from_secs(watch_secs));
         let mut digest = None;
         let mut last_error = String::new();
         loop {

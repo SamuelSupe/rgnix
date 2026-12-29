@@ -20,10 +20,33 @@ use std::{
 
 const LOG_SHARDS: usize = 8;
 const SHARD_CAPACITY: usize = 512;
-const TOTAL_CAPACITY: usize = LOG_SHARDS * SHARD_CAPACITY;
+const DEFAULT_TOTAL_CAPACITY: usize = LOG_SHARDS * SHARD_CAPACITY;
+#[cfg(test)]
+const TOTAL_CAPACITY: usize = DEFAULT_TOTAL_CAPACITY;
 const DEFAULT_MAX_OPEN_FILES: usize = 256;
 const BG_QUEUE_CAPACITY: usize = 256;
 const BG_OVERFLOW_MAX: usize = 1024;
+
+fn configured_queue_capacity() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_LOG_QUEUE_CAPACITY",
+            DEFAULT_TOTAL_CAPACITY,
+            512,
+            262_144,
+        )
+    })
+}
+
+fn configured_shutdown_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_LOG_SHUTDOWN_TIMEOUT_SECS",
+        5u64,
+        1,
+        120,
+    ))
+}
 
 fn configured_max_open_files() -> usize {
     crate::runtime::env_parse_clamped(
@@ -317,11 +340,12 @@ impl FileLogs {
             self.metrics.drop_record(kind);
             return;
         }
-        // Share the 4096-record total queue budget dynamically across active workers
-        // while strictly bounding process-wide pending records to <= TOTAL_CAPACITY.
+        // Share the configured total queue budget dynamically across active workers
+        // while strictly bounding process-wide pending records to <= configured_queue_capacity().
+        let total_capacity = configured_queue_capacity();
         let mut cur = self.queue.total_pending.0.load(Ordering::Acquire);
         loop {
-            if cur >= TOTAL_CAPACITY {
+            if cur >= total_capacity {
                 self.metrics.drop_record(kind);
                 return;
             }
@@ -367,7 +391,7 @@ impl FileLogs {
         self.queue.notified.0.store(true, Ordering::SeqCst);
         self.queue.wake();
         if let Some((done, worker)) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if done.recv_timeout(Duration::from_secs(5)).is_ok() {
+            if done.recv_timeout(configured_shutdown_timeout()).is_ok() {
                 let _ = worker.join();
             } else {
                 self.metrics

@@ -287,11 +287,17 @@ impl Shared {
                 ))
             }),
             plugins: Arc::new(tokio::sync::Semaphore::new(init.max_plugins)),
-            traffic: Arc::new(crate::traffic::Limiter::default()),
+            traffic: {
+                let limiter = crate::traffic::Limiter::default();
+                limiter.set_capacity(init.limits.rate_limit_table_capacity.clamp(1024, 4_194_304));
+                Arc::new(limiter)
+            },
             tenants: Default::default(),
             rollouts: Default::default(),
             mirrors: Arc::new(tokio::sync::Semaphore::new(init.max_mirrors)),
-            simulations: Arc::new(tokio::sync::Semaphore::new(2)),
+            simulations: Arc::new(tokio::sync::Semaphore::new(
+                crate::runtime::max_concurrent_simulations(),
+            )),
             admission_validations: Arc::new(tokio::sync::Semaphore::new(init.max_admission)),
             controls: init.controls,
             metric_results: Mutex::new(Default::default()),
@@ -303,7 +309,12 @@ impl Shared {
             gateway_preview: Mutex::new(None),
             auth_client: Arc::new(std::sync::OnceLock::new()),
             rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
-                init.limits.max_inflight.clamp(128, 4096),
+                crate::runtime::env_parse_clamped(
+                    "RGNIX_RLS_MAX_INFLIGHT",
+                    init.limits.max_inflight.clamp(128, 4096),
+                    16,
+                    65_536,
+                ),
             )),
             upstream_max_fails: init.limits.upstream_max_fails,
             upstream_fail_timeout: std::time::Duration::from_secs(
@@ -312,8 +323,19 @@ impl Shared {
             ban_client: init.ban_client,
             taint: init.taint,
             taint_gossip: init.taint_gossip,
-            response_feedback: Arc::new(crate::defense::taint::ResponseFeedbackTracker::default()),
-            forensic_ring: Arc::new(crate::defense::forensic::ForensicRing::default()),
+            response_feedback: Arc::new(
+                crate::defense::taint::ResponseFeedbackTracker::with_capacity(
+                    crate::runtime::env_parse_clamped(
+                        "RGNIX_DEFENSE_RF_CAPACITY",
+                        (init.limits.taint_table_capacity / 4).clamp(16_384, 1_048_576),
+                        1024,
+                        2_097_152,
+                    ),
+                ),
+            ),
+            forensic_ring: Arc::new(crate::defense::forensic::ForensicRing::new(
+                init.limits.forensic_ring_capacity,
+            )),
             tarpits: Arc::new(crate::defense::deception::TarpitBudget::with_gauge(
                 init.limits.max_tarpit_concurrent,
                 Some(init.telemetry.defense_tarpit_active.clone()),
@@ -504,8 +526,9 @@ impl Shared {
                 history.hyper = None;
                 Arc::new(history)
             };
+            let keep_prev = crate::history::max_revisions().saturating_sub(1);
             publication.previous.push_back(previous);
-            while publication.previous.len() > 8 {
+            while publication.previous.len() > keep_prev {
                 if let Some(evicted) = publication.previous.pop_front() {
                     self.rcu.advance_and_retire(evicted);
                 }

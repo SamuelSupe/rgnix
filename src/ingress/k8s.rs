@@ -33,8 +33,41 @@ pub(crate) const CHECKPOINT_WASM_RAW: &str = "plugin.wasm";
 pub(crate) const CHECKPOINT_MAX_BYTES: usize = 960 * 1024;
 pub(crate) const CHECKPOINT_MAX_DECOMPRESSED_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const CHECKPOINT_MAX_DECOMPRESSED_WASM_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const CHECKPOINT_CONCURRENCY: usize = 8;
+
+pub(crate) fn k8s_api_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_K8S_API_TIMEOUT_SECS",
+        5u64,
+        1,
+        120,
+    ))
+}
+
+pub(crate) fn lease_duration_secs() -> i32 {
+    crate::runtime::env_parse_clamped("RGNIX_LEASE_DURATION_SECS", 30i32, 5, 300)
+}
+
+pub(crate) fn lease_renew_interval() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_LEASE_RENEW_SECS",
+        10u64,
+        1,
+        120,
+    ))
+}
+
+pub(crate) fn status_concurrency() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_STATUS_CONCURRENCY", 8usize, 1, 64)
+}
+
+pub(crate) fn checkpoint_sync_period() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_CHECKPOINT_SYNC_SECS",
+        15u64,
+        2,
+        600,
+    ))
+}
 
 pub(crate) fn gzip_bytes(input: &[u8]) -> Result<Vec<u8>> {
     use std::io::Write;
@@ -250,8 +283,10 @@ where
         label_value,
         name_prefix,
     } = *scope;
+    let timeout = k8s_api_timeout();
+    let concurrency = status_concurrency();
     let existing = tokio::time::timeout(
-        CHECKPOINT_TIMEOUT,
+        timeout,
         api.list(&ListParams::default().labels(&format!("{label_key}={label_value}"))),
     )
     .await
@@ -271,7 +306,7 @@ where
             let previous = stale.remove(&key);
             let fut = write_one(accepted, previous);
             async move {
-                let res = tokio::time::timeout(CHECKPOINT_TIMEOUT, fut)
+                let res = tokio::time::timeout(timeout, fut)
                     .await
                     .context("checkpoint write timed out")
                     .and_then(|r| r);
@@ -280,7 +315,7 @@ where
         })
         .collect();
     let mut failures = 0usize;
-    let mut writes = stream::iter(writes).buffer_unordered(CHECKPOINT_CONCURRENCY);
+    let mut writes = stream::iter(writes).buffer_unordered(concurrency);
     while let Some((key, result)) = writes.next().await {
         if let Err(error) = result {
             failures += 1;
@@ -290,14 +325,14 @@ where
     let mut deletes = stream::iter(stale.into_iter().map(|(key, map)| {
         let fut = prune_one(map);
         async move {
-            let res = tokio::time::timeout(CHECKPOINT_TIMEOUT, fut)
+            let res = tokio::time::timeout(timeout, fut)
                 .await
                 .context("checkpoint cleanup timed out")
                 .and_then(|r| r);
             (key, res)
         }
     }))
-    .buffer_unordered(CHECKPOINT_CONCURRENCY);
+    .buffer_unordered(concurrency);
     while let Some((key, result)) = deletes.next().await {
         if let Err(error) = result {
             failures += 1;
@@ -505,7 +540,7 @@ pub(crate) async fn run_checkpoint_sync<A, F>(
         _ = shutdown.changed() => return,
         r = desired.changed() => if r.is_err() { return; },
     }
-    let period = Duration::from_secs(15);
+    let period = checkpoint_sync_period();
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -623,7 +658,15 @@ pub(crate) async fn claim_lease(
     telemetry: &Telemetry,
     timeout: Duration,
 ) -> Result<bool> {
-    let outcome = claim_lease_raw(client, namespace, name, identity, 30, timeout).await;
+    let outcome = claim_lease_raw(
+        client,
+        namespace,
+        name,
+        identity,
+        lease_duration_secs(),
+        timeout,
+    )
+    .await;
     let label = match &outcome {
         LeaseOutcome::Acquired(_) => "acquired",
         LeaseOutcome::Contended => "contended",

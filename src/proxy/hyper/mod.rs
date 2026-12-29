@@ -51,7 +51,7 @@ pub(super) fn downstream_max_header_buf_size() -> usize {
     })
 }
 
-pub(super) fn upstream_max_header_buf_size(route_buffer_size: usize) -> usize {
+pub(crate) fn upstream_max_header_buf_size(route_buffer_size: usize) -> usize {
     static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let base = *BASE.get_or_init(|| {
         crate::runtime::env_parse_clamped(
@@ -63,6 +63,13 @@ pub(super) fn upstream_max_header_buf_size(route_buffer_size: usize) -> usize {
     });
     base.max(route_buffer_size)
         .clamp(MIN_MAX_HEADER_BUFFER_BYTES, MAX_MAX_HEADER_BUFFER_BYTES)
+}
+
+pub(crate) fn listen_backlog() -> i32 {
+    static BACKLOG: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *BACKLOG.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_LISTEN_BACKLOG", 1024i32, 128, 65_535)
+    })
 }
 
 fn proxy_protocol_timeout() -> Duration {
@@ -77,7 +84,7 @@ fn proxy_protocol_timeout() -> Duration {
     })
 }
 
-fn h2_keepalive_interval() -> Option<Duration> {
+pub(super) fn h2_keepalive_interval() -> Option<Duration> {
     static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *INTERVAL.get_or_init(|| {
         let secs =
@@ -86,7 +93,7 @@ fn h2_keepalive_interval() -> Option<Duration> {
     })
 }
 
-fn h2_keepalive_timeout() -> Duration {
+pub(super) fn h2_keepalive_timeout() -> Duration {
     static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *TIMEOUT.get_or_init(|| {
         Duration::from_secs(crate::runtime::env_parse_clamped(
@@ -95,6 +102,85 @@ fn h2_keepalive_timeout() -> Duration {
             1,
             300,
         ))
+    })
+}
+
+pub(super) fn h2_max_concurrent_streams() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_H2_MAX_CONCURRENT_STREAMS", 200u32, 1, 100_000)
+    })
+}
+
+pub(super) fn h2_initial_stream_window() -> Option<u32> {
+    static WIN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *WIN.get_or_init(|| {
+        crate::runtime::env_parse_opt_clamped::<u32>(
+            "RGNIX_H2_INITIAL_STREAM_WINDOW",
+            64 * 1024,
+            64 * 1024 * 1024,
+        )
+    })
+}
+
+pub(super) fn h2_initial_conn_window() -> Option<u32> {
+    static WIN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *WIN.get_or_init(|| {
+        crate::runtime::env_parse_opt_clamped::<u32>(
+            "RGNIX_H2_INITIAL_CONN_WINDOW",
+            64 * 1024,
+            128 * 1024 * 1024,
+        )
+    })
+}
+
+pub(super) fn h2_adaptive_window() -> bool {
+    static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ADAPTIVE.get_or_init(|| {
+        std::env::var("RGNIX_H2_ADAPTIVE_WINDOW")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    })
+}
+
+pub(super) fn h2_max_frame_size() -> Option<u32> {
+    static FRAME: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FRAME.get_or_init(|| {
+        crate::runtime::env_parse_opt_clamped::<u32>("RGNIX_H2_MAX_FRAME_SIZE", 16_384, 16_777_215)
+    })
+}
+
+pub(crate) fn upstream_h2_keepalive_interval() -> Option<Duration> {
+    static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let secs = crate::runtime::env_parse_clamped(
+            "RGNIX_UPSTREAM_H2_KEEPALIVE_INTERVAL_SECS",
+            0u64,
+            0,
+            600,
+        );
+        (secs > 0).then(|| Duration::from_secs(secs))
+    })
+}
+
+pub(crate) fn upstream_h2_keepalive_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_UPSTREAM_H2_KEEPALIVE_TIMEOUT_SECS",
+            15u64,
+            1,
+            300,
+        ))
+    })
+}
+
+pub(crate) fn upstream_h2_keepalive_while_idle() -> bool {
+    static IDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        std::env::var("RGNIX_UPSTREAM_H2_KEEPALIVE_WHILE_IDLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
     })
 }
 
@@ -284,7 +370,7 @@ impl Listener {
                 socket.bind(&bind_address.into())?;
                 // The first bind stays exclusive; only this listener's workers join its port.
                 socket.set_reuse_port(limits.threads > 1)?;
-                socket.listen(1024)?;
+                socket.listen(listen_backlog())?;
                 let socket = std::net::TcpListener::from(socket);
                 bind_address = socket.local_addr()?;
                 socket
@@ -691,14 +777,26 @@ impl BackgroundService for Listener {
                                     let max_hdr = downstream_max_header_buf_size();
                                     let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
                                     builder.http1().timer(io::CoarseHyperTimer).header_read_timeout(header_timeout).max_buf_size(max_hdr);
-                                    builder
-                                        .http2()
-                                        .timer(io::CoarseHyperTimer)
-                                        .keep_alive_interval(h2_keepalive_interval())
-                                        .keep_alive_timeout(h2_keepalive_timeout())
-                                        .keep_alive_while_idle(false)
-                                        .max_header_list_size(max_hdr.min(u32::MAX as usize) as u32)
-                                        .enable_connect_protocol();
+                                    {
+                                        let mut h2b = builder.http2();
+                                        h2b.timer(io::CoarseHyperTimer)
+                                            .keep_alive_interval(h2_keepalive_interval())
+                                            .keep_alive_timeout(h2_keepalive_timeout())
+                                            .keep_alive_while_idle(false)
+                                            .max_concurrent_streams(h2_max_concurrent_streams())
+                                            .max_header_list_size(max_hdr.min(u32::MAX as usize) as u32)
+                                            .adaptive_window(h2_adaptive_window())
+                                            .enable_connect_protocol();
+                                        if let Some(win) = h2_initial_stream_window() {
+                                            h2b.initial_stream_window_size(win);
+                                        }
+                                        if let Some(win) = h2_initial_conn_window() {
+                                            h2b.initial_connection_window_size(win);
+                                        }
+                                        if let Some(frame) = h2_max_frame_size() {
+                                            h2b.max_frame_size(frame);
+                                        }
+                                    }
                                     let builder = if listener.config.tls { builder.http2_only() } else { builder };
                                     let connection = builder.serve_connection_with_upgrades(stream, service);
                                     tokio::pin!(connection);

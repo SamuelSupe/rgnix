@@ -21,7 +21,6 @@ const GOSSIP_V1_BODY_LEN: usize = 56;
 const GOSSIP_MAGIC: [u8; 4] = *b"RGT2";
 const GOSSIP_V1_MAGIC: [u8; 4] = *b"RGT1";
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
-const REPLAY_WINDOW_SECS: u64 = MAX_CLOCK_SKEW_SECS * 2 + 5;
 const MAX_REPLAY_ORIGINS: usize = 4096;
 const MAX_LEGACY_REPLAY_ENTRIES: usize = 4096;
 const LEGACY_PEER_TTL: Duration = Duration::from_secs(600);
@@ -30,6 +29,34 @@ const GOSSIP_CHANNEL_CAP: usize = 2048;
 const MAX_INVALID_PER_SRC_PER_SEC: u32 = 200;
 const MAX_GLOBAL_INVALID_PER_SEC: u32 = 2_000;
 const MAX_TRACKED_INVALID_SRCS: usize = 128;
+
+fn max_clock_skew_secs() -> u64 {
+    std::env::var("RGNIX_GOSSIP_MAX_CLOCK_SKEW_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(5, 3600))
+        .unwrap_or(MAX_CLOCK_SKEW_SECS)
+}
+
+fn replay_window_secs() -> u64 {
+    max_clock_skew_secs().saturating_mul(2).saturating_add(5)
+}
+
+fn max_replay_origins() -> usize {
+    std::env::var("RGNIX_GOSSIP_MAX_REPLAY_ORIGINS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(64, 131_072))
+        .unwrap_or(MAX_REPLAY_ORIGINS)
+}
+
+fn gossip_channel_cap() -> usize {
+    std::env::var("RGNIX_GOSSIP_CHANNEL_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(64, 65_536))
+        .unwrap_or(GOSSIP_CHANNEL_CAP)
+}
 
 /// RFC 2104 HMAC-SHA256 built directly over `sha2::Sha256` (zero extra dependencies).
 pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
@@ -132,6 +159,22 @@ pub fn derive_canary_key(master: &[u8; 32]) -> [u8; 32] {
 pub const CANARY_PREFIX: &str = "cnry_";
 const MAX_CANARY_TS: u64 = (1u64 << 48) - 1;
 
+pub(crate) fn canary_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX
+        .get_or_init(|| {
+            std::env::var("RGNIX_DEFENSE_CANARY_PREFIX")
+                .ok()
+                .filter(|s| {
+                    s.len() <= 24
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+                .unwrap_or_else(|| CANARY_PREFIX.to_owned())
+        })
+        .as_str()
+}
+
 /// Mints a stateless HMAC-SHA256 signed canary cookie value: `cnry_<ts12>_<nonce16>_<mac16>`.
 pub fn sign_canary_token(secret: &[u8; 32], cookie_name: &str, now_unix: u64) -> String {
     let nonce: u64 = rand::random();
@@ -166,8 +209,9 @@ pub fn sign_canary_token_with_nonce(
     let mac_u64 = u64::from_be_bytes(mac[..8].try_into().unwrap());
     let mut mac_buf = [0u8; 16];
     fmt_hex_lower(mac_u64, &mut mac_buf);
-    let mut out = String::with_capacity(CANARY_PREFIX.len() + 12 + 1 + 16 + 1 + 16);
-    out.push_str(CANARY_PREFIX);
+    let prefix = canary_prefix();
+    let mut out = String::with_capacity(prefix.len() + 12 + 1 + 16 + 1 + 16);
+    out.push_str(prefix);
     out.push_str(std::str::from_utf8(&ts_buf).unwrap());
     out.push('_');
     out.push_str(std::str::from_utf8(&nonce_buf).unwrap());
@@ -184,7 +228,8 @@ pub fn verify_canary_token(
     now_unix: u64,
     max_age_secs: u64,
 ) -> bool {
-    let Some(rest) = token.strip_prefix(CANARY_PREFIX) else {
+    let prefix = canary_prefix();
+    let Some(rest) = token.strip_prefix(prefix) else {
         return false;
     };
     let mut parts = rest.split('_');
@@ -209,7 +254,7 @@ pub fn verify_canary_token(
     ) else {
         return false;
     };
-    if ts > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+    if ts > now_unix.saturating_add(max_clock_skew_secs()) {
         return false;
     }
     if now_unix.saturating_sub(ts) > max_age_secs.max(1) {
@@ -286,6 +331,11 @@ fn encode_event_payload(dst: &mut [u8; 36], event: GossipEvent) {
             IpKey::V6Prefix64(p64) => {
                 dst[3] = 6;
                 dst[20..28].copy_from_slice(&p64.to_be_bytes());
+            }
+            IpKey::V6Masked(addr, _prefix) => {
+                // Wire-compatible RGT2 fallback: transmit top /64 prefix over the 8-byte IPv6 slot.
+                dst[3] = 6;
+                dst[20..28].copy_from_slice(&((addr >> 64) as u64).to_be_bytes());
             }
         }
     }
@@ -443,7 +493,7 @@ pub fn decode_packet_with_meta(
         return Err(DecodeError::InvalidMac);
     }
     let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
-    if now_unix.abs_diff(ts) > MAX_CLOCK_SKEW_SECS {
+    if now_unix.abs_diff(ts) > max_clock_skew_secs() {
         return Err(DecodeError::StaleTimestamp);
     }
     let origin = u64::from_be_bytes(raw[12..20].try_into().unwrap());
@@ -644,7 +694,7 @@ impl GossipPeers {
             .peer_last_seen
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= MAX_REPLAY_ORIGINS
+        if seen.len() >= max_replay_origins()
             && !seen.contains_key(&canon)
             && let Some((&oldest, _)) = seen.iter().min_by_key(|(_, t)| **t)
         {
@@ -697,7 +747,7 @@ impl TaintGossip {
         static_peers: Vec<SocketAddr>,
         taint: &TaintTable,
     ) -> (Arc<Self>, mpsc::Receiver<GossipEvent>) {
-        let (tx, rx) = mpsc::channel(GOSSIP_CHANNEL_CAP);
+        let (tx, rx) = mpsc::channel(gossip_channel_cap());
         taint.attach_gossip(tx);
         let pod_ip = std::env::var("POD_IP").ok();
         let pod_ips = std::env::var("POD_IPS").ok();
@@ -794,7 +844,10 @@ pub struct GossipReplayCache {
 }
 impl Default for GossipReplayCache {
     fn default() -> Self {
-        Self::new(Duration::from_secs(REPLAY_WINDOW_SECS), MAX_REPLAY_ORIGINS)
+        Self::new(
+            Duration::from_secs(replay_window_secs()),
+            max_replay_origins(),
+        )
     }
 }
 impl GossipReplayCache {

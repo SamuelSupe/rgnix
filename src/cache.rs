@@ -12,6 +12,10 @@ pub(crate) use storage::{
 pub const DEFAULT_CACHE_KEY: &str = "$scheme$proxy_host$request_uri";
 pub(crate) const MAX_CACHE_KEY_LEN: usize = 8192;
 
+pub(crate) fn max_cache_key_len() -> usize {
+    crate::proxy::max_uri_bytes().max(MAX_CACHE_KEY_LEN)
+}
+
 pub(crate) fn cache_touch_bucket_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {

@@ -29,6 +29,10 @@ pub struct Spec {
     #[serde(default)]
     pub compression: Vec<String>,
     #[serde(default)]
+    pub gzip_level: Option<u32>,
+    #[serde(default)]
+    pub brotli_level: Option<u32>,
+    #[serde(default)]
     pub max_body_size: Option<String>,
     #[serde(default)]
     pub timeouts: Option<IoTimeoutsSpec>,
@@ -321,6 +325,12 @@ pub struct UpstreamSpec {
     pub max_inflight: Option<usize>,
     #[serde(default)]
     pub health_path: Option<String>,
+    #[serde(default)]
+    pub health_interval: Option<String>,
+    #[serde(default)]
+    pub health_timeout: Option<String>,
+    #[serde(default)]
+    pub health_status: Option<u16>,
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]

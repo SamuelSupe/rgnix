@@ -43,8 +43,11 @@ pub(super) fn apply(
                     algorithm: "RS256".into(),
                 };
                 let mut local_jwks_asset: Option<String> = None;
+                let mut ca_pem: Option<String> = None;
                 for arg in &n.args {
-                    let (key,value)=arg.split_once('=').context("rgnix_jwt expects jwks=FILE_OR_HTTPS_URL issuer=... audience=... [algorithm=RS256|ES256]")?;
+                    let (key, value) = arg.split_once('=').context(
+                        "rgnix_jwt expects jwks=FILE_OR_HTTPS_URL issuer=... audience=... [algorithm=...] [ca_file=...]",
+                    )?;
                     match key {
                         "jwks" => {
                             if value.starts_with("https://") {
@@ -59,6 +62,10 @@ pub(super) fn apply(
                         "issuer" => spec.issuer = value.into(),
                         "audience" => spec.audience = value.into(),
                         "algorithm" => spec.algorithm = value.into(),
+                        "ca_file" => {
+                            let path = resolve_asset_path(assets, base, value);
+                            ca_pem = Some(read_asset_string(assets, &path)?);
+                        }
                         _ => bail!("unknown JWT option {key}"),
                     };
                 }
@@ -66,7 +73,7 @@ pub(super) fn apply(
                     let bytes = read_asset_bytes(assets, Path::new(&asset_key))?;
                     crate::security::jwt::Jwt::from_bytes(spec, &bytes)?
                 } else {
-                    crate::security::jwt::Jwt::load(spec)?
+                    crate::security::jwt::Jwt::load_with_ca(spec, ca_pem)?
                 });
             }
         }

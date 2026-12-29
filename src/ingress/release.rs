@@ -60,6 +60,7 @@ async fn live_route_policy_traffic(
     kind: &str,
     name: &str,
 ) -> Result<Option<crate::rollout::Policy>> {
+    let api_timeout = crate::ingress::k8s::k8s_api_timeout();
     let list_version = |version: &'static str| {
         let client = client.clone();
         async move {
@@ -68,7 +69,7 @@ async fn live_route_policy_traffic(
                 version,
             );
             let api: Api<kube::core::DynamicObject> = Api::namespaced_with(client, namespace, &ar);
-            tokio::time::timeout(Duration::from_secs(5), api.list(&Default::default())).await
+            tokio::time::timeout(api_timeout, api.list(&Default::default())).await
         }
     };
     let items = match list_version(crate::gateway::route_policy::POLICY_VERSION).await {
@@ -107,14 +108,14 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
         .owner
         .split_once('/')
         .context("owner must be namespace/name")?;
+    let api_timeout = crate::ingress::k8s::k8s_api_timeout();
     let (api, current) = match api_with_version(client.clone(), namespace, &state.kind, "v1") {
-        Ok(v1_api) => match tokio::time::timeout(Duration::from_secs(5), v1_api.get(name)).await? {
+        Ok(v1_api) => match tokio::time::timeout(api_timeout, v1_api.get(name)).await? {
             Ok(obj) => (v1_api, obj),
             Err(kube::Error::Api(err)) if err.code == 404 && state.kind == "GRPCRoute" => {
                 let fallback =
                     api_with_version(client.clone(), namespace, &state.kind, "v1alpha2")?;
-                let obj =
-                    tokio::time::timeout(Duration::from_secs(5), fallback.get(name)).await??;
+                let obj = tokio::time::timeout(api_timeout, fallback.get(name)).await??;
                 (fallback, obj)
             }
             Err(err) => return Err(err.into()),
@@ -192,7 +193,7 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
     };
     let patch = serde_json::json!({"metadata":{"resourceVersion":current.resource_version(),"annotations":{key:value}}});
     tokio::time::timeout(
-        Duration::from_secs(5),
+        api_timeout,
         api.patch(name, &Default::default(), &kube::api::Patch::Merge(&patch)),
     )
     .await??;

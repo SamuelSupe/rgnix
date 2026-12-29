@@ -22,10 +22,48 @@ use wasmtime::{
 };
 
 const EPOCH_TICK_MS: u64 = 5;
-const EPOCH_DEADLINE_TICKS: u64 = 10; // ~50ms hard wall-clock ceiling per hook call
 const FAST_RESET_MEMORY_LIMIT: usize = 256 * 1024;
 const REUSE_SHARDS: usize = 16;
-const REUSE_PER_SHARD: usize = 2;
+
+fn wasm_memory_limit_bytes() -> usize {
+    static LIM: OnceLock<usize> = OnceLock::new();
+    *LIM.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_WASM_MEMORY_LIMIT_BYTES",
+            MEMORY_LIMIT,
+            1024 * 1024,
+            256 * 1024 * 1024,
+        )
+    })
+}
+
+fn wasm_stack_bytes() -> usize {
+    static LIM: OnceLock<usize> = OnceLock::new();
+    *LIM.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_WASM_STACK_BYTES",
+            256 * 1024usize,
+            64 * 1024,
+            4 * 1024 * 1024,
+        )
+    })
+}
+
+fn epoch_deadline_ticks() -> u64 {
+    static TICKS: OnceLock<u64> = OnceLock::new();
+    *TICKS.get_or_init(|| {
+        let ms =
+            crate::runtime::env_parse_clamped("RGNIX_WASM_EPOCH_DEADLINE_MS", 50u64, 10, 5_000);
+        ms.div_ceil(EPOCH_TICK_MS).max(2)
+    })
+}
+
+fn reuse_per_shard() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_WASM_REUSE_POOL_PER_SHARD", 2usize, 1, 64)
+    })
+}
 
 static EPOCH_ENGINES: OnceLock<Arc<Mutex<Vec<Weak<Engine>>>>> = OnceLock::new();
 
@@ -167,25 +205,26 @@ impl Compiler {
     }
 
     fn init_engine(capacity: Option<u32>) -> Result<Arc<Engine>> {
+        let mem_limit = wasm_memory_limit_bytes();
         let mut config = Config::new();
         config
             .strategy(Strategy::Cranelift)
             .consume_fuel(true)
             .epoch_interruption(true)
-            .max_wasm_stack(256 * 1024);
+            .max_wasm_stack(wasm_stack_bytes());
         if let Some(capacity) = capacity {
             let mut pool = PoolingAllocationConfig::new();
             pool.total_core_instances(capacity)
                 .total_memories(capacity)
                 .max_memories_per_module(1)
-                .max_memory_size(MEMORY_LIMIT)
+                .max_memory_size(mem_limit)
                 .total_tables(capacity)
                 .max_tables_per_module(1)
                 .table_elements(budget::V2_MAX_TABLE_ELEMENTS as usize)
                 .max_unused_warm_slots(0)
                 .linear_memory_keep_resident(64 * 1024);
             config
-                .memory_reservation(MEMORY_LIMIT as u64)
+                .memory_reservation(mem_limit as u64)
                 .memory_guard_size(64 * 1024)
                 .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         }
@@ -205,12 +244,17 @@ impl Compiler {
         Ok(self.engine.get().expect("wasmtime engine initialized"))
     }
     pub fn load(&self, path: &Path) -> Result<Arc<CompiledScript>> {
-        let bytes = read_input(path, 2 * 1024 * 1024)?;
+        let max_bytes = super::artifact::max_artifact_bytes();
+        let bytes = read_input(path, max_bytes)?;
         self.from_bytes(&bytes, path.extension().is_some_and(|s| s == "wasm"))
             .with_context(|| path.display().to_string())
     }
     pub fn from_bytes(&self, bytes: &[u8], wasm: bool) -> Result<Arc<CompiledScript>> {
-        ensure!(bytes.len() <= 2 * 1024 * 1024, "plugin input exceeds 2 MiB");
+        let max_bytes = super::artifact::max_artifact_bytes();
+        ensure!(
+            bytes.len() <= max_bytes,
+            "plugin input exceeds {max_bytes} bytes"
+        );
         let mut digest = Sha256::new();
         digest.update([u8::from(wasm)]);
         digest.update(bytes);
@@ -473,7 +517,7 @@ impl Compiler {
             let dummy_host = Host::new_empty(constants.clone().unwrap_or_default(), abi);
             let mut probe_store = Store::new(engine, dummy_host);
             probe_store.limiter(|h| &mut h.limits);
-            probe_store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+            probe_store.set_epoch_deadline(epoch_deadline_ticks());
             probe_store.set_fuel(match abi {
                 PluginAbi::V1 => FUEL,
                 PluginAbi::V2 => FUEL_V2,
@@ -660,7 +704,7 @@ impl CompiledScript {
         host.allocated = initial;
         let mut store = Store::new(&self.engine, host);
         store.limiter(|host| &mut host.limits);
-        store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+        store.set_epoch_deadline(epoch_deadline_ticks());
         store.set_fuel(fuel)?;
         let instance = {
             let mut last_err = None;
@@ -799,7 +843,7 @@ impl CompiledScript {
                 host.request = request;
                 host.phase_ctx = phase_ctx;
                 host.allocated = initial;
-                exec.store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+                exec.store.set_epoch_deadline(epoch_deadline_ticks());
                 exec.store.set_fuel(fuel)?;
                 return Ok(exec);
             }
@@ -847,7 +891,7 @@ impl CompiledScript {
         let mut bucket = self.reuse_shards[shard]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if bucket.len() < REUSE_PER_SHARD {
+        if bucket.len() < reuse_per_shard() {
             bucket.push(exec);
         }
     }
@@ -1083,7 +1127,7 @@ impl Execution {
         host.outcome.metrics.clear();
         host.logs.clear();
         host.dropped_logs = 0;
-        self.store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+        self.store.set_epoch_deadline(epoch_deadline_ticks());
         self.store.set_fuel(fuel)?;
         on_response.call(&mut self.store)?;
         let host = self.store.data_mut();

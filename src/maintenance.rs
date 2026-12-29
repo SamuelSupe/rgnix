@@ -187,8 +187,14 @@ impl Maintenance {
                         let offset = health_cursor % due_health.len();
                         due_health.rotate_left(offset);
                         health_cursor = health_cursor.wrapping_add(health_limit);
-                        let per_backend =
-                            (health_limit / due_health.len().max(1)).clamp(1, health_limit.min(8));
+                        let per_backend_cap = crate::runtime::env_parse_clamped(
+                            "RGNIX_MAX_CONCURRENT_HEALTH_PROBES_PER_BACKEND",
+                            health_limit,
+                            1,
+                            health_limit,
+                        );
+                        let per_backend = (health_limit / due_health.len().max(1))
+                            .clamp(1, per_backend_cap);
                         for (ptr, backend) in due_health {
                             let budget = health_budget.clone();
                             health_tasks.spawn(ptr, async move {

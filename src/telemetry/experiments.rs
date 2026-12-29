@@ -306,9 +306,15 @@ impl Experiments {
         names.push("status_class");
         let legacy = sharded::CounterVec::new(Opts::new(REQUESTS.0, REQUESTS.1), &names, workers)?;
         let inner = if c.enabled {
+            let shard_count = crate::runtime::env_parse_opt_clamped::<usize>(
+                "RGNIX_EXPERIMENT_METRICS_SHARDS",
+                1,
+                128,
+            )
+            .unwrap_or_else(|| workers.clamp(1, 64));
             Some(Arc::new(Inner {
                 config: c,
-                workers: workers.clamp(1, 8),
+                workers: shard_count,
                 published: ArcSwap::from_pointee(Published::default()),
                 write: Mutex::new(()),
                 overflow: sharded::CounterVec::register(

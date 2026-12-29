@@ -9,6 +9,19 @@ pub const MAX_PLUGIN_CONFIG_BYTES: usize = 256 * 1024;
 pub const MAX_ALLOWED_METRICS: usize = 16;
 pub const MAX_V2_FUEL: u64 = 1_000_000;
 
+pub(crate) fn max_plugin_config_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_WASM_MAX_CONFIG_BYTES",
+        MAX_PLUGIN_CONFIG_BYTES,
+        16 * 1024,
+        4 * 1024 * 1024,
+    )
+}
+
+pub(crate) fn max_v2_fuel() -> u64 {
+    crate::runtime::env_parse_clamped("RGNIX_WASM_MAX_FUEL", MAX_V2_FUEL, 100_000, 100_000_000)
+}
+
 #[derive(Clone, Debug)]
 pub struct PluginConfig {
     pub json: Arc<[u8]>,
@@ -32,9 +45,10 @@ impl Default for PluginConfig {
 
 impl PluginConfig {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let max_cfg = max_plugin_config_bytes();
         ensure!(
-            bytes.len() <= MAX_PLUGIN_CONFIG_BYTES,
-            "plugin_config exceeds 256 KiB"
+            bytes.len() <= max_cfg,
+            "plugin_config exceeds {max_cfg} bytes"
         );
         let value: serde_json::Value =
             serde_json::from_slice(bytes).context("plugin_config must be valid JSON")?;
@@ -45,10 +59,11 @@ impl PluginConfig {
         value: &serde_json::Value,
         lookup_override: Option<&serde_json::Value>,
     ) -> Result<Self> {
+        let max_cfg = max_plugin_config_bytes();
         let canonical = serde_json::to_vec(value)?;
         ensure!(
-            canonical.len() <= MAX_PLUGIN_CONFIG_BYTES,
-            "plugin_config exceeds 256 KiB"
+            canonical.len() <= max_cfg,
+            "plugin_config exceeds {max_cfg} bytes"
         );
         let mut table = HashMap::new();
         let lookup_source = lookup_override.unwrap_or(value);
@@ -64,8 +79,9 @@ impl PluginConfig {
         if let Some(extra) = lookup_override {
             let extra_bytes = serde_json::to_vec(extra)?;
             ensure!(
-                canonical.len().saturating_add(extra_bytes.len()) <= 2 * MAX_PLUGIN_CONFIG_BYTES,
-                "plugin_config and configRef exceed 512 KiB"
+                canonical.len().saturating_add(extra_bytes.len()) <= 2 * max_cfg,
+                "plugin_config and configRef exceed {} bytes",
+                2 * max_cfg
             );
             hasher.update(b"\x00");
             hasher.update(&extra_bytes);
@@ -97,9 +113,10 @@ impl PluginConfig {
             set.insert(Box::from(name.as_str()));
         }
         if let Some(f) = fuel {
+            let max_fuel = max_v2_fuel();
             ensure!(
-                (10_000..=MAX_V2_FUEL).contains(&f),
-                "plugin fuel budget must be 10000..={MAX_V2_FUEL}"
+                (10_000..=max_fuel).contains(&f),
+                "plugin fuel budget must be 10000..={max_fuel}"
             );
         }
         let mut hasher = Sha256::new();

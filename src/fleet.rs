@@ -23,15 +23,51 @@ use std::{
 
 const LABEL: &str = "rgnix.io/fleet";
 const REPORT: &str = "rgnix.io/publication";
-const FRESH_SECONDS: i64 = 20;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 5;
+const DEFAULT_FRESH_SECONDS: i64 = 20;
+#[cfg(test)]
+const FRESH_SECONDS: i64 = DEFAULT_FRESH_SECONDS;
+const DEFAULT_MAX_FUTURE_SKEW_SECONDS: i64 = 5;
 const MAX_REPORTED_ROLLOUT_SAMPLES: usize = 1024;
 const POD_LIST_PAGE_SIZE: u32 = 256;
 const MAX_ACTIVE_PODS: usize = 2048;
 const LEASE_LIST_PAGE_SIZE: u32 = 512;
 const MAX_RETAINED_LEASES: usize = 4096;
-const LEASE_PRUNE_AFTER_SECONDS: i64 = FRESH_SECONDS * 3;
 const MAX_LEASE_PRUNES_PER_TICK: usize = 64;
+
+fn fleet_fresh_seconds() -> i64 {
+    crate::runtime::env_parse_clamped("RGNIX_FLEET_FRESH_SECS", DEFAULT_FRESH_SECONDS, 5, 300)
+}
+
+fn fleet_max_skew_seconds() -> i64 {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_FLEET_MAX_SKEW_SECS",
+        DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+        1,
+        60,
+    )
+}
+
+fn fleet_poll_interval() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_FLEET_POLL_SECS",
+        5u64,
+        1,
+        60,
+    ))
+}
+
+fn fleet_observe_timeout() -> Duration {
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_FLEET_TIMEOUT_SECS",
+        8u64,
+        2,
+        120,
+    ))
+}
+
+fn fleet_lease_prune_after_seconds() -> i64 {
+    fleet_fresh_seconds().saturating_mul(3)
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -110,8 +146,9 @@ impl State {
         let _ = rollout.policy.rollback.as_ref()?;
         // Fleet heartbeat liveness is bounded by the controller poll/Lease freshness
         // window (FRESH_SECONDS), decoupled from short error-rate rollback windows.
-        let freshness = FRESH_SECONDS;
-        if !(-MAX_FUTURE_SKEW_SECONDS..=freshness).contains(&age) || !view["error"].is_null() {
+        let freshness = fleet_fresh_seconds();
+        let max_skew = fleet_max_skew_seconds();
+        if !(-max_skew..=freshness).contains(&age) || !view["error"].is_null() {
             return None;
         }
         let peers = view["replicas"].as_array()?;
@@ -143,7 +180,7 @@ impl State {
             };
             let desired = report["desired_sha256"].as_str().unwrap_or_default();
             let observed = report["observed_sha256"].as_str().unwrap_or_default();
-            if !(-MAX_FUTURE_SKEW_SECONDS..=freshness).contains(&heartbeat_age)
+            if !(-max_skew..=freshness).contains(&heartbeat_age)
                 || report["ready"] != true
                 || publication_failed
                 || !matches!(peer["state"].as_str(), Some("converged" | "rejected"))
@@ -219,10 +256,12 @@ impl State {
         else {
             return 0;
         };
+        let fresh = fleet_fresh_seconds();
+        let max_skew = fleet_max_skew_seconds();
         if desired.is_empty()
             || active.is_empty()
             || !view["error"].is_null()
-            || !(-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(&age)
+            || !(-max_skew..=fresh).contains(&age)
         {
             return 0;
         }
@@ -234,7 +273,7 @@ impl State {
                 && peer["heartbeat_age_seconds"]
                     .as_i64()
                     .and_then(|v| v.checked_add(age))
-                    .is_some_and(|v| (-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(&v))
+                    .is_some_and(|v| (-max_skew..=fresh).contains(&v))
                 && report["pod_uid"] == uid
                 && report["ready"] == true
                 && report["publication_failed"] != true
@@ -257,7 +296,7 @@ impl State {
             .timestamp()
             .saturating_sub(value["observed_at"].as_i64().unwrap_or(0));
         value["observation_age_seconds"] = json!(age.max(0));
-        if !(-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(&age) {
+        if !(-fleet_max_skew_seconds()..=fleet_fresh_seconds()).contains(&age) {
             value["converged"] = json!(false);
         }
         value
@@ -549,7 +588,7 @@ pub(crate) fn start(
             }
         }
         let scope = crate::ingress::k8s::short_digest(&format!("{namespace}/{service}/{group}"));
-        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut ticker = tokio::time::interval(fleet_poll_interval());
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { _=shutdown.changed()=>break, _=ticker.tick()=>{} }
@@ -565,7 +604,7 @@ pub(crate) fn start(
             }
             active.set(1);
             let result = tokio::time::timeout(
-                Duration::from_secs(8),
+                fleet_observe_timeout(),
                 observe(&shared, &client, &namespace, &service, &identity, &scope),
             )
             .await;
@@ -678,7 +717,9 @@ fn expired_lease_candidates(
                     .spec
                     .as_ref()
                     .and_then(|s| s.renew_time.as_ref())
-                    .is_none_or(|t| now.saturating_sub(t.0.timestamp()) > LEASE_PRUNE_AFTER_SECONDS)
+                    .is_none_or(|t| {
+                        now.saturating_sub(t.0.timestamp()) > fleet_lease_prune_after_seconds()
+                    })
         })
         .take(MAX_LEASE_PRUNES_PER_TICK)
         .map(|lease| (lease.name_any(), lease.resource_version(), lease.uid()))
@@ -802,7 +843,7 @@ async fn observe(
         spec: Some(LeaseSpec {
             holder_identity: Some(report.pod_uid.clone()),
             renew_time: Some(MicroTime(Utc::now())),
-            lease_duration_seconds: Some(FRESH_SECONDS as i32),
+            lease_duration_seconds: Some(fleet_fresh_seconds() as i32),
             ..Default::default()
         }),
     };
@@ -857,9 +898,11 @@ async fn observe(
                     Some((peer, now.checked_sub(spec.renew_time.as_ref()?.0.timestamp())?))
                 });
                 let ready = pod.status.as_ref().and_then(|s| s.conditions.as_ref()).is_some_and(|cs| cs.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+                let fresh = fleet_fresh_seconds();
+                let max_skew = fleet_max_skew_seconds();
                 let state = match &peer {
                     None => "missing",
-                    Some((_, age)) if !(-MAX_FUTURE_SKEW_SECONDS..=FRESH_SECONDS).contains(age) => "stale",
+                    Some((_, age)) if !(-max_skew..=fresh).contains(age) => "stale",
                     Some((p, _)) if !ready || !p.ready => "unready",
                     Some((p, _)) if p.rejected > 0 => "rejected",
                     Some((p, _)) if p.local.desired_sha256.is_empty() || p.local.desired_sha256 != p.local.observed_sha256 => "reconciling",
@@ -932,10 +975,24 @@ impl WaitOptions {
         let timeout_seconds = self.timeout_seconds;
         let exec = move || -> Result<Value> {
             crate::tls_policy::init_crypto_provider();
+            let req_timeout = Duration::from_secs(crate::runtime::env_parse_clamped(
+                "RGNIX_FLEET_WAIT_TIMEOUT_SECS",
+                5u64,
+                1,
+                120,
+            ));
+            let max_bytes = crate::runtime::env_parse_clamped(
+                "RGNIX_FLEET_WAIT_MAX_BYTES",
+                4usize * 1024 * 1024,
+                64 * 1024,
+                32 * 1024 * 1024,
+            );
+            let poll_ms =
+                crate::runtime::env_parse_clamped("RGNIX_FLEET_WAIT_POLL_MS", 500u64, 50, 10_000);
             let mut builder = reqwest::blocking::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(5));
+                .timeout(req_timeout);
             if let Some(ca_path) = &ca_file {
                 for cert in crate::controls::load_ca_certs(ca_path, "admin")? {
                     builder = builder.add_root_certificate(cert);
@@ -954,8 +1011,12 @@ impl WaitOptions {
                 );
                 use std::io::Read;
                 let mut data = vec![];
-                response.take(1024 * 1024 + 1).read_to_end(&mut data)?;
-                ensure!(data.len() <= 1024 * 1024, "replica response exceeds 1 MiB");
+                response.take(max_bytes as u64 + 1).read_to_end(&mut data)?;
+                ensure!(
+                    data.len() <= max_bytes,
+                    "replica response exceeds {} bytes",
+                    max_bytes
+                );
                 let value: Value = serde_json::from_slice(&data)?;
                 if value["converged"] == true
                     && value["target"]["active_sha256"] == expected_sha256
@@ -970,7 +1031,7 @@ impl WaitOptions {
                     "publication did not converge before timeout: {}",
                     value
                 );
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(poll_ms));
             }
         };
         if tokio::runtime::Handle::try_current().is_ok() {

@@ -84,8 +84,16 @@ impl Queue {
         if state.pending.contains_key(&key) {
             return Ok(());
         }
+        let pending_cap = crate::runtime::env_parse_clamped(
+            "RGNIX_SCRIPT_COMPILE_PENDING_CAP",
+            128usize,
+            16,
+            4096,
+        );
+        let ns_pending_cap =
+            crate::runtime::env_parse_clamped("RGNIX_SCRIPT_COMPILE_NS_PENDING_CAP", 2usize, 1, 64);
         ensure!(
-            state.pending.len() < 128,
+            state.pending.len() < pending_cap,
             PendingCompilation("compiler queue is full; update will be retried")
         );
         ensure!(
@@ -94,7 +102,7 @@ impl Queue {
                 .values()
                 .filter(|ns| ns.as_str() == namespace)
                 .count()
-                < 2,
+                < ns_pending_cap,
             PendingCompilation("namespace compiler queue is full; update will be retried")
         );
         state
@@ -123,7 +131,9 @@ impl Queue {
         Ok(())
     }
     pub fn wait(&self, compiler: &Compiler, key: &[u8; 32]) -> Result<Arc<CompiledScript>> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let wait_ms =
+            crate::runtime::env_parse_clamped("RGNIX_SCRIPT_COMPILE_WAIT_MS", 3000u64, 500, 60_000);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(result) = compiler.cached(key)? {

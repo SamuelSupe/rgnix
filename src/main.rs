@@ -63,6 +63,9 @@ struct ControllerArgs {
     /// Maximum disk cache size in bytes when --cache-dir is set (default 256 MiB).
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     cache_max_size: u64,
+    /// Maximum in-memory cache keys index size in bytes when --cache-dir is set (default 16 MiB).
+    #[arg(long, env = "RGNIX_CACHE_KEYS_SIZE", default_value_t = 16 * 1024 * 1024)]
+    cache_keys_size: u64,
     /// Inactive cache entry expiry in seconds when --cache-dir is set (default 600s).
     #[arg(long, default_value_t = 600)]
     cache_inactive_secs: u64,
@@ -126,10 +129,14 @@ impl ControllerArgs {
             self.cache_inactive_secs >= 1 && self.cache_inactive_secs <= 30 * 86400,
             "--cache-inactive-secs must be 1..=2592000"
         );
+        anyhow::ensure!(
+            self.cache_keys_size >= 64 * 1024 && self.cache_keys_size <= 4 * 1024 * 1024 * 1024,
+            "--cache-keys-size must be 64 KiB..=4 GiB"
+        );
         Ok(Some(rgnix::cache::ZoneConfig {
             name: "controller".into(),
             path: path.clone(),
-            keys_size: 16 * 1024 * 1024,
+            keys_size: self.cache_keys_size,
             max_size: self.cache_max_size,
             inactive: std::time::Duration::from_secs(self.cache_inactive_secs),
             levels: vec![1, 2],
@@ -182,9 +189,27 @@ enum Command {
         /// Kubernetes Service type for provisioned Gateways (LoadBalancer, ClusterIP, NodePort).
         #[arg(long, default_value = "LoadBalancer")]
         service_type: String,
-        /// Admin port exposed by provisioned data-plane Pods.
+        /// Admin port exposed by provisioned data-plane Pods (and default Operator health bind port).
         #[arg(long, default_value_t = 9090)]
         admin_port: u16,
+        /// Optional explicit socket address for the Operator's own health/metrics server (defaults to `0.0.0.0:<admin-port>`).
+        #[arg(long, env = "RGNIX_OPERATOR_ADMIN_LISTEN")]
+        admin_listen: Option<SocketAddr>,
+        /// Bind host IP passed to provisioned data-plane listeners (e.g. `0.0.0.0` or `::`).
+        #[arg(long, default_value = "0.0.0.0", env = "RGNIX_DATA_PLANE_LISTEN_HOST")]
+        data_plane_listen_host: String,
+        /// Default imagePullPolicy applied to provisioned data-plane containers.
+        #[arg(long, env = "RGNIX_DATA_PLANE_IMAGE_PULL_POLICY")]
+        data_plane_image_pull_policy: Option<String>,
+        /// Registry imagePullSecret names attached to provisioned data-plane Pods (repeatable).
+        #[arg(long = "data-plane-image-pull-secret")]
+        data_plane_image_pull_secrets: Vec<String>,
+        /// Extra CLI flags appended to provisioned data-plane containers (repeatable).
+        #[arg(long = "data-plane-extra-arg")]
+        data_plane_extra_args: Vec<String>,
+        /// Whether provisioned data-plane Pods enable `--report-replicas` (set false for strict least-privilege RBAC).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        report_replicas: bool,
         /// Namespace hosting the Operator leader-election Lease (defaults to POD_NAMESPACE or in-cluster namespace).
         #[arg(long, env = "POD_NAMESPACE")]
         lease_namespace: Option<String>,
@@ -219,7 +244,7 @@ enum Command {
     Serve {
         #[arg(short = 'c', long)]
         config: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, default_value = "127.0.0.1:9090", env = "RGNIX_ADMIN_LISTEN")]
         admin: SocketAddr,
         #[command(flatten)]
         limits: runtime::Limits,
@@ -644,11 +669,11 @@ enum DefenseCommand {
 
 #[derive(clap::Args)]
 struct AdminClientArgs {
-    #[arg(long, default_value = "http://127.0.0.1:9090")]
+    #[arg(long, default_value = "http://127.0.0.1:9090", env = "RGNIX_ADMIN_URL")]
     admin_url: String,
     #[arg(long, env = "RGNIX_ADMIN_TOKEN_FILE")]
     token_file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, env = "RGNIX_ADMIN_CA_FILE")]
     ca_file: Option<PathBuf>,
 }
 
@@ -698,6 +723,12 @@ fn main() -> Result<()> {
             replicas,
             service_type,
             admin_port,
+            admin_listen,
+            data_plane_listen_host,
+            data_plane_image_pull_policy,
+            data_plane_image_pull_secrets,
+            data_plane_extra_args,
+            report_replicas,
             lease_namespace,
             lease_name,
             identity,
@@ -713,6 +744,12 @@ fn main() -> Result<()> {
                 replicas,
                 service_type,
                 admin_port,
+                admin_listen,
+                data_plane_listen_host,
+                data_plane_image_pull_policy,
+                data_plane_image_pull_secrets,
+                extra_args: data_plane_extra_args,
+                report_replicas,
                 lease_namespace,
                 lease_name,
                 identity,

@@ -353,7 +353,12 @@ pub fn inspect_route_from_admin(
         admin_url,
         token_file,
         ca_file,
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_ADMIN_CLIENT_TIMEOUT_SECS",
+            15u64,
+            1,
+            300,
+        )),
         |client, base, token| {
             let get_json = |path: &str| -> Result<Value> {
                 let (status, val) = crate::defense::cli::send_admin_json(
@@ -425,6 +430,20 @@ pub fn inspect_route_from_admin(
         .collect();
 
     let sp = &route_val["settings"]["script_policy"];
+    let fuel_limit = route_val["fuel_limit"].as_u64().unwrap_or(FUEL);
+    let (body_mode, body_max_bytes) = match &route_val["settings"]["body_policy"]["inspection"] {
+        Value::String(s) => (s.to_ascii_lowercase(), 0usize),
+        Value::Object(map) => {
+            if let Some(n) = map.get("Full").and_then(Value::as_u64) {
+                ("full".to_owned(), n as usize)
+            } else if let Some(n) = map.get("Prefix").and_then(Value::as_u64) {
+                ("prefix".to_owned(), n as usize)
+            } else {
+                ("off".to_owned(), 0usize)
+            }
+        }
+        _ => ("off".to_owned(), 0usize),
+    };
     Ok(RouteContract {
         route: route_id,
         namespace: ns,
@@ -433,12 +452,9 @@ pub fn inspect_route_from_admin(
         on_error: sp["on_error"].as_str().unwrap_or("failClosed").to_owned(),
         fallback_backend: sp["fallback_backend"].as_str().map(str::to_owned),
         capabilities: serde_json::from_value(sp["capabilities"].clone()).unwrap_or_default(),
-        fuel_limit: FUEL,
-        body_mode: route_val["settings"]["body_policy"]["inspection"]
-            .as_str()
-            .unwrap_or("off")
-            .to_owned(),
-        body_max_bytes: 0,
+        fuel_limit,
+        body_mode,
+        body_max_bytes,
         max_experiment_ttl_secs: route_val["settings"]["experiment"]["max_experiment_ttl_secs"]
             .as_u64(),
         rgl_builtins: http_rgl_builtins(),
@@ -1124,7 +1140,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
                 allowed_set.as_ref(),
                 capabilities.as_ref(),
                 fuel_budget,
-                input.fuzz_cases.min(1000),
+                input.fuzz_cases.min(mcp_max_fuzz_cases()),
             )
         });
         let diff = if let (Some(before_params), Some(corpus)) =
@@ -1260,7 +1276,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
             allowed_set.as_ref(),
             capabilities.as_ref(),
             fuel_budget,
-            input.fuzz_cases.min(1000),
+            input.fuzz_cases.min(mcp_max_fuzz_cases()),
         )
     });
 
@@ -1998,6 +2014,19 @@ pub fn run_mcp_with_policy(policy: &McpPolicy) -> Result<()> {
 const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MCP_HEADER_LINES: usize = 16;
 
+fn mcp_max_message_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_MCP_MAX_MESSAGE_BYTES",
+        MAX_MCP_MESSAGE_BYTES,
+        64 * 1024,
+        64 * 1024 * 1024,
+    )
+}
+
+fn mcp_max_fuzz_cases() -> usize {
+    crate::runtime::env_parse_clamped("RGNIX_MCP_MAX_FUZZ_CASES", 1000usize, 1, 100_000)
+}
+
 enum McpReadError {
     Io(std::io::Error),
     Parse(anyhow::Error),
@@ -2088,7 +2117,7 @@ fn read_bounded_line(
             reader.consume(len);
         }
         return Err(McpReadError::Parse(anyhow::anyhow!(
-            "MCP message line exceeds 4 MiB"
+            "MCP message line exceeds {max_bytes} bytes"
         )));
     }
     String::from_utf8(raw)
@@ -2097,10 +2126,11 @@ fn read_bounded_line(
 }
 
 fn read_mcp_message(reader: &mut impl BufRead) -> std::result::Result<Option<Value>, McpReadError> {
+    let max_msg_bytes = mcp_max_message_bytes();
     let mut content_length: Option<usize> = None;
     let mut header_lines = 0usize;
     loop {
-        let Some(line) = read_bounded_line(reader, MAX_MCP_MESSAGE_BYTES)? else {
+        let Some(line) = read_bounded_line(reader, max_msg_bytes)? else {
             if content_length.is_some() {
                 return Err(McpReadError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -2134,9 +2164,9 @@ fn read_mcp_message(reader: &mut impl BufRead) -> std::result::Result<Option<Val
                 let length: usize = val.trim().parse().map_err(|e| {
                     McpReadError::Parse(anyhow::anyhow!("invalid Content-Length: {e}"))
                 })?;
-                if length > MAX_MCP_MESSAGE_BYTES {
+                if length > max_msg_bytes {
                     return Err(McpReadError::Parse(anyhow::anyhow!(
-                        "MCP message exceeds 4 MiB"
+                        "MCP message exceeds {max_msg_bytes} bytes"
                     )));
                 }
                 if let Some(prev) = content_length
@@ -2333,7 +2363,10 @@ fn dispatch_mcp_tool(name: &str, args: &Value, policy: &McpPolicy) -> Result<(Va
                     .transpose()?,
                 strict: args["strict"].as_bool().unwrap_or(true),
                 tests: args.get("tests").filter(|v| !v.is_null()).cloned(),
-                fuzz_cases: args["fuzz_cases"].as_u64().unwrap_or(100).min(1000) as usize,
+                fuzz_cases: args["fuzz_cases"]
+                    .as_u64()
+                    .unwrap_or(100)
+                    .min(mcp_max_fuzz_cases() as u64) as usize,
                 max_fuel_pct: args["max_fuel_pct"].as_f64().unwrap_or(50.0),
                 before_source: args["before_source"].as_str().map(str::to_owned),
                 before_params: args.get("before_params").filter(|v| !v.is_null()).cloned(),
@@ -2371,7 +2404,7 @@ fn dispatch_mcp_tool(name: &str, args: &Value, policy: &McpPolicy) -> Result<(Va
                 admin_url,
                 token_file,
                 expected_sha256: expected.to_owned(),
-                replicas: args["replicas"].as_u64().unwrap_or(2) as usize,
+                replicas: args["replicas"].as_u64().unwrap_or(1) as usize,
                 timeout_seconds: timeout,
                 ca_file,
             }

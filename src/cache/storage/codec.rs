@@ -6,8 +6,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const META_LIMIT: u64 = 64 * 1024;
 pub(super) const SUFFIX: &str = ".rgnix-cache";
+
+pub(super) fn meta_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let default = META_LIMIT.max(crate::proxy::hyper::upstream_max_header_buf_size(0) as u64);
+        crate::runtime::env_parse_clamped(
+            "RGNIX_CACHE_META_MAX_BYTES",
+            default,
+            16 * 1024,
+            8 * 1024 * 1024,
+        )
+    })
+}
 
 mod compact_bytes {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -397,7 +411,7 @@ pub(crate) fn metadata_with_policy_headers(
         stored,
         expires: stored.saturating_add(ttl.as_millis().min(u64::MAX as u128) as u64),
     };
-    if serde_json::to_vec(&meta).ok()?.len() as u64 > META_LIMIT {
+    if serde_json::to_vec(&meta).ok()?.len() as u64 > meta_limit() {
         return None;
     }
     Some(meta)
