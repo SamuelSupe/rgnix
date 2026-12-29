@@ -29,6 +29,14 @@
       </div>
     </section>
 
+    {% set diagram = ("assets/agent-rgnix-flow.png" if zh else "assets/agent-rgnix-flow.en.png") | url %}
+    {% set zoom = "查看原图" if zh else "View full size" %}
+    <a class="architecture md-grid" href="{{ diagram }}" title="{{ zoom }}">
+      <img src="{{ diagram }}" width="2240" height="1792" loading="lazy" decoding="async"
+           alt="{{ 'AutoLoop 流量实验架构。V1 响应用户请求，rgnix 将请求异步镜像给 V2 和 V3。' if zh else 'AutoLoop architecture. V1 responds to users while rgnix asynchronously mirrors requests to V2 and V3.' }}">
+      <span class="md-icon">{% include ".icons/octicons/zoom-in-16.svg" %} {{ zoom }}</span>
+    </a>
+
     {% set guides = [
       ("octicons/terminal-24", "install-binary/", "安装指南", "Installation",
        "安装 Linux 二进制文件，启动第一个服务。", "Install the Linux binary and start your first server."),

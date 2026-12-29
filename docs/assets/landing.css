@@ -65,6 +65,15 @@
 .action.primary:hover { background: #ffe5e8; }
 .action:focus-visible { outline: 3px solid white; outline-offset: 4px; }
 .action svg { width: 1.24em; height: 1.24em; }
+.architecture {
+  display: block;
+  max-width: clamp(880px, 108svh, 1120px);
+  margin-top: clamp(24px, 3vw, 48px);
+  cursor: zoom-in;
+}
+.architecture img { display: block; width: 100%; height: auto; }
+.architecture span { display: none; }
+.architecture:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 .guide-index { padding: clamp(30px, 2.6vw, 44px) 0; }
 .guide-heading {
   display: flex;
@@ -170,6 +179,17 @@
     object-position: 100% center;
     mask-image: linear-gradient(transparent, black 16%);
   }
+  .architecture span {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: .4em;
+    margin-top: 12px;
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .architecture svg { width: 16px; height: 16px; }
   .guide-heading h2 { font-size: clamp(23px, 6vw, 32px); }
   .release-link { font-size: 14px; }
   .release-link span { display: none; }
