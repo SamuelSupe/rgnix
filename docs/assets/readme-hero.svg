@@ -1,48 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" fill="none" role="img" aria-labelledby="title desc">
-  <title id="title">rgnix 2.2 — Agent-Native Traffic &amp; Security Gateway for Kubernetes</title>
-  <desc id="desc">The Agent-Native Kubernetes Traffic &amp; Security Gateway — Multi-Gateway Operator, L4 TLS/TCP, Built-in ACME v2, ~60 ns Fast-Path OWASP WAF, Active Honeypot &amp; Embedded Web Console.</desc>
-  <rect width="1280" height="440" rx="20" fill="#F3F2EC"/>
-  <path d="M44 362H564M44 386H564M44 410H564" stroke="#DDDFD5"/>
-  <path d="M48 53H76L94 71H125M76 53L94 35H125" stroke="#087F70" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="130" cy="35" r="5" fill="#EA6A31"/>
-  <circle cx="130" cy="71" r="5" fill="#087F70"/>
-  <text x="152" y="58" fill="#4F5E59" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13" letter-spacing="1.4">AGENT-NATIVE TRAFFIC &amp; SECURITY GATEWAY · K8S</text>
-  <text x="42" y="182" fill="#152D28" font-family="Inter,Arial,Helvetica,sans-serif" font-weight="750" font-size="108" letter-spacing="-6">rgnix<tspan fill="#EA6A31">.</tspan></text>
-  <rect x="386" y="148" width="76" height="32" rx="16" fill="#087F70"/>
-  <text x="424" y="169" text-anchor="middle" fill="#F3F2EC" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="700">v2.2</text>
-  <text x="48" y="230" fill="#1F3B33" font-family="Inter,Arial,Helvetica,sans-serif" font-size="24" font-weight="650">Traffic &amp; Security Gateway for Kubernetes</text>
-  <text x="48" y="264" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">Multi-Gateway Operator, L4/L7, ACME v2, ~60 ns WAF,</text>
-  <text x="48" y="290" fill="#52645D" font-family="Inter,Arial,Helvetica,sans-serif" font-size="17">Active Honeypot &amp; Embedded Web Console in One Binary.</text>
-  <rect x="48" y="316" width="68" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="82" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">RUST</text>
-  <rect x="124" y="316" width="76" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="162" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">HYPER</text>
-  <rect x="208" y="316" width="64" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="240" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">MCP</text>
-  <rect x="280" y="316" width="144" height="30" rx="15" fill="#F2E2D5"/>
-  <text x="352" y="336" text-anchor="middle" fill="#9A3E14" font-family="ui-monospace,Consolas,monospace" font-size="13">WAF · HONEYPOT</text>
-  <rect x="432" y="316" width="128" height="30" rx="15" fill="#DFE7DC"/>
-  <text x="496" y="336" text-anchor="middle" fill="#2D4B3D" font-family="ui-monospace,Consolas,monospace" font-size="13">MIRRORGUARD</text>
-  <rect x="600" y="32" width="644" height="376" rx="15" fill="#142C27"/>
-  <path d="M600 84H1244" stroke="#30453E"/>
-  <circle cx="627" cy="58" r="5" fill="#EB7851"/>
-  <circle cx="646" cy="58" r="5" fill="#DEC56E"/>
-  <circle cx="665" cy="58" r="5" fill="#81B598"/>
-  <text x="690" y="63" fill="#A5B9AB" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13">SecurityPolicy · rgnix.io/v1beta1</text>
-  <text x="1220" y="63" text-anchor="end" fill="#81B598" font-family="ui-monospace,Consolas,monospace" font-size="12">locked: true · ~60 ns</text>
-  <g font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="14">
-    <text x="626" y="114" fill="#9EC1AC">spec:</text>
-    <text x="644" y="140" fill="#D0DED3">mode: <tspan fill="#81B598">enforce</tspan>, locked: <tspan fill="#81B598">true</tspan></text>
-    <text x="644" y="166" fill="#D0DED3">waf: { rulesets: [<tspan fill="#EDC184">sqli, xss, rce, ssrf, ...</tspan>], thresholds: { block: <tspan fill="#81B598">20</tspan> } }</text>
-    <text x="644" y="192" fill="#D0DED3">taint: { scope: <tspan fill="#EDC184">gateway</tspan>, keyMode: <tspan fill="#EDC184">ip_ua</tspan>, xdpBan: { enabled: <tspan fill="#81B598">true</tspan> } }</text>
-    <text x="644" y="218" fill="#D0DED3">deception:</text>
-    <text x="662" y="244" fill="#D0DED3">decoyPacks: [<tspan fill="#EDC184">cloud-creds, k8s-secrets, git-devops, cms-admin</tspan>]</text>
-    <text x="662" y="270" fill="#D0DED3">honeypotBackendRef: { name: <tspan fill="#EDC184">web-honeypot</tspan>, namespace: <tspan fill="#EDC184">sec-honeypot</tspan> }</text>
-    <text x="662" y="296" fill="#D0DED3">tarpit: { enabled: <tspan fill="#81B598">true</tspan>, maxPerIp: <tspan fill="#81B598">4</tspan> }, onHoneypotUnavailable: <tspan fill="#81B598">block</tspan></text>
-    <text x="644" y="320" fill="#D0DED3">forensic: { otlpEnabled: <tspan fill="#81B598">true</tspan>, captureHeaders: <tspan fill="#81B598">true</tspan> }</text>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1440 500" width="1440" height="500" role="img" aria-labelledby="title">
+  <title id="title">rgnix</title>
+  <!-- GitHub displays the self-contained WebP exports. With Inter and Noto Sans CJK SC
+       available to fontconfig, run from docs/assets for each lang in en and zh-CN:
+       rsvg-convert -l "$lang" -w 2520 readme-hero.svg -o banner.png
+       cwebp -quiet -q 94 -m 6 -sharp_yuv banner.png -o "readme-hero.$lang.webp" -->
+  <defs>
+    <radialGradient id="wine" cx="36%" cy="48%" r="76%">
+      <stop stop-color="#920019"/>
+      <stop offset=".7" stop-color="#570312"/>
+      <stop offset="1" stop-color="#460410"/>
+    </radialGradient>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".24" stop-color="white"/>
+    </linearGradient>
+    <mask id="blend">
+      <rect x="440" width="1000" height="500" fill="url(#fade)"/>
+    </mask>
+    <clipPath id="banner"><rect width="1440" height="500" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#banner)">
+    <rect width="1440" height="500" fill="url(#wine)"/>
+    <image x="440" width="1000" height="500" xlink:href="gateway.webp" mask="url(#blend)"/>
+    <g fill="white" font-family="Inter, Arial, sans-serif" font-weight="800" transform="translate(0 -10)">
+      <path transform="translate(70 99) scale(1.28)" d="M1 1 19 18 1 35V25l7.5-7L1 11zm14 0 18 17-18 17V25l7.5-7-7.5-7zm14 0 18 17-18 17V25l7.5-7-7.5-7z"/>
+      <text x="145" y="143" font-size="66" letter-spacing="-3">rgnix</text>
+      <switch>
+        <g systemLanguage="zh" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="81" letter-spacing="-2">
+          <text x="68" y="275">Agent 原生</text>
+          <text x="68" y="373">流量与安全网关</text>
+        </g>
+        <g font-size="84" letter-spacing="-3">
+          <text x="68" y="275">Agent-native</text>
+          <text x="68" y="366">traffic gateway</text>
+        </g>
+      </switch>
+    </g>
   </g>
-  <path d="M626 340H1218" stroke="#30453E"/>
-  <circle cx="632" cy="376" r="5" fill="#81B598"/>
-  <text x="648" y="381" fill="#C5D5C8" font-family="ui-monospace,Consolas,monospace" font-size="13">SIMD WAF · Operator · L4 TLS/TCP · ACME v2 · RGL1 gossip · /ui</text>
-  <text x="48" y="405" fill="#607068" font-family="ui-monospace,Consolas,monospace" font-size="12" letter-spacing="1.1">OPERATOR · L4/L7 · ACME V2 · WAF · HONEYPOT · WEB CONSOLE</text>
 </svg>
