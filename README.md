@@ -68,11 +68,15 @@ The example uses the `observability` namespace. Create it first if needed. The m
 ```sh
 kubectl apply -f examples/agent-experiment-gateway.yaml
 
-# Agent / CI verification gate (zero cluster side effects, single-channel K8s API):
+# Use jq to extract the script and parameters from the route contract.
 rgnix rgl inspect --k8s-namespace observability --route query-node > contract.json
-rgnix rgl verify --contract contract.json --params params.json --fuzz 100
+jq -ej '.current_script' contract.json > route.rgl
+jq -e '.current_params' contract.json > params.json
+rgnix rgl verify route.rgl --contract contract.json --params params.json --fuzz 100 > verify.json
+
+# Wait for two gateway replicas to report the verified digest.
 rgnix rgl wait --k8s-namespace observability --route-policy query-node-policy \
-  --expected-sha256 "$SHA256" --replicas 2
+  --expected-sha256 "$(jq -er 'select(.ok) | .sha256' verify.json)" --replicas 2
 ```
 
 For AI Coding Agents (Antigravity, Claude Code, Cursor, Codex CLI), connect `rgnix mcp` or install the bundled [`rgnix-traffic-experiment`](.agents/plugins/rgnix-traffic-experiment/README.md) plugin directly.

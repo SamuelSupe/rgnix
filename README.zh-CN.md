@@ -68,11 +68,15 @@ helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
 ```sh
 kubectl apply -f examples/agent-experiment-gateway.yaml
 
-# Agent / CI 校验门禁（单通道 K8s API，零集群副作用）：
+# 用 jq 从路由契约中提取两个 ConfigMap 里的脚本和参数。
 rgnix rgl inspect --k8s-namespace observability --route query-node > contract.json
-rgnix rgl verify --contract contract.json --params params.json --fuzz 100
+jq -ej '.current_script' contract.json > route.rgl
+jq -e '.current_params' contract.json > params.json
+rgnix rgl verify route.rgl --contract contract.json --params params.json --fuzz 100 > verify.json
+
+# 等待两个网关副本上报校验通过的脚本摘要。
 rgnix rgl wait --k8s-namespace observability --route-policy query-node-policy \
-  --expected-sha256 "$SHA256" --replicas 2
+  --expected-sha256 "$(jq -er 'select(.ok) | .sha256' verify.json)" --replicas 2
 ```
 
 AI Coding Agent（Antigravity、Claude Code、Cursor、Codex CLI）可直接挂载 `rgnix mcp` 或安装仓库内置的 [`rgnix-traffic-experiment`](.agents/plugins/rgnix-traffic-experiment/README.md) 插件。
