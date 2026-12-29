@@ -20,25 +20,25 @@ v0.5.0 将连接任务固定在分配的 worker 上，HTTP/2 流仍分配到不�
 
 独立模式可用 `--shutdown-grace-seconds`（0..3600）、`--shutdown-timeout-seconds`（1..86400）调整停机预算。配置 `--drain-file /path/to/marker` 后，管理员创建该文件即可先让 `/readyz` 返回 503；`/healthz` 仍保持存活，`rgnix_draining` 变为 1。HTTP/1.1 后续响应带 `Connection: close`，已建立的 WebSocket 不因 marker 被直接中断。排空不可通过删除 marker 撤销，启动前需移除旧 marker。HTTP/2 在 SIGTERM 时沿 Hyper 的 GOAWAY/流排空流程退出；超过总停机预算的流仍会关闭。
 
-Helm 默认关闭 `shutdown.enabled`。开启后，`preStop` 在专用 `emptyDir` 写入排空标记，等待 `shutdown.preStopSeconds`（默认 10 秒），随后由 Kubernetes 发送 SIGTERM。默认进程宽限期为 5 秒，请求排空预算为 25 秒，Pod 终止宽限期为 60 秒。调整参数时，给 OTLP 和本地日志队列保留刷新时间。长期连接超过排空预算时会关闭。
+Helm 默认关闭 `shutdown.enabled`。开启后，`preStop` 通过无 Shell 依赖的 `rgnix drain-wait --file <path> --sleep <seconds>` 子命令在专用 `emptyDir` 中写入排空标记（支持通过 `shutdown.drainFile` 或 `GatewayProxyConfig.spec.shutdown.drainFile` 自定义路径，兼容不含 `/bin/sh` 的 distroless 镜像），等待 `shutdown.preStopSeconds`（默认 10 秒），随后由 Kubernetes 发送 SIGTERM。默认进程宽限期为 5 秒，请求排空预算为 25 秒，Pod 终止宽限期为 60 秒。调整参数时，给 OTLP 和本地日志队列保留刷新时间。长期连接超过排空预算时会关闭。
 
 ## 镜像
 
 `Dockerfile` 使用 Rust 1.100.1 / Debian 13（Trixie，OpenSSL 3.5 LTS） 多阶段构建，运行阶段非 root 用户 UID/GID 10101。Rust 依赖使用 `--locked`。有企业 TLS 根证书的构建环境可使用 BuildKit secret，不关闭证书校验：
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.3.2 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.3.3 .
 ```
 
 双架构 OCI 镜像构建（需要 buildx 以及本机或远端相应架构 builder）：
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:2.3.2 \
-  --output type=oci,dest=rgnix-2.3.2.oci.tar .
+  -t YOUR_REGISTRY/rgnix:2.3.3 \
+  --output type=oci,dest=rgnix-2.3.3.oci.tar .
 ```
 
-本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:2.3.2` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
+本地单架构加载使用 `docker build` 或 buildx `--load`。普通 CI 在原生 amd64/arm64 runner 分别构建镜像但不推送；Release 工作流在双架构测试和 Gateway Kubernetes 验证通过后，发布 `ghcr.io/samuelsupe/rgnix:2.3.3` 签名镜像与 OCI Chart，见[发行流程](releases.md)。构建缓存分架构；显式重新构建项目 crate，防止源文件 mtime 导致旧二进制被误复用。
 
 开启 `reportReplicas: true` 后，可以用 [副本发布状态与 CLI 等待门禁](publication.md)确认各副本已经采用目标配置。
 
@@ -50,7 +50,7 @@ Gateway API 同时支持单预置 Gateway 模式（`rgnix gateway` / Helm `mode=
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.3.2 --namespace rgnix-system --create-namespace \
+  --version 2.3.3 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
@@ -159,6 +159,26 @@ v0.5.0 提供可调的上游空闲池预算，默认保持每 worker 128。每�
 端点多时，过小的池会频繁淘汰仍有流量的连接。可通过 `rgnix_upstream_connect_seconds_count{reused="false"}` 与 `reused="true"` 的增量观察建连与复用比例，并结合文件描述符和内存监控调节。
 
 并发上限应与容器内存、请求体和插件复杂度一起调整；它不限制尚未完成请求头的空闲 TCP 连接总数，也不是生产容量保证。
+
+### 运行时环境变量调优（v2.3.3+）
+
+大部分数据面限额已按运行配置自动缩放（例如 jemalloc 按 `--threads` 为每个数据面 worker 动态创建并绑定独立 arena，不再硬编码固定数量；上游 HTTP/1 与 HTTP/2 头部缓冲在配置更大 `proxy_buffers` 时自动跟随放宽）。如需针对特定部署环境精细覆盖，可在启动前设置以下环境变量：
+
+| 环境变量 | 默认值 | 范围与作用 |
+|---|---|---|
+| `RGNIX_JEMALLOC_ARENAS` / `RGNIX_JEMALLOC_DECAY_MS` | `auto`（`--threads`） / `1000` ms | 数据面 worker 专用 jemalloc arena 数量（`0` 表示自动，`1..256`；显式设置 `_RJEM_MALLOC_CONF`/`MALLOC_CONF` 时尊重外部配置）与 dirty/muzzy decay 时间（`-1..600000` ms） |
+| `RGNIX_MAX_HEADER_BUFFER_BYTES` / `RGNIX_UPSTREAM_MAX_HEADER_BUFFER_BYTES` | `65536`（64 KiB） | 下游与上游 HTTP/1、HTTP/2、HTTP/3 头部缓冲上限（`8192..4194304`）；上游侧自动取 `max(env, proxy_buffers)` |
+| `RGNIX_UPSTREAM_IDLE_SHRINK_BYTES` / `RGNIX_UPSTREAM_SWEEP_SHRINK_BYTES` | `32768` / `16384` | 内联上游保活连接归还与周期巡检时的缓冲区收缩阈值（`8192..4194304`） |
+| `RGNIX_PLAIN_STATIC_CACHE_MAX_BYTES` / `RGNIX_PLAIN_WORKER_CACHE_LIMIT` / `RGNIX_PLAIN_CACHE_TOUCH_INTERVAL_MS` | `131072` / `4096` / `5000` ms | 快路径静态文件内存缓存单条上限（`0..16777216`，`0` 关闭）、每 worker 缓存条目上限（`64..1048576`）及 LRU 访问时间刷新节流间隔（`100..60000` ms） |
+| `RGNIX_WAF_DURATION_SAMPLE_RATE` / `RGNIX_WORKER_EVENT_INTERVAL` | `64` / `64` | WAF 快路径耗时采样分母（`1..1024`）与 Tokio worker 事件轮询间隔（`1..1024`） |
+| `RGNIX_COARSE_CLOCK_TICK_MS` / `RGNIX_COARSE_CLOCK_SYNC_MS` | `2` ms / `32` ms | 粗粒度单调/UTC 时钟步进（`1..100` ms）与系统墙钟校时间隔（`tick..1000` ms） |
+| `RGNIX_PROXY_PROTOCOL_TIMEOUT_MS` / `RGNIX_AUTH_REQUEST_TIMEOUT_SECS` | `2000` ms / `30` s | PROXY protocol 头读取超时（`100..30000` ms）与外部 `auth_request` HTTP 请求超时（`1..300` s） |
+| `RGNIX_H2_KEEPALIVE_INTERVAL_SECS` / `RGNIX_H2_KEEPALIVE_TIMEOUT_SECS` | `30` s / `15` s | HTTP/2 PING 保活间隔（`0..600` s，`0` 关闭）与超时（`1..300` s） |
+| `RGNIX_L4_IDLE_TIMEOUT_SECS` / `RGNIX_L4_CONNECT_TIMEOUT_SECS` / `RGNIX_L4_SNI_TIMEOUT_SECS` | `300` s / `10` s / `5` s | L4 `TCPRoute`/`TLSRoute` 转发空闲（`5..86400` s）、上游建连（`1..300` s）与 SNI 探测（`1..60` s）超时 |
+| `RGNIX_MAX_CONCURRENT_HEALTH_PROBES` / `RGNIX_MAX_CONCURRENT_DNS_LOOKUPS` | `32` / `16` | 后台主动健康检查（`1..512`）与 DNS 刷新（`1..256`）并发上限 |
+| `RGNIX_K8S_CLUSTER_DOMAIN` / `KUBERNETES_CLUSTER_DOMAIN` | `cluster.local` | 自定义 Kubernetes 集群 DNS 后缀，用于 Service DNS 与跨命名空间 `ReferenceGrant` 校验 |
+
+TLS 后端、会话复用、缓冲释放与 kTLS 环境变量见[混合后量子 TLS](tls-pqc.md)；实验细粒度指标开关与基数上限见[Prometheus 指标](metrics.md#experiment-metrics)。
 
 ## 管理与指标
 

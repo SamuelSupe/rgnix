@@ -1,6 +1,6 @@
 # 生产验收与发布门禁
 
-[v2.3.2 发布说明](releases/v2.3.2.md)（承接 [v2.3.1](releases/v2.3.1.md) 与 [v2.3.0](releases/v2.3.0.md)）列出 `rustls`（`aws-lc-rs`）TLS 1.3 数据面与单 Record 合并 / `writev`、无锁 `PreEncodedHead` 热缓存/静态/直返快路径、WAF 零拷贝评估与单遍 Header 预扫，以及 jemalloc 调优、懒加载与控制面任务合并带来的 PSS 内存下降，并保留 `profile: "strict"` 严格多租户、最小权限 Secret RBAC、`RGL1` Gossip 故障契约、按需 fail-closed `SecurityPolicy.spec.freshness`、`--plugin-trust-policy-file`、`--history-dir` 加密/引用模式及高可用多 Gateway Operator。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.2+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
+[v2.3.3 发布说明](releases/v2.3.3.md)（承接 [v2.3.2](releases/v2.3.2.md)、[v2.3.1](releases/v2.3.1.md) 与 [v2.3.0](releases/v2.3.0.md)）列出按 worker 动态伸缩的 jemalloc arena、多 SNI `rustls` 会话复用、联动 `proxy_buffers` 的统一头部缓冲上限、面向 distroless 的无 Shell `rgnix drain-wait` 与可配置 `shutdown.drainFile`、自定义 Kubernetes `clusterDomain`、ACME 叶子证书密钥算法、有界 AutoLoop 实验 Prometheus 指标（`metrics.experiments.enabled`）与新版 Grafana 看板及全面可调运行时参数，同时保留 `rustls` TLS 1.3 数据面、无锁 `PreEncodedHead` 热缓存、零拷贝 WAF 快路径、`profile: "strict"` 严格多租户、最小权限 Secret RBAC、`RGL1` Gossip 故障契约、按需 fail-closed `SecurityPolicy.spec.freshness`、`--plugin-trust-policy-file`、`--history-dir` 加密/引用模式及高可用多 Gateway Operator。请在[对应标签的发布工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.3+event%3Apush)中核对 Linux amd64 和 arm64 的原生构建、回归结果及 Gateway 行为验收记录。工作流使用 kind 验证 Kubernetes 行为，24 小时稳定性、目标环境的容量和物理故障域仍需独立验收。
 
 吞吐量实测、Cachegrind 指令数基线与 Kubernetes 长测摘要见[性能记录与复现](performance.md)以及 [v1.0.0 与 NGINX 1.28.0 基准报告](validation-rgnix-1.0-nginx-2026-12-08.md)；历史测试结果请结合对应构建、硬件与负载条件解读。
 
@@ -12,10 +12,12 @@
 bash scripts/check.sh
 cargo clippy --locked --all-targets -j 2 -- -D warnings
 cargo build --release --locked -j 2
-python3 scripts/agent_gateway_e2e.py --binary target/release/rgnix
+python3 scripts/agent_gateway_e2e.py target/release/rgnix
 ```
 
-`check.sh` 集中覆盖 HTTP/HTTPS、HTTP/2、WebSocket/SSE、流式 body、客户端取消、断连与无重放、配置恢复、日志/OTLP、访问策略、迁移和本地限流。`scripts/agent_gateway_e2e.py` 额外运行 50 项 Agent 原生网关实时端到端检查，覆盖全流量自动染色、伪造头/baggage 剥离、声明式 `params.json` 优先于 `route.rgl`、`MirrorGuard` 限速/并发/请求头白名单、防循环镜像、`enabled: false` 与 `expires_at` 旁路、`rgnix rgl` CLI 及 `rgnix mcp` JSON-RPC 帧交互。其结果不能替代真实 Kubernetes watch、RBAC、准入及多副本验证。
+`check.sh` 集中覆盖 HTTP/HTTPS、HTTP/2、WebSocket/SSE、流式 body、客户端取消、断连与无重放、配置恢复、日志/OTLP、访问策略、迁移和本地限流。`scripts/agent_gateway_e2e.py` 还验证版本染色、伪造头剥离、声明式规则优先级、镜像策略、停止开关、CLI 和 MCP 行为。
+
+该套件使用真实网关和 HTTP 后端，通过模拟 Kubernetes API 加载配置。测试抓取主流量、灰度与镜像的[实验指标](metrics.md#experiment-metrics)，区分 HTTP 500 与超时，检查请求体字节数、耗时直方图、在途数、镜像丢弃、预热切换和仅允许一个实验时的 ID 轮换。真实集群中的 watch、RBAC、准入与多副本行为仍需单独验证。
 
 响应交付总期限另有真实 socket 回归，覆盖 TCP/TLS 最终 flush 阻塞、QUIC 发送容量不足、request/backendRequest 的较早期限及显式关闭；同时检查 HTTP/1/2/3 完整 504 与兄弟流隔离、错误响应交付预算、HTTP/3 提示首部和 CONNECT/WebSocket 发送取消，要求恢复流控后不能继续发送过期隧道数据。夹具通过公开 API 给文件路由附加 Gateway 策略，运行正式数据面，不替代 Kubernetes watch 验收：
 

@@ -20,25 +20,25 @@ Since v0.5.0, connection tasks stay on their assigned workers, while HTTP/2 stre
 
 Standalone mode supports `--shutdown-grace-seconds` (0..3600) and `--shutdown-timeout-seconds` (1..86400). With `--drain-file /path/to/marker`, an administrator can create the file to make `/readyz` return 503 while `/healthz` stays live and `rgnix_draining` becomes 1. Subsequent HTTP/1.1 responses carry `Connection: close`. The marker does not immediately interrupt established WebSockets. Removing it cannot cancel draining. Remove old markers before starting. On SIGTERM, HTTP/2 uses Hyper's GOAWAY and stream draining flow. Streams exceeding the total shutdown budget close.
 
-Helm disables `shutdown.enabled` by default. When enabled, `preStop` writes a drain marker in a dedicated `emptyDir` and waits `shutdown.preStopSeconds` (10 seconds by default). Kubernetes then sends SIGTERM. Default budgets are 5 seconds for process grace, 25 seconds for request draining and 60 seconds for Pod termination. Leave time to flush OTLP and local log queues when changing these values. Long-lived connections close when the drain budget expires.
+Helm disables `shutdown.enabled` by default. When enabled, `preStop` invokes the shell-free `rgnix drain-wait --file <path> --sleep <seconds>` subcommand to touch the drain marker in a dedicated `emptyDir` (configurable via `shutdown.drainFile` or `GatewayProxyConfig.spec.shutdown.drainFile`, compatible with distroless images without `/bin/sh`) and wait `shutdown.preStopSeconds` (10 seconds by default). Kubernetes then sends SIGTERM. Default budgets are 5 seconds for process grace, 25 seconds for request draining and 60 seconds for Pod termination. Leave time to flush OTLP and local log queues when changing these values. Long-lived connections close when the drain budget expires.
 
 ## Container images
 
 The multi-stage `Dockerfile` uses Rust 1.100.1 and Debian 13 (Trixie, OpenSSL 3.5 LTS). The runtime user is non-root with UID/GID 10101. Rust dependencies use `--locked`. Build environments with enterprise TLS roots can use a BuildKit secret while keeping certificate verification enabled.
 
 ```sh
-docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.3.2 .
+docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.3.3 .
 ```
 
 A dual-architecture OCI image requires buildx and local or remote builders for the target architectures.
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t YOUR_REGISTRY/rgnix:2.3.2 \
-  --output type=oci,dest=rgnix-2.3.2.oci.tar .
+  -t YOUR_REGISTRY/rgnix:2.3.3 \
+  --output type=oci,dest=rgnix-2.3.3.oci.tar .
 ```
 
-For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.3.2` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
+For local single-architecture loading use `docker build` or buildx `--load`. Regular CI builds images on native amd64 and arm64 runners without pushing them. The Release workflow publishes the signed `ghcr.io/samuelsupe/rgnix:2.3.3` image and OCI chart after both architectures and Kubernetes Gateway checks pass. See [Release engineering](releases.md). Build caches are separate per architecture. The build explicitly recompiles the project crate to prevent source mtimes from causing reuse of stale binaries.
 
 Enable `reportReplicas: true` and use [replica publication status and the CLI wait command](publication.md) to confirm that all replicas adopted the target configuration.
 
@@ -50,7 +50,7 @@ Gateway API supports both a dedicated `rgnix gateway` command (Helm `mode=gatewa
 
 ```sh
 helm upgrade --install rgnix oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.3.2 --namespace rgnix-system --create-namespace \
+  --version 2.3.3 --namespace rgnix-system --create-namespace \
   --set shutdown.enabled=true
 kubectl -n rgnix-system rollout status deployment/rgnix
 ```
@@ -159,6 +159,26 @@ Since v0.5.0, the upstream idle pool budget is adjustable and defaults to 128 pe
 A small pool with many endpoints can frequently evict connections still in demand. Compare increases in `rgnix_upstream_connect_seconds_count{reused="false"}` and `reused="true"` to track connection creation and reuse. Tune with file descriptor and memory metrics.
 
 Set concurrency together with container memory, request body sizes and plugin complexity. This limit excludes idle TCP connections with incomplete headers and gives no production capacity guarantee.
+
+### Runtime environment tuning (v2.3.3+)
+
+Most data-plane limits scale automatically (for example, jemalloc creates one dedicated arena per data-plane worker up to `--threads` rather than a fixed arena cap, and upstream HTTP/1 & HTTP/2 header buffers automatically honor `proxy_buffers` when larger than the default cap). Override specific runtime knobs via environment variables when needed (read at startup):
+
+| Environment variable | Default | Range / Behavior |
+|---|---|---|
+| `RGNIX_JEMALLOC_ARENAS` / `RGNIX_JEMALLOC_DECAY_MS` | `auto` (`--threads`) / `1000` ms | Dedicated jemalloc worker arena count (`0` = auto, `1..256`; ignored if `_RJEM_MALLOC_CONF`/`MALLOC_CONF` is set) and dirty/muzzy decay time (`-1..600000` ms) |
+| `RGNIX_MAX_HEADER_BUFFER_BYTES` / `RGNIX_UPSTREAM_MAX_HEADER_BUFFER_BYTES` | `65536` (64 KiB) | Downstream and upstream HTTP/1, HTTP/2 & HTTP/3 header buffer ceiling (`8192..4194304`); upstream paths take `max(env, proxy_buffers)` |
+| `RGNIX_UPSTREAM_IDLE_SHRINK_BYTES` / `RGNIX_UPSTREAM_SWEEP_SHRINK_BYTES` | `32768` / `16384` | Inline upstream keep-alive buffer shrink thresholds on idle return and periodic sweep (`8192..4194304`) |
+| `RGNIX_PLAIN_STATIC_CACHE_MAX_BYTES` / `RGNIX_PLAIN_WORKER_CACHE_LIMIT` / `RGNIX_PLAIN_CACHE_TOUCH_INTERVAL_MS` | `131072` / `4096` / `5000` ms | Plain fast-path static entry size cap (`0..16777216`, `0` disables), per-worker cache entries (`64..1048576`), and cache access-time touch throttle (`100..60000` ms) |
+| `RGNIX_WAF_DURATION_SAMPLE_RATE` / `RGNIX_WORKER_EVENT_INTERVAL` | `64` / `64` | Fast-path WAF duration sampling cadence (`1..1024`) and Tokio worker event interval (`1..1024`) |
+| `RGNIX_COARSE_CLOCK_TICK_MS` / `RGNIX_COARSE_CLOCK_SYNC_MS` | `2` ms / `32` ms | Coarse monotonic/UTC clock tick (`1..100` ms) and wall-clock resync interval (`tick..1000` ms) |
+| `RGNIX_PROXY_PROTOCOL_TIMEOUT_MS` / `RGNIX_AUTH_REQUEST_TIMEOUT_SECS` | `2000` ms / `30` s | PROXY protocol header timeout (`100..30000` ms) and external `auth_request` HTTP timeout (`1..300` s) |
+| `RGNIX_H2_KEEPALIVE_INTERVAL_SECS` / `RGNIX_H2_KEEPALIVE_TIMEOUT_SECS` | `30` s / `15` s | HTTP/2 PING keep-alive interval (`0..600` s, `0` disables) and timeout (`1..300` s) |
+| `RGNIX_L4_IDLE_TIMEOUT_SECS` / `RGNIX_L4_CONNECT_TIMEOUT_SECS` / `RGNIX_L4_SNI_TIMEOUT_SECS` | `300` s / `10` s / `5` s | L4 `TCPRoute`/`TLSRoute` relay idle (`5..86400` s), upstream connect (`1..300` s), and SNI peek (`1..60` s) timeouts |
+| `RGNIX_MAX_CONCURRENT_HEALTH_PROBES` / `RGNIX_MAX_CONCURRENT_DNS_LOOKUPS` | `32` / `16` | Background active health-probe (`1..512`) and DNS refresh (`1..256`) concurrency caps |
+| `RGNIX_K8S_CLUSTER_DOMAIN` / `KUBERNETES_CLUSTER_DOMAIN` | `cluster.local` | Custom Kubernetes cluster DNS suffix recognized for Service DNS and `ReferenceGrant` checks |
+
+See [Post-quantum TLS](tls-pqc.md) for `RGNIX_TLS_*` backend, session resumption, buffer release and kTLS variables, and [Prometheus metrics](metrics.md#experiment-metrics) for `RGNIX_EXPERIMENT_METRICS*` variables.
 
 ## Administration and metrics
 
