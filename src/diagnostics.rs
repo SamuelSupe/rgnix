@@ -1,4 +1,4 @@
-pub(crate) mod auth;
+pub mod auth;
 mod outbound;
 pub mod preflight;
 mod simulation;
@@ -184,8 +184,8 @@ impl Handler for Admin {
                 }
                 crate::controls::AuthOutcome::Authenticated(_)
                     if self
-                        .audit
-                        .record(actor, &audit_operation, version, "attempt")
+                        .record_audit(actor, &audit_operation, version, "attempt", true)
+                        .await
                         .is_err() =>
                 {
                     (
@@ -218,12 +218,18 @@ impl Handler for Admin {
                     (code, serde_json::to_vec(&val).unwrap_or_default())
                 }
             };
-            if let Err(e) = self.audit.record(
-                actor,
-                &audit_operation,
-                self.shared.snapshot.load().version,
-                &st.to_string(),
-            ) {
+            let durable_result =
+                matches!(auth_outcome, crate::controls::AuthOutcome::Authenticated(_));
+            if let Err(e) = self
+                .record_audit(
+                    actor,
+                    &audit_operation,
+                    self.shared.snapshot.load().version,
+                    &st.to_string(),
+                    durable_result,
+                )
+                .await
+            {
                 log::error!("admin audit: {e}");
             }
             let max_resp = admin_max_response_bytes();
@@ -247,6 +253,24 @@ impl Handler for Admin {
     }
 }
 impl Admin {
+    async fn record_audit(
+        &self,
+        actor: &str,
+        operation: &str,
+        version: u64,
+        result: &str,
+        sync: bool,
+    ) -> Result<()> {
+        let audit = self.audit.clone();
+        let actor = actor.to_owned();
+        let operation = operation.to_owned();
+        let result = result.to_owned();
+        tokio::task::spawn_blocking(move || {
+            audit.record_with_sync(&actor, &operation, version, &result, sync)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("audit task join error: {e}"))?
+    }
     async fn handle(
         &self,
         session: &mut ServerSession,
@@ -277,13 +301,14 @@ impl Admin {
                 command.owner, command.revision, command.operation
             );
             if self
-                .audit
-                .record(
+                .record_audit(
                     &principal.name,
                     &operation,
                     self.shared.snapshot.load().version,
                     "attempt",
+                    true,
                 )
+                .await
                 .is_err()
             {
                 return (503, json!({"error":"audit output unavailable"}));
@@ -591,18 +616,6 @@ pub(crate) fn config_payload(
 ) -> Value {
     let mut value = describe(snapshot);
     let active_controls = shared.controls.active.load();
-    value["controls_sha256"] = json!(active_controls.digest);
-    value["controls"] = shared.controls.diagnostic();
-    let (tenancy_profile, trust_model) = match active_controls.tenant_policy.as_ref() {
-        Some(p) => (
-            if p.is_strict() { "strict" } else { "shared" },
-            p.trust_model(),
-        ),
-        None => ("shared", "shared-process-trusted-teams"),
-    };
-    value["tenancy_profile"] = json!(tenancy_profile);
-    value["trust_model"] = json!(trust_model);
-    value["freshness"] = shared.telemetry.controller.freshness_diagnostic();
     let has_gossip_route = snapshot.hosts.iter().flat_map(|h| &h.routes).any(|r| {
         r.settings
             .traffic
@@ -629,13 +642,27 @@ pub(crate) fn config_payload(
     } else {
         "gossip"
     });
-    value["gossip"] = json!({
-        "enabled": shared.taint_gossip.enabled,
-        "configured_peers": configured_peers,
-        "healthy_peers": healthy_peers,
-        "last_rx_timestamp_seconds": shared.taint_gossip.peers.last_rx_unix(),
-        "degraded": gossip_degraded,
-    });
+    if principal.global() {
+        value["controls_sha256"] = json!(active_controls.digest);
+        value["controls"] = shared.controls.diagnostic();
+        let (tenancy_profile, trust_model) = match active_controls.tenant_policy.as_ref() {
+            Some(p) => (
+                if p.is_strict() { "strict" } else { "shared" },
+                p.trust_model(),
+            ),
+            None => ("shared", "shared-process-trusted-teams"),
+        };
+        value["tenancy_profile"] = json!(tenancy_profile);
+        value["trust_model"] = json!(trust_model);
+        value["freshness"] = shared.telemetry.controller.freshness_diagnostic();
+        value["gossip"] = json!({
+            "enabled": shared.taint_gossip.enabled,
+            "configured_peers": configured_peers,
+            "healthy_peers": healthy_peers,
+            "last_rx_timestamp_seconds": shared.taint_gossip.peers.last_rx_unix(),
+            "degraded": gossip_degraded,
+        });
+    }
     value["principal"] =
         json!({"name":principal.name,"role":principal.role,"namespaces":principal.namespaces});
     let gates: std::collections::BTreeSet<_> = snapshot

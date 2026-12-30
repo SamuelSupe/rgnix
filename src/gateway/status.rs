@@ -118,6 +118,10 @@ fn clear_obsolete_fields(kind: &str, status: &mut Value, previous: &Value) {
             "readyReplicas",
             "mode",
             "taintScope",
+            "accessBaselineEnforced",
+            "activeExceptions",
+            "expiredExceptions",
+            "mirrorBaselineEnforced",
         ],
         _ => return,
     };

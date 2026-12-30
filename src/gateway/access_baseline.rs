@@ -384,17 +384,17 @@ impl CompiledAccessBaseline {
     /// invariants on a route. Fails closed with `PolicyLocked:` on any unauthorized weakening.
     pub fn enforce_route(
         &self,
-        ns: &str,
-        kind: &str,
-        name: &str,
+        route: (&str, &str, &str),
         settings: &mut Settings,
         weights: &[(Option<String>, u32)],
+        mirror_backends: &[Option<String>],
         backends: &BTreeMap<String, Arc<crate::backend::Backend>>,
     ) -> Result<()> {
         self.enforce_route_at(
-            (ns, kind, name),
+            route,
             settings,
             weights,
+            mirror_backends,
             backends,
             now_unix_secs(),
         )
@@ -405,6 +405,7 @@ impl CompiledAccessBaseline {
         (ns, kind, name): (&str, &str, &str),
         settings: &mut Settings,
         weights: &[(Option<String>, u32)],
+        mirror_backends: &[Option<String>],
         backends: &BTreeMap<String, Arc<crate::backend::Backend>>,
         now: i64,
     ) -> Result<()> {
@@ -414,33 +415,51 @@ impl CompiledAccessBaseline {
         let allow_no_mtls = exc.is_some_and(|e| e.allow_without_mtls);
         let allow_no_pqc = exc.is_some_and(|e| e.allow_without_pqc);
 
-        // 1. Inherit platform default authenticators when route omits them (unless explicitly exempt).
+        // 1. Prevent tenant routes from replacing platform-mandated default authenticators with
+        //    untrusted keys/services, then inherit platform defaults when the route omits them.
         if !allow_unauth {
-            if settings.security.jwt.is_none()
-                && let Some(def_jwt) = &self.default_jwt
-            {
-                settings.security.jwt = Some(def_jwt.clone());
+            if let Some(def_jwt) = &self.default_jwt {
+                if let Some(route_jwt) = &settings.security.jwt {
+                    ensure!(
+                        route_jwt.spec.source == def_jwt.spec.source,
+                        "PolicyLocked: route {kind} {ns}/{name} cannot override platform accessBaseline.defaultJwt key source ({:?})",
+                        route_jwt.spec.source
+                    );
+                } else {
+                    settings.security.jwt = Some(def_jwt.clone());
+                }
             }
-            if settings.security.external.is_none()
-                && let Some(def_ext) = &self.default_external
-            {
-                settings.security.external = Some(def_ext.clone());
+            if let Some(def_ext) = &self.default_external {
+                if let Some(route_ext) = &settings.security.external {
+                    ensure!(
+                        route_ext.url == def_ext.url,
+                        "PolicyLocked: route {kind} {ns}/{name} cannot override platform accessBaseline.defaultExternalAuth service"
+                    );
+                } else {
+                    settings.security.external = Some(def_ext.clone());
+                }
             }
         }
 
-        // 2. Enforce trusted JWT issuer allowlist whenever a JWT authenticator is active.
-        if !self.spec.trusted_jwt_issuers.is_empty()
-            && let Some(jwt) = &settings.security.jwt
-            && !self
-                .spec
-                .trusted_jwt_issuers
-                .iter()
-                .any(|iss| iss == &jwt.spec.issuer)
-        {
-            bail!(
-                "PolicyLocked: route {kind} {ns}/{name} JWT issuer {:?} is not in platform trustedJwtIssuers",
-                jwt.spec.issuer
-            );
+        // 2. Enforce trusted JWT issuer allowlist whenever a JWT authenticator is active
+        //    (falling back to [defaultJwt.issuer] when trustedJwtIssuers is omitted).
+        if let Some(jwt) = &settings.security.jwt {
+            if !self.spec.trusted_jwt_issuers.is_empty() {
+                ensure!(
+                    self.spec
+                        .trusted_jwt_issuers
+                        .iter()
+                        .any(|iss| iss == &jwt.spec.issuer),
+                    "PolicyLocked: route {kind} {ns}/{name} JWT issuer {:?} is not in platform trustedJwtIssuers",
+                    jwt.spec.issuer
+                );
+            } else if let Some(def_jwt) = &self.spec.default_jwt {
+                ensure!(
+                    jwt.spec.issuer == def_jwt.issuer,
+                    "PolicyLocked: route {kind} {ns}/{name} JWT issuer {:?} does not match platform accessBaseline.defaultJwt.issuer",
+                    jwt.spec.issuer
+                );
+            }
         }
 
         // 3. Enforce minimum authentication requirement.
@@ -462,15 +481,17 @@ impl CompiledAccessBaseline {
             }
         }
 
-        // 4. Enforce upstream TLS, mTLS, and PQC requirements across all resolved rule backends.
+        // 4. Enforce upstream TLS, mTLS, and PQC requirements across all resolved primary and
+        //    shadow mirror rule backends.
         let need_tls = (self.spec.require_upstream_tls && !allow_plain)
             || (self.spec.require_upstream_mtls && !allow_no_mtls)
             || (self.spec.require_upstream_pqc && !allow_no_pqc);
         if need_tls {
-            for (be_key_opt, _) in weights {
-                let Some(be_key) = be_key_opt.as_deref() else {
-                    continue;
-                };
+            for be_key in weights
+                .iter()
+                .filter_map(|(k, _)| k.as_deref())
+                .chain(mirror_backends.iter().filter_map(|k| k.as_deref()))
+            {
                 let Some(be) = backends.get(be_key) else {
                     continue;
                 };

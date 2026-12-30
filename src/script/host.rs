@@ -1,9 +1,8 @@
 //! Host state, rgnix_v1 host-call dispatcher, zero-alloc header overlays, and URI/header validators.
 
 use super::{
-    Decision, FORBIDDEN_TRANSPORT_HEADERS, HOST_LIMIT, HeaderOp, MEMORY_LIMIT, PluginAbi,
-    PluginConfig, ReplySpec, RequestData, RequestHeaders, RequestOutcome, cohort_bucket_u32, fast,
-    headers, json,
+    Decision, FORBIDDEN_TRANSPORT_HEADERS, HOST_LIMIT, HeaderOp, PluginAbi, PluginConfig,
+    ReplySpec, RequestData, RequestHeaders, RequestOutcome, cohort_bucket_u32, fast, headers, json,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -447,7 +446,7 @@ impl Host {
             strings: Vec::new(),
             allocated: 0,
             limits: StoreLimitsBuilder::new()
-                .memory_size(MEMORY_LIMIT)
+                .memory_size(super::engine::wasm_memory_limit_bytes())
                 .memories(1)
                 .tables(if abi == PluginAbi::V2 { 1 } else { 0 })
                 .table_elements(4096)

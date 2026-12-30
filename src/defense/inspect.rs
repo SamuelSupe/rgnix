@@ -25,11 +25,17 @@ fn classify_body_slow(c: &CompiledDefense, ct: &[u8]) -> BodyKind {
     if c.skip_ct_lower.iter().any(|p| sw(p.as_bytes())) {
         return BodyKind::Skip;
     }
-    if sw(b"application/json") || ct.windows(5).any(|w| w.eq_ignore_ascii_case(b"+json")) {
+    // Classify strictly on the media-type essence before `;` so parameters such as
+    // `multipart/form-data; boundary=abc+json` or `application/x-www-form-urlencoded; x=+json`
+    // can never be misrouted into JSON parsing.
+    let essence = ct.split(|&b| b == b';').next().unwrap_or(ct).trim_ascii();
+    if essence.eq_ignore_ascii_case(b"application/json")
+        || (essence.len() > 5 && essence[essence.len() - 5..].eq_ignore_ascii_case(b"+json"))
+    {
         BodyKind::Json
-    } else if sw(b"application/x-www-form-urlencoded") {
+    } else if essence.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         BodyKind::Form
-    } else if sw(b"multipart/form-data") {
+    } else if essence.eq_ignore_ascii_case(b"multipart/form-data") {
         BodyKind::Multipart
     } else {
         BodyKind::Raw
@@ -832,19 +838,118 @@ fn json_exceeds_depth(bytes: &[u8]) -> bool {
     false
 }
 
-fn extract_multipart_boundary(ct: &str) -> Option<&str> {
+/// Decodes JSON `\uXXXX` (including UTF-16 surrogate pairs) and basic string escapes in a
+/// bounded raw JSON buffer so deeply nested (>16) or field-overflowed (>128) JSON payloads
+/// cannot smuggle escaped attack signatures past raw fallback inspection.
+fn decode_json_raw_escapes(src: &str) -> Cow<'_, str> {
+    if !src.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(src);
+    }
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(bytes.len().min(crate::body::MAX_INSPECT_BYTES));
+    let mut i = 0usize;
+    let parse_hex4 = |s: &[u8]| -> Option<u16> {
+        if s.len() < 4 {
+            return None;
+        }
+        let mut val = 0u16;
+        for &b in &s[..4] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return None,
+            };
+            val = (val << 4) | d;
+        }
+        Some(val)
+    };
+    while i < bytes.len() && out.len() < crate::body::MAX_INSPECT_BYTES {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'u' => {
+                    if let Some(code) = parse_hex4(&bytes[i + 2..]) {
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && i + 12 <= bytes.len()
+                            && bytes[i + 6] == b'\\'
+                            && bytes[i + 7] == b'u'
+                            && let Some(low) = parse_hex4(&bytes[i + 8..])
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                                i += 12;
+                                continue;
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(u32::from(code)) {
+                            out.push(ch);
+                            i += 6;
+                            continue;
+                        }
+                    }
+                    out.push('\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn extract_multipart_boundary(ct: &str) -> (Option<&str>, bool) {
+    let mut found: Option<&str> = None;
+    let mut duplicate = false;
     for seg in waf::split_header_params(ct).into_iter().skip(1) {
         let Some((k, v)) = seg.trim().split_once('=') else {
             continue;
         };
         if k.trim().eq_ignore_ascii_case("boundary") {
             let v = v.trim().trim_matches('"');
-            if !v.is_empty() && v.len() <= 128 {
-                return Some(v);
+            if found.is_some() {
+                duplicate = true;
+            } else if !v.is_empty() && v.len() <= 128 {
+                found = Some(v);
+            } else {
+                duplicate = true;
             }
         }
     }
-    None
+    (found, duplicate)
 }
 
 fn parse_cd_meta(cd_line: &str) -> (String, bool) {
@@ -857,7 +962,9 @@ fn parse_cd_meta(cd_line: &str) -> (String, bool) {
         };
         let kl = k.trim();
         if kl.eq_ignore_ascii_case("filename") || kl.eq_ignore_ascii_case("filename*") {
-            has_filename = true;
+            if !v.trim().trim_matches('"').is_empty() {
+                has_filename = true;
+            }
         } else if kl.eq_ignore_ascii_case("name") && name.is_empty() {
             name = v.trim().trim_matches('"').to_owned();
         }
@@ -976,10 +1083,21 @@ fn inspect_multipart_body(
     }
     let lim = bytes.len().min(crate::body::MAX_INSPECT_BYTES);
     let text = String::from_utf8_lossy(&bytes[..lim]);
-    let delim = extract_multipart_boundary(ct_header).map(|b| format!("--{b}"));
+    let (boundary, duplicate_boundary) = extract_multipart_boundary(ct_header);
+    if duplicate_boundary {
+        st.emit_proto_anomaly(
+            FieldKind::BodyRaw,
+            "body:multipart",
+            10,
+            "duplicate or ambiguous multipart boundary parameter",
+        );
+    }
+    let unsafe_boundary = duplicate_boundary || boundary.is_none();
+    let delim = boundary.map(|b| format!("--{b}"));
     struct MultipartAcc<'a> {
         chk_rce: bool,
         custom_upload_exts: Option<&'a [String]>,
+        unsafe_boundary: bool,
         cd_headers: Vec<String>,
         ct_headers: Vec<String>,
         other_header_count: usize,
@@ -1053,7 +1171,7 @@ fn inspect_multipart_body(
             // Only skip body inspection on unambiguous file-upload parts (`filename=...`);
             // non-file form fields are ALWAYS inspected even with a spoofed binary Content-Type,
             // and duplicate Content-Disposition headers on one part fail safe (do not skip).
-            if cd_count > 1 {
+            if cd_count > 1 || self.unsafe_boundary {
                 self.overflowed = true;
                 self.part_is_file = false;
             } else {
@@ -1137,6 +1255,7 @@ fn inspect_multipart_body(
     let mut acc = MultipartAcc {
         chk_rce: c.enabled_rulesets.has_bit(1 << 3),
         custom_upload_exts: c.dangerous_upload_exts.as_deref(),
+        unsafe_boundary,
         cd_headers: Vec::new(),
         ct_headers: Vec::new(),
         other_header_count: 0,
@@ -1147,7 +1266,7 @@ fn inspect_multipart_body(
         part_name: String::new(),
         part_is_file: false,
         inspected_items: 0,
-        overflowed: false,
+        overflowed: duplicate_boundary,
     };
 
     let is_cd_header = |line: &str| {
@@ -1407,14 +1526,39 @@ pub(crate) fn evaluate_slow_waf(
                         cookie_overflow = true;
                         break;
                     }
-                    if let Some((ck, cv)) = part.trim().split_once('=')
-                        && !cv.trim().is_empty()
-                    {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some((ck, cv)) = trimmed.split_once('=') {
+                        let ckt = ck.trim();
+                        let cvt = cv.trim();
+                        if !ckt.is_empty() {
+                            st.inspect_parts(
+                                FieldKind::Cookie,
+                                "cookie_name:",
+                                ckt,
+                                ckt,
+                                CleanMode::Plain,
+                                false,
+                            );
+                        }
+                        if !cvt.is_empty() {
+                            st.inspect_parts(
+                                FieldKind::Cookie,
+                                "cookie:",
+                                ckt,
+                                cvt,
+                                CleanMode::Plain,
+                                false,
+                            );
+                        }
+                    } else {
                         st.inspect_parts(
                             FieldKind::Cookie,
                             "cookie:",
-                            ck.trim(),
-                            cv.trim(),
+                            "",
+                            trimmed,
                             CleanMode::Plain,
                             false,
                         );
@@ -1470,7 +1614,7 @@ pub(crate) fn evaluate_slow_waf(
                     st.emit_proto_anomaly(
                         FieldKind::BodyRaw,
                         "body:content-encoding",
-                        6,
+                        20,
                         "stacked content-encoding is disallowed for body inspection",
                     );
                     None
@@ -1480,7 +1624,7 @@ pub(crate) fn evaluate_slow_waf(
                         "unsupported content-encoding: {}",
                         unsupported_enc.as_deref().unwrap_or("unknown")
                     );
-                    st.emit_proto_anomaly(FieldKind::BodyRaw, "body:content-encoding", 6, &msg);
+                    st.emit_proto_anomaly(FieldKind::BodyRaw, "body:content-encoding", 20, &msg);
                     None
                 }
                 RequestEncoding::Gzip | RequestEncoding::Deflate | RequestEncoding::Brotli => {
@@ -1490,7 +1634,7 @@ pub(crate) fn evaluate_slow_waf(
                             st.emit_proto_anomaly(
                                 FieldKind::BodyRaw,
                                 "body:content-encoding",
-                                10,
+                                20,
                                 "compressed request body exceeded decompression ratio limit",
                             );
                             (!buf.is_empty()).then_some(buf)
@@ -1499,7 +1643,7 @@ pub(crate) fn evaluate_slow_waf(
                             st.emit_proto_anomaly(
                                 FieldKind::BodyRaw,
                                 "body:content-encoding",
-                                6,
+                                20,
                                 "malformed compressed request body",
                             );
                             (!buf.is_empty()).then_some(buf)
@@ -1535,10 +1679,11 @@ pub(crate) fn evaluate_slow_waf(
                             if !parsed_ok || deep || field_overflow {
                                 let cap = inspect_bytes.len().min(crate::body::MAX_INSPECT_BYTES);
                                 let txt = String::from_utf8_lossy(&inspect_bytes[..cap]);
+                                let decoded_txt = decode_json_raw_escapes(&txt);
                                 st.inspect_raw_windowed(
                                     FieldKind::BodyRaw,
                                     "body",
-                                    &txt,
+                                    &decoded_txt,
                                     !has_c && !parsed_ok,
                                 );
                             }

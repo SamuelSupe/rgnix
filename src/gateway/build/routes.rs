@@ -54,6 +54,7 @@ pub(super) struct RouteBuildOutputs {
     pub policy_observations: PolicyObservations,
     pub next_routes: TypedEntries<RouteSpec>,
     pub counts: Counts,
+    pub domain_owners: BTreeMap<String, String>,
 }
 fn eff_hosts(
     c: &RouteBuildContext<'_>,
@@ -199,7 +200,7 @@ pub(super) fn process_routes(
     if let Some(mp) = ctx.security_policies.gateway_mirror_baseline() {
         mirror_policies.push(mp);
     }
-    let emp_own = BTreeMap::<String, String>::new();
+    let mut domain_owners = BTreeMap::<String, String>::new();
     let (mut counts, mut domains, mut live_scripts) = (
         Counts::new(),
         BTreeMap::<usize, BTreeSet<(&'static str, String, String)>>::new(),
@@ -247,14 +248,17 @@ pub(super) fn process_routes(
         let owner = format!("{ns}/{rname}");
         let ts_ord = canonical_timestamp_order(object.creation_timestamp());
         let (mut stale, mut rej_spec, mut evict) = (false, None, false);
-        let check_dom = |s: &RouteSpec| -> Result<()> {
-            if let Some(g) = grants {
+        let mut claimed_hosts: Option<BTreeSet<String>> = None;
+        let check_dom = |s: &RouteSpec| -> Result<Option<BTreeSet<String>>> {
+            if tenants.is_some() {
                 let hs = eff_hosts(ctx, &parents, &ns, kind, s);
                 if !hs.is_empty() {
-                    crate::tenancy::domains::check_gateway(&ns, &hs, Some(g), &emp_own)?;
+                    let emp = BTreeMap::new();
+                    let names = crate::tenancy::domains::check_gateway(&ns, &hs, grants, &emp)?;
+                    return Ok(Some(names));
                 }
             }
-            Ok(())
+            Ok(None)
         };
         let prepared: Result<Plan> = (|| {
             ensure!(
@@ -283,7 +287,7 @@ pub(super) fn process_routes(
                 spec.hostnames.iter().all(|h| routes::valid_hostname(h)),
                 "invalid route hostname"
             );
-            check_dom(&spec)?;
+            claimed_hosts = check_dom(&spec)?;
             let ps_spec = ctx.route_policies.script_spec(&ns, kind, &rname);
             let auth_an = |k: &String| {
                 matches!(
@@ -341,9 +345,14 @@ pub(super) fn process_routes(
                 }
             };
             stale = retained;
-            if retained && let Err(e) = check_dom(&spec) {
-                evict = true;
-                return Err(e);
+            if retained {
+                match check_dom(&spec) {
+                    Ok(names) => claimed_hosts = names,
+                    Err(e) => {
+                        evict = true;
+                        return Err(e);
+                    }
+                }
             }
             ensure!(
                 within_quota(quota, &counts, &ns, &spec, ctx.active.len()),
@@ -379,7 +388,7 @@ pub(super) fn process_routes(
                 (ctx.dependencies, ctx.backend_index),
                 ctx.options,
             )?;
-            if let Some(ext) = &settings.traffic.external_rate {
+            if let Some(ext) = &mut settings.traffic.external_rate {
                 if tenants.is_some() {
                     ext.validate_kubernetes_namespace(&ns)?;
                 } else {
@@ -400,6 +409,12 @@ pub(super) fn process_routes(
                         }
                     })?;
                 }
+                ext.validate_kubernetes_services(|tns, svc| {
+                    ctx.backend_index.service(tns, svc).is_some_and(|s| {
+                        s.spec.as_ref().and_then(|sp| sp.type_.as_deref()) == Some("ExternalName")
+                    })
+                })?;
+                ext.normalize_kubernetes_endpoints()?;
             }
             crate::ingress::policy::bind_controller_storage(
                 &mut settings,
@@ -813,11 +828,10 @@ pub(super) fn process_routes(
                             && !bad_sec
                             && let Some(ab) = ctx.security_policies.gateway_access_baseline()
                             && let Err(e) = ab.enforce_route(
-                                &ns,
-                                kind,
-                                &rname,
+                                (&ns, kind, &rname),
                                 &mut rule_settings,
                                 &wts,
+                                &mirs,
                                 &snapshot.backends,
                             )
                         {
@@ -960,6 +974,13 @@ pub(super) fn process_routes(
                 .push(json!({"parentRef": parent, "controllerName": CONTROLLER, "conditions": cs}));
         }
         if pol_prog
+            && tenants.is_some()
+            && grants.is_none()
+            && let Some(claimed) = claimed_hosts
+        {
+            crate::tenancy::domains::commit_gateway(&ns, claimed, &mut domain_owners);
+        }
+        if pol_prog
             && !any_fail
             && !stale
             && let Ok((_, _, script, (settings, _, _, pcfg), _)) = &prepared
@@ -995,6 +1016,11 @@ pub(super) fn process_routes(
             counts
         } else {
             Counts::new()
+        },
+        domain_owners: if tenants.is_some() {
+            domain_owners
+        } else {
+            BTreeMap::new()
         },
     }
 }

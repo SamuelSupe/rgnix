@@ -365,13 +365,17 @@ pub fn compute_listener_bindings_with_options(
         pick(0, 80, 0),
         http_container_port
             .filter(|&p| p > 0 && p != admin)
-            .unwrap_or_else(|| sel(admin == 8080, 8081, 8080)),
+            .unwrap_or_else(|| (8080..=u16::MAX).find(|&p| p != admin).unwrap_or(8080)),
     );
     let (sp, sc) = (
         pick(1, 443, hp),
         https_container_port
             .filter(|&p| p > 0 && p != admin && p != hc)
-            .unwrap_or_else(|| sel(admin == 8443 || hc == 8443, 8444, 8443)),
+            .unwrap_or_else(|| {
+                (8443..=u16::MAX)
+                    .find(|&p| p != admin && p != hc)
+                    .unwrap_or(8443)
+            }),
     );
     bp.is_empty().then(|| bp.push((hp, 0)));
     let (mut nx, mut ex, mut ports) = (
@@ -1067,6 +1071,7 @@ fn resolve_effective_gateway_config(
             pref.name
         ),
     };
+    gw_cfg.validate_gateway_override()?;
     let merged = match class_cfg {
         Some(base) => base.merge(gw_cfg),
         None => gw_cfg.clone(),
@@ -1480,13 +1485,41 @@ async fn reconcile_one(
         .await?;
     let sa = Api::<Service>::namespaced(c.clone(), ns);
     let svc = sa.patch(&res, &pp, &Patch::Apply(&desired.service)).await?;
+    let pa = Api::<PodDisruptionBudget>::namespaced(c.clone(), ns);
     if let Some(pdb_v) = &desired.pdb {
-        let pa = Api::<PodDisruptionBudget>::namespaced(c.clone(), ns);
         pa.patch(&res, &pp, &Patch::Apply(pdb_v)).await?;
+    } else if let Ok(Some(existing)) = pa.get_opt(&res).await
+        && existing
+            .labels()
+            .get("app.kubernetes.io/managed-by")
+            .map(String::as_str)
+            == Some(FM)
+    {
+        match pa.delete(&res, &DeleteParams::default()).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(err)) if err.code == 404 => {}
+            Err(e) => return Err(e.into()),
+        }
     }
+    let ha = Api::<HorizontalPodAutoscaler>::namespaced(c.clone(), ns);
+    let ext_hpa = cfg
+        .and_then(|c| c.autoscaling.as_ref())
+        .is_some_and(|a| a.external_managed);
     if let Some(hpa_v) = &desired.hpa {
-        let ha = Api::<HorizontalPodAutoscaler>::namespaced(c.clone(), ns);
         ha.patch(&res, &pp, &Patch::Apply(hpa_v)).await?;
+    } else if !ext_hpa
+        && let Ok(Some(existing)) = ha.get_opt(&res).await
+        && existing
+            .labels()
+            .get("app.kubernetes.io/managed-by")
+            .map(String::as_str)
+            == Some(FM)
+    {
+        match ha.delete(&res, &DeleteParams::default()).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(err)) if err.code == 404 => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     if let Some(p) = status_addresses_patch(gw, &svc) {
         let g = super::controller::resource("Gateway");
@@ -1504,12 +1537,18 @@ async fn serve_health_on(
     mut shutdown: ShutdownWatch,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             res = lis.accept() => if let Ok((mut s, _)) = res {
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(s);
+                    continue;
+                };
                 let health = health.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let mut buf = [0u8; 512];
                     let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
                         .await
@@ -1548,10 +1587,14 @@ async fn serve_health_on(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    let _ = s.write_all(header.as_bytes()).await;
-                    if !body.is_empty() {
-                        let _ = s.write_all(&body).await;
-                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        s.write_all(header.as_bytes()).await?;
+                        if !body.is_empty() {
+                            s.write_all(&body).await?;
+                        }
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await;
                 });
             }
         }
@@ -1870,9 +1913,15 @@ async fn run_coordinator(
                             gpc_map.remove(&k);
                             dirty = true;
                         }
-                        Event::InitApply(obj) | Event::Apply(obj) => {
+                        Event::InitApply(obj) => {
                             let k = (nsf(&obj).into(), obj.name_any());
                             gpc_ik.entry(scope).or_default().insert(k.clone());
+                            let parsed = ProxyConfigSpec::from_dynamic(&obj).map_err(|e| format!("{e:#}"));
+                            gpc_map.insert(k, parsed);
+                            dirty = true;
+                        }
+                        Event::Apply(obj) => {
+                            let k = (nsf(&obj).into(), obj.name_any());
                             let parsed = ProxyConfigSpec::from_dynamic(&obj).map_err(|e| format!("{e:#}"));
                             gpc_map.insert(k, parsed);
                             dirty = true;
@@ -1933,10 +1982,24 @@ async fn run_coordinator(
                             seen.remove(&k);
                             queue.remove(&k);
                         }
-                        Event::InitApply(gw) | Event::Apply(gw) => {
+                        Event::InitApply(gw) => {
                             let n = nsf(&gw).to_owned();
                             let (k, gw) = ((n, gw.name_any()), Arc::new(gw));
                             ik.entry(scope).or_default().insert(k.clone());
+                            gws.insert(k.clone(), gw.clone());
+                            if !cls.contains_key(gcn(&gw)) {
+                                seen.remove(&k);
+                                queue.remove(&k);
+                                continue;
+                            }
+                            let gk = (gw.uid().unwrap_or_default(), gw.metadata.generation.unwrap_or(0));
+                            if seen.get(&k) != Some(&gk) {
+                                queue.enqueue(k, Instant::now(), true);
+                            }
+                        }
+                        Event::Apply(gw) => {
+                            let n = nsf(&gw).to_owned();
+                            let (k, gw) = ((n, gw.name_any()), Arc::new(gw));
                             gws.insert(k.clone(), gw.clone());
                             if !cls.contains_key(gcn(&gw)) {
                                 seen.remove(&k);
@@ -3111,5 +3174,165 @@ mod tests {
                 .iter()
                 .any(|p| p["port"] == 443 && p["protocol"] == "UDP" && p["targetPort"] == 18443)
         );
+    }
+
+    #[test]
+    fn proxy_config_rejects_unsafe_workload_fields_and_gateway_overrides() {
+        // 1. Unsafe volumes, mounts, probes, env, podSecurityContext, and extraArgs are rejected.
+        for bad in [
+            ProxyConfigSpec {
+                volumes: vec![json!({"name": "host", "hostPath": {"path": "/etc"}})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                volumes: vec![json!({"name": "sec", "secret": {"secretName": "tls"}})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                volumes: vec![json!({"name": "drain", "emptyDir": {}})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                volumes: vec![
+                    json!({"name": "proj", "projected": {"sources": [{"secret": {"name": "x"}}]}}),
+                ],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                volume_mounts: vec![json!({"name": "drain", "mountPath": "/tmp/x"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                volume_mounts: vec![json!({"name": "ca", "mountPath": "/etc/rgnix/admin"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                probes: Some(json!({"livenessProbe": {"exec": {"command": ["/bin/sh"]}}})),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "POD_NAME", "value": "spoofed"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "LD_PRELOAD", "value": "/tmp/evil.so"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_RLS_ALLOW_CIDRS", "value": "0.0.0.0/0"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![
+                    json!({"name": "API_KEY", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}),
+                ],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                pod_security_context: Some(json!({"runAsNonRoot": false})),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                pod_security_context: Some(json!({"runAsUser": 0})),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                pod_security_context: Some(json!({"seccompProfile": {"type": "Unconfined"}})),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec!["--admin-token-file=/etc/passwd".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec!["--trusted-proxy=0.0.0.0/0".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected GatewayProxyConfig validation failure for {bad:?}"
+            );
+        }
+
+        // 2. Per-Gateway parametersRef override rejects privileged workload fields.
+        let gw: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "tenant-gw", "namespace": "team-a", "uid": "uid-ta" },
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "infrastructure": {
+                    "parametersRef": {
+                        "group": PROXY_CONFIG_GROUP,
+                        "kind": PROXY_CONFIG_KIND,
+                        "name": "gw-override"
+                    }
+                },
+                "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }]
+            }
+        }))
+        .unwrap();
+        for priv_ov in [
+            ProxyConfigSpec {
+                image: Some("evil.registry/backdoor:latest".into()),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                service_account_name: Some("cluster-admin-sa".into()),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_MAX_URI_BYTES", "value": "8192"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec!["--hyper-http3".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            priv_ov.validate().unwrap();
+            let gpc_map = BTreeMap::from([(("team-a".into(), "gw-override".into()), Ok(priv_ov))]);
+            assert!(
+                resolve_effective_gateway_config(&gw, None, &gpc_map).is_err(),
+                "per-Gateway parametersRef must reject privileged override"
+            );
+        }
+
+        // 3. Merge deduplicates env/volumes/volumeMounts by name.
+        let base = ProxyConfigSpec {
+            env: vec![json!({"name": "RGNIX_MAX_URI_BYTES", "value": "8192"})],
+            volumes: vec![json!({"name": "ca", "configMap": {"name": "ca-v1"}})],
+            volume_mounts: vec![json!({"name": "ca", "mountPath": "/etc/ssl/ca-v1"})],
+            ..Default::default()
+        };
+        let ov = ProxyConfigSpec {
+            env: vec![json!({"name": "RGNIX_MAX_URI_BYTES", "value": "16384"})],
+            volumes: vec![json!({"name": "ca", "configMap": {"name": "ca-v2"}})],
+            volume_mounts: vec![json!({"name": "ca", "mountPath": "/etc/ssl/ca-v2"})],
+            ..Default::default()
+        };
+        let merged = base.merge(&ov);
+        assert_eq!(merged.env.len(), 1);
+        assert_eq!(merged.env[0]["value"], "16384");
+        assert_eq!(merged.volumes.len(), 1);
+        assert_eq!(merged.volumes[0]["configMap"]["name"], "ca-v2");
+        assert_eq!(merged.volume_mounts.len(), 1);
+        assert_eq!(merged.volume_mounts[0]["mountPath"], "/etc/ssl/ca-v2");
+
+        // 4. Default HTTPS container port must not collide with admin=8443 and hc=8444.
+        let plan =
+            compute_listener_bindings_with_options(&gw, 8443, "0.0.0.0", Some(8444), None, None);
+        assert_ne!(plan.https_container_port, 8443);
+        assert_ne!(plan.https_container_port, plan.http_container_port);
     }
 }

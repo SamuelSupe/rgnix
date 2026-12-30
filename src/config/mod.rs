@@ -203,7 +203,7 @@ pub(super) fn read_asset_bytes(
 ) -> Result<Vec<u8>> {
     if let Some(map) = assets {
         if path.is_absolute() {
-            return crate::controls::read_bounded(path, 16 * 1024 * 1024);
+            return crate::controls::read_bounded(path, bundle::max_bundle_bytes());
         }
         let key = path
             .to_str()

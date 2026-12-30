@@ -207,6 +207,14 @@ impl External {
                 Ok(Ok(response)) => response,
                 _ => return Err(503),
             };
+            if let Some(lease) = &lease {
+                self.pool.as_ref().unwrap().record_result(
+                    lease.address,
+                    false,
+                    auth_max_fails(),
+                    auth_fail_timeout(),
+                );
+            }
             match response.status() {
                 http::StatusCode::UNAUTHORIZED => return Err(401),
                 http::StatusCode::FORBIDDEN => return Err(403),

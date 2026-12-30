@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.3.4.zh-CN.md"><img height="17" src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v2.3.4-86081b?style=flat-square&amp;labelColor=570312" alt="v2.3.4"></a>
+  <a href="docs/releases/v2.3.5.zh-CN.md"><img height="17" src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v2.3.5-86081b?style=flat-square&amp;labelColor=570312" alt="v2.3.5"></a>
   <a href="Cargo.toml"><img height="17" src="https://img.shields.io/badge/Rust-2024-86081b?style=flat-square&amp;labelColor=570312" alt="Rust 2024 版"></a>
   <a href="LICENSE"><img height="17" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-Apache_2.0-86081b?style=flat-square&amp;labelColor=570312" alt="Apache 2.0"></a>
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img height="17" src="https://img.shields.io/github/actions/workflow/status/SamuelSupe/rgnix/ci.yml?branch=main&amp;label=CI&amp;style=flat-square&amp;labelColor=570312&amp;color=86081b" alt="CI"></a>
@@ -36,9 +36,9 @@
 
 ## 3 分钟快速上手
 
-从 [v2.3.4 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v2.3.4) 下载 Linux amd64 或 arm64 安装包，按[安装指南](docs/install-binary.md)用 `SHA256SUMS` 校验并启动示例服务。
+从 [v2.3.5 正式版](https://github.com/SamuelSupe/rgnix/releases/tag/v2.3.5) 下载 Linux amd64 或 arm64 安装包，按[安装指南](docs/install-binary.md)用 `SHA256SUMS` 校验并启动示例服务。
 
-部署到 Kubernetes 时，使用签名镜像 `ghcr.io/samuelsupe/rgnix:2.3.4` 和 `2.3.4` 版 Helm Chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`。以下命令均在仓库根目录执行。
+部署到 Kubernetes 时，使用签名镜像 `ghcr.io/samuelsupe/rgnix:2.3.5` 和 `2.3.5` 版 Helm Chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix`。以下命令均在仓库根目录执行。
 
 ### 方式一：Kubernetes Gateway API（单 Gateway 或多 Gateway Operator）
 
@@ -51,7 +51,7 @@ kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_gatewayproxyconfigs.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.3.4 -n edge --create-namespace \
+  --version 2.3.5 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -233,7 +233,7 @@ VS Code 用户可直接安装 [`editors/vscode-rgl/`](editors/vscode-rgl/) 获�
 <summary><strong>网关、Operator 与独立代理</strong></summary>
 
 ```text
-rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.3.4 --service-type LoadBalancer
+rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.3.5 --service-type LoadBalancer
 rgnix gateway  --gateway ns/name --publish-service ns/svc [--gateway-extra-ports tls:8443=18443,tcp:5432=15432]
 rgnix ingress  --ingress-class rgnix --publish-service ns/svc [--cache-dir DIR]
 rgnix serve    -c nginx.conf [--admin 127.0.0.1:9090] [--threads 2]  # 管理端内置 Web 控制台 /ui
@@ -317,12 +317,12 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **TLS 与 Wasm 插件** | [混合后量子 TLS](docs/tls-pqc.md) · [插件交付与配置](https://samuelsupe.github.io/rgnix/zh/route-policy/#wasm-plugin-delivery) |
 | **性能对比** | [v2.3.1 与 NGINX 对比](docs/validation-rgnix-2.3.1-nginx-2026-12-28.zh-CN.md) · [v1.0.0 与 NGINX 对比报告](docs/validation-rgnix-1.0-nginx-2026-12-08.zh-CN.md) · [性能现状](docs/performance.zh-CN.md) · [生产验收](docs/production-readiness.md) |
 | **可选 Linux 扩展** | [RGL XDP 报文策略](docs/xdp.zh-CN.md) · [安全报告](SECURITY.md) · [参与开发](CONTRIBUTING.md) |
-| **版本发布** | [v2.3.4 发布说明](docs/releases/v2.3.4.zh-CN.md) · [升级至 2.0 指南](docs/upgrade-2.0.zh-CN.md) · [更新记录](CHANGELOG.md) |
+| **版本发布** | [v2.3.5 发布说明](docs/releases/v2.3.5.zh-CN.md) · [升级至 2.0 指南](docs/upgrade-2.0.zh-CN.md) · [更新记录](CHANGELOG.md) |
 
 <details>
 <summary><strong>历史版本说明</strong></summary>
 
-[v2.3.3](docs/releases/v2.3.3.zh-CN.md) · [v2.3.2](docs/releases/v2.3.2.zh-CN.md) · [v2.3.1](docs/releases/v2.3.1.zh-CN.md) · [v2.3.0](docs/releases/v2.3.0.zh-CN.md) · [v2.2.1](docs/releases/v2.2.1.zh-CN.md) · [v2.2.0](docs/releases/v2.2.0.zh-CN.md) · [v2.1.2](docs/releases/v2.1.2.zh-CN.md) · [v2.1.1](docs/releases/v2.1.1.zh-CN.md) · [v2.1.0](docs/releases/v2.1.0.zh-CN.md) · [v2.0.0](docs/releases/v2.0.0.zh-CN.md) · [v1.1.0](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0](docs/releases/v1.0.0.zh-CN.md)
+[v2.3.4](docs/releases/v2.3.4.zh-CN.md) · [v2.3.3](docs/releases/v2.3.3.zh-CN.md) · [v2.3.2](docs/releases/v2.3.2.zh-CN.md) · [v2.3.1](docs/releases/v2.3.1.zh-CN.md) · [v2.3.0](docs/releases/v2.3.0.zh-CN.md) · [v2.2.1](docs/releases/v2.2.1.zh-CN.md) · [v2.2.0](docs/releases/v2.2.0.zh-CN.md) · [v2.1.2](docs/releases/v2.1.2.zh-CN.md) · [v2.1.1](docs/releases/v2.1.1.zh-CN.md) · [v2.1.0](docs/releases/v2.1.0.zh-CN.md) · [v2.0.0](docs/releases/v2.0.0.zh-CN.md) · [v1.1.0](docs/releases/v1.1.0.zh-CN.md) · [v1.0.4](docs/releases/v1.0.4.zh-CN.md) · [v1.0.0](docs/releases/v1.0.0.zh-CN.md)
 
 </details>
 

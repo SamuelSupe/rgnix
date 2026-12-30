@@ -15,10 +15,13 @@ use tokio::{net::UdpSocket, sync::mpsc};
 
 pub const DEFAULT_GOSSIP_PORT: u16 = 9443;
 pub const GOSSIP_PACKET_LEN: usize = 96;
+pub const GOSSIP_EXT_PACKET_LEN: usize = 105;
 pub const GOSSIP_V1_PACKET_LEN: usize = 88;
 const GOSSIP_BODY_LEN: usize = 64;
+const GOSSIP_EXT_BODY_LEN: usize = 73;
 const GOSSIP_V1_BODY_LEN: usize = 56;
 const GOSSIP_MAGIC: [u8; 4] = *b"RGT2";
+const GOSSIP_EXT_MAGIC: [u8; 4] = *b"RGT3";
 const GOSSIP_V1_MAGIC: [u8; 4] = *b"RGT1";
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
 const MAX_REPLAY_ORIGINS: usize = 4096;
@@ -345,7 +348,10 @@ fn encode_event_payload(dst: &mut [u8; 36], event: GossipEvent) {
     dst[28..36].copy_from_slice(&disc.to_be_bytes());
 }
 
-fn decode_event_payload(src: &[u8; 36]) -> std::result::Result<GossipEvent, DecodeError> {
+fn decode_event_payload_ext(
+    src: &[u8; 36],
+    ext: Option<&[u8; 9]>,
+) -> std::result::Result<GossipEvent, DecodeError> {
     let scope = match src[1] {
         0 => TaintScope::Gateway,
         1 => TaintScope::Route,
@@ -363,9 +369,32 @@ fn decode_event_payload(src: &[u8; 36]) -> std::result::Result<GossipEvent, Deco
         4 => Some(IpKey::V4(u32::from_be_bytes(
             src[20..24].try_into().unwrap(),
         ))),
-        6 => Some(IpKey::V6Prefix64(u64::from_be_bytes(
-            src[20..28].try_into().unwrap(),
-        ))),
+        6 => {
+            let p64 = u64::from_be_bytes(src[20..28].try_into().unwrap());
+            let local_prefix = super::taint::taint_ipv6_prefix();
+            if local_prefix < 64 {
+                Some(IpKey::from_ip_with_v6_prefix(
+                    IpAddr::V6(std::net::Ipv6Addr::from(u128::from(p64) << 64)),
+                    local_prefix,
+                ))
+            } else {
+                Some(IpKey::V6Prefix64(p64))
+            }
+        }
+        7 => {
+            let ext = ext.ok_or(DecodeError::Malformed)?;
+            let hi = u64::from_be_bytes(src[20..28].try_into().unwrap());
+            let lo = u64::from_be_bytes(ext[0..8].try_into().unwrap());
+            let prefix = ext[8];
+            if !(48..=128).contains(&prefix) {
+                return Err(DecodeError::Malformed);
+            }
+            let addr = (u128::from(hi) << 64) | u128::from(lo);
+            Some(IpKey::from_ip_with_v6_prefix(
+                IpAddr::V6(std::net::Ipv6Addr::from(addr)),
+                prefix,
+            ))
+        }
         _ => return Err(DecodeError::Malformed),
     };
     let score = u32::from_be_bytes(src[4..8].try_into().unwrap());
@@ -392,6 +421,46 @@ fn decode_event_payload(src: &[u8; 36]) -> std::result::Result<GossipEvent, Deco
         }),
         4 => Ok(GossipEvent::ClearAll),
         _ => Err(DecodeError::Malformed),
+    }
+}
+
+/// Encodes an authenticated `RGT2` (96B) packet, or `RGT3` (105B) when carrying a non-`/64`
+/// masked IPv6 key (`IpKey::V6Masked`) so peers preserve full prefix/host fidelity.
+pub fn encode_wire_packet(
+    secret: &[u8; 32],
+    origin_id: u64,
+    seq: u64,
+    ts_unix: u64,
+    event: GossipEvent,
+) -> ([u8; GOSSIP_EXT_PACKET_LEN], usize) {
+    let v6_masked = match event {
+        GossipEvent::Record {
+            ip: IpKey::V6Masked(addr, prefix),
+            ..
+        }
+        | GossipEvent::ClearIp {
+            ip: IpKey::V6Masked(addr, prefix),
+            ..
+        } => Some((addr, prefix)),
+        _ => None,
+    };
+    let mut out = [0u8; GOSSIP_EXT_PACKET_LEN];
+    if let Some((addr, prefix)) = v6_masked {
+        out[0..4].copy_from_slice(&GOSSIP_EXT_MAGIC);
+        out[4..12].copy_from_slice(&ts_unix.to_be_bytes());
+        out[12..20].copy_from_slice(&origin_id.to_be_bytes());
+        out[20..28].copy_from_slice(&seq.to_be_bytes());
+        encode_event_payload((&mut out[28..64]).try_into().unwrap(), event);
+        out[28 + 3] = 7;
+        out[64..72].copy_from_slice(&(addr as u64).to_be_bytes());
+        out[72] = prefix.clamp(48, 128);
+        let mac = hmac_sha256(secret, &out[..GOSSIP_EXT_BODY_LEN]);
+        out[GOSSIP_EXT_BODY_LEN..GOSSIP_EXT_PACKET_LEN].copy_from_slice(&mac);
+        (out, GOSSIP_EXT_PACKET_LEN)
+    } else {
+        let pkt = encode_packet_with_seq(secret, origin_id, seq, ts_unix, event);
+        out[..GOSSIP_PACKET_LEN].copy_from_slice(&pkt);
+        (out, GOSSIP_PACKET_LEN)
     }
 }
 
@@ -481,10 +550,12 @@ pub fn decode_packet_with_meta(
     now_unix: u64,
     raw: &[u8],
 ) -> std::result::Result<DecodedPacket, DecodeError> {
-    let (body_len, is_v2) = if raw.len() == GOSSIP_PACKET_LEN && raw[0..4] == GOSSIP_MAGIC {
-        (GOSSIP_BODY_LEN, true)
+    let (body_len, is_v2, is_ext) = if raw.len() == GOSSIP_PACKET_LEN && raw[0..4] == GOSSIP_MAGIC {
+        (GOSSIP_BODY_LEN, true, false)
+    } else if raw.len() == GOSSIP_EXT_PACKET_LEN && raw[0..4] == GOSSIP_EXT_MAGIC {
+        (GOSSIP_EXT_BODY_LEN, true, true)
     } else if raw.len() == GOSSIP_V1_PACKET_LEN && raw[0..4] == GOSSIP_V1_MAGIC {
-        (GOSSIP_V1_BODY_LEN, false)
+        (GOSSIP_V1_BODY_LEN, false, false)
     } else {
         return Err(DecodeError::Malformed);
     };
@@ -500,16 +571,21 @@ pub fn decode_packet_with_meta(
     if origin == local_origin {
         return Err(DecodeError::SelfOrigin);
     }
-    let (seq, payload_slice, legacy_mac) = if is_v2 {
+    let (seq, payload_slice, ext_slice, legacy_mac) = if is_v2 {
         let seq = u64::from_be_bytes(raw[20..28].try_into().unwrap());
         if seq == 0 {
             return Err(DecodeError::Malformed);
         }
-        (seq, &raw[28..64], None)
+        let ext: Option<&[u8; 9]> = if is_ext {
+            Some(raw[64..73].try_into().unwrap())
+        } else {
+            None
+        };
+        (seq, &raw[28..64], ext, None)
     } else {
-        (0, &raw[20..56], Some(expected))
+        (0, &raw[20..56], None, Some(expected))
     };
-    let event = decode_event_payload(payload_slice.try_into().unwrap())?;
+    let event = decode_event_payload_ext(payload_slice.try_into().unwrap(), ext_slice)?;
     Ok(DecodedPacket {
         origin_id: origin,
         seq,
@@ -1152,7 +1228,7 @@ pub(crate) async fn run_gossip_loop_with_intervals(
                 let seq = next_seq;
                 next_seq = next_seq.wrapping_add(1).max(1);
                 let pkt_v2 = (wire_mode != GossipWireMode::V1)
-                    .then(|| encode_packet_with_seq(&secret, origin_id, seq, now_u, ev));
+                    .then(|| encode_wire_packet(&secret, origin_id, seq, now_u, ev));
                 let mut pkt_v1: Option<[u8; GOSSIP_V1_PACKET_LEN]> = (wire_mode != GossipWireMode::V2)
                     .then(|| encode_packet_v1(&secret, origin_id, now_u, ev));
                 legacy_v1_peers.retain(|_, seen| now_inst.saturating_duration_since(*seen) < LEGACY_PEER_TTL);
@@ -1168,8 +1244,8 @@ pub(crate) async fn run_gossip_loop_with_intervals(
                     let send_v2 = wire_mode == GossipWireMode::Dual
                         || (wire_mode == GossipWireMode::V2 && !is_legacy);
                     let send_v1 = wire_mode != GossipWireMode::V2 || is_legacy;
-                    if send_v2 && let Some(ref pkt) = pkt_v2 {
-                        match socket.send_to(pkt, dest).await {
+                    if send_v2 && let Some((ref pkt, len)) = pkt_v2 {
+                        match socket.send_to(&pkt[..len], dest).await {
                             Ok(_) => inc("sent", "ok"),
                             Err(_) => inc("sent", "error"),
                         }
@@ -1197,11 +1273,12 @@ pub(crate) async fn run_gossip_loop_with_intervals(
                     invalid_by_src.clear();
                 }
                 let src_ip = crate::identity::canonical_ip(src.ip());
+                let is_known_peer = peers.contains_ip(src_ip);
                 let src_throttled = invalid_by_src
                     .get(&src_ip)
                     .is_some_and(|&c| c >= MAX_INVALID_PER_SRC_PER_SEC);
-                if src_throttled
-                    || (invalid_total >= MAX_GLOBAL_INVALID_PER_SEC && !peers.contains_ip(src_ip))
+                if !is_known_peer
+                    && (src_throttled || invalid_total >= MAX_GLOBAL_INVALID_PER_SEC)
                 {
                     inc("received", "rate_limited");
                     continue;
@@ -1884,5 +1961,63 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = tokio::join!(task_b, task_a2, relay_task);
+    }
+
+    #[test]
+    fn rgt3_ipv6_masked_roundtrip_and_peer_throttle_exemption() {
+        let secret = [0x42u8; 32];
+        let now = now_unix_secs();
+        let full_v6: std::net::Ipv6Addr = "2001:db8:abcd:ef01:2345:6789:abcd:ef01".parse().unwrap();
+        let raw_v6 = u128::from(full_v6);
+        for prefix in [48u8, 64, 96, 128] {
+            let mask = if prefix == 128 {
+                u128::MAX
+            } else {
+                !0u128 << (128 - u32::from(prefix))
+            };
+            let key = IpKey::V6Masked(raw_v6 & mask, prefix);
+            let event = GossipEvent::Record {
+                scope: TaintScope::Gateway,
+                route_hash: 0,
+                ip: key,
+                disc: 0,
+                level: TaintLevel::Trapped,
+                score: 15,
+                ttl_secs: 600,
+            };
+            let (pkt, len) = encode_wire_packet(&secret, 777, 1, now, event);
+            assert_eq!(
+                len, GOSSIP_EXT_PACKET_LEN,
+                "V6Masked must use 105-byte RGT3 wire packet"
+            );
+            assert_eq!(&pkt[..4], &GOSSIP_EXT_MAGIC);
+            let dec = decode_packet_with_meta(&secret, 888, now, &pkt[..len])
+                .expect("RGT3 must verify and decode");
+            assert_eq!(dec.origin_id, 777);
+            assert_eq!(dec.seq, 1);
+            let expected_key = if prefix == 64 {
+                IpKey::V6Prefix64((raw_v6 >> 64) as u64)
+            } else {
+                key
+            };
+            match dec.event {
+                GossipEvent::Record { ip, score, .. } => {
+                    assert_eq!(
+                        ip, expected_key,
+                        "RGT3 must preserve full IPv6 mask for /{prefix}"
+                    );
+                    assert_eq!(score, 15);
+                }
+                other => panic!("unexpected decoded event: {other:?}"),
+            }
+        }
+
+        let peers = GossipPeers::new(
+            9099,
+            vec!["10.0.0.5:9099".parse().unwrap()],
+            Some("10.0.0.1:9099".parse().unwrap()),
+        );
+        assert!(peers.contains_ip("10.0.0.5".parse().unwrap()));
+        assert!(!peers.contains_ip("10.0.0.99".parse().unwrap()));
     }
 }

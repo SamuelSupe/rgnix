@@ -91,6 +91,15 @@ fn expand_sources(nodes: &mut [Directive], sources: &[String]) {
     }
 }
 
+pub(crate) fn max_bundle_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_BUNDLE_MAX_BYTES",
+        16 * 1024 * 1024usize,
+        1024 * 1024,
+        256 * 1024 * 1024,
+    )
+}
+
 impl Bundle {
     pub fn load(path: &Path, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
         Self::load_with_secret_mode(path, compiler, version, SecretMode::Inline)
@@ -118,7 +127,7 @@ impl Bundle {
             secret_asset_paths: BTreeMap::new(),
         };
         let mut asset_bytes = 0usize;
-        let mut seen: BTreeMap<(PathBuf, String), String> = BTreeMap::new();
+        let mut seen: BTreeMap<(PathBuf, String, bool), String> = BTreeMap::new();
         fn capture_asset(
             original: &Path,
             ext: &str,
@@ -126,14 +135,15 @@ impl Bundle {
             secret_mode: SecretMode,
             bundle: &mut Bundle,
             asset_bytes: &mut usize,
-            seen: &mut BTreeMap<(PathBuf, String), String>,
+            seen: &mut BTreeMap<(PathBuf, String, bool), String>,
         ) -> Result<String> {
+            let max_bundle = max_bundle_bytes();
             let key_path = original
                 .canonicalize()
                 .unwrap_or_else(|_| original.to_path_buf());
             if is_secret && secret_mode == SecretMode::Reference {
                 // Validate readability at capture time without copying secret bytes into history.
-                let _ = crate::controls::read_bounded(&key_path, 16 * 1024 * 1024)
+                let _ = crate::controls::read_bounded(&key_path, max_bundle)
                     .with_context(|| key_path.display().to_string())?;
                 return Ok(key_path.to_string_lossy().into_owned());
             }
@@ -145,7 +155,7 @@ impl Bundle {
             } else {
                 "bin"
             };
-            let key = (key_path.clone(), ext.to_owned());
+            let key = (key_path.clone(), ext.to_owned(), is_secret);
             if let Some(existing) = seen.get(&key) {
                 if is_secret {
                     bundle
@@ -155,12 +165,6 @@ impl Bundle {
                 }
                 return Ok(existing.clone());
             }
-            let max_bundle = crate::runtime::env_parse_clamped(
-                "RGNIX_BUNDLE_MAX_BYTES",
-                16 * 1024 * 1024usize,
-                1024 * 1024,
-                256 * 1024 * 1024,
-            );
             let name = format!("asset-{}.{}", bundle.assets.len(), ext);
             let remaining = max_bundle.saturating_sub(*asset_bytes);
             let bytes = crate::controls::read_bounded(original, remaining)
@@ -183,7 +187,7 @@ impl Bundle {
             secret_mode: SecretMode,
             bundle: &mut Bundle,
             asset_bytes: &mut usize,
-            seen: &mut BTreeMap<(PathBuf, String), String>,
+            seen: &mut BTreeMap<(PathBuf, String, bool), String>,
         ) -> Result<()> {
             for node in nodes {
                 if let Some(children) = &mut node.children {
@@ -320,12 +324,7 @@ impl Bundle {
                 {
                     *path = base.join(&*path).to_string_lossy().into();
                 }
-                let max_bundle = crate::runtime::env_parse_clamped(
-                    "RGNIX_BUNDLE_MAX_BYTES",
-                    16 * 1024 * 1024usize,
-                    1024 * 1024,
-                    256 * 1024 * 1024,
-                );
+                let max_bundle = max_bundle_bytes();
                 ensure!(
                     *asset_bytes <= max_bundle,
                     "configuration assets exceed {max_bundle} bytes"
@@ -447,10 +446,11 @@ impl Bundle {
             .map_or(usize::MAX, |files| nodes.saturating_add(files.len()))
     }
     pub fn compile(self: &Arc<Self>, compiler: &Compiler, version: u64) -> Result<RuntimeSnapshot> {
+        let max_bundle = max_bundle_bytes();
         ensure!(
             self.config_bytes() <= 4 * 1024 * 1024
                 && self.sources.iter().map(String::len).sum::<usize>() <= 256 * 1024
-                && self.assets.values().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024,
+                && self.assets.values().map(Vec::len).sum::<usize>() <= max_bundle,
             "stored configuration exceeds limits"
         );
         for name in self.assets.keys() {

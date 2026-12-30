@@ -404,7 +404,21 @@ impl RuntimeConfigSpec {
 
 pub(crate) fn validate_data_plane_extra_args(args: &[String]) -> Result<()> {
     let ok = |s: &str| !s.bytes().any(|b| b < b' ' || b == 0x7f);
-    let own = "--gateway --publish-service --http-listen --https-listen --http-port --https-port --admin --gateway-extra-ports --watch-namespace --report-replicas --drain-file --shutdown-grace-seconds --shutdown-timeout-seconds --threads --max-inflight --max-plugin-instances";
+    let own = concat!(
+        "--gateway --publish-service --http-listen --https-listen --http-port --https-port ",
+        "--admin --gateway-extra-ports --watch-namespace --report-replicas --drain-file ",
+        "--shutdown-grace-seconds --shutdown-timeout-seconds --threads --max-inflight ",
+        "--max-plugin-instances ",
+        "--admin-token-file --admin-read-token-file --admin-users-file --admin-tls-cert ",
+        "--admin-tls-key --admin-auth-max-stale-seconds --tenant-policy-file ",
+        "--plugin-trust-policy-file --rollout-metrics-file --secret-label-selector ",
+        "--allowed-artifact-registry --allowed-artifact-host --artifact-ca-file ",
+        "--ebpf-ban-socket --defense-gossip-secret-file --defense-gossip-listen ",
+        "--defense-gossip-peers --defense-gossip-allow-cidr --history-dir --history-key-file ",
+        "--admission-listen --admission-tls-cert --admission-tls-key --admission-client-ca ",
+        "--admission-controller-user --trusted-proxy --real-ip-header --real-ip-recursive ",
+        "--proxy-protocol --plugin-cache-dir --cache-dir --upload-temp-dir"
+    );
     let eq = |a: &str, f: &str| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('='));
     for a in args {
         ensure!(
@@ -413,6 +427,232 @@ pub(crate) fn validate_data_plane_extra_args(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn validate_pod_security_context(psc: &Value) -> Result<()> {
+    let map = psc
+        .as_object()
+        .context("podSecurityContext must be an object")?;
+    if let Some(v) = map.get("runAsNonRoot") {
+        ensure!(
+            v.as_bool() == Some(true),
+            "podSecurityContext.runAsNonRoot cannot be false"
+        );
+    }
+    if let Some(v) = map.get("runAsUser") {
+        ensure!(
+            v.as_i64().is_some_and(|u| u > 0),
+            "podSecurityContext.runAsUser must be > 0 (non-root)"
+        );
+    }
+    if let Some(v) = map.get("runAsGroup") {
+        ensure!(
+            v.as_i64().is_some_and(|g| g > 0),
+            "podSecurityContext.runAsGroup must be > 0 (non-root)"
+        );
+    }
+    if let Some(sp) = map.get("seccompProfile") {
+        let sp_map = sp
+            .as_object()
+            .context("podSecurityContext.seccompProfile must be an object")?;
+        if let Some(ty) = sp_map.get("type").and_then(Value::as_str) {
+            ensure!(
+                ty != "Unconfined",
+                "podSecurityContext.seccompProfile.type cannot be Unconfined"
+            );
+        }
+    }
+    ensure!(
+        !map.contains_key("sysctls"),
+        "podSecurityContext.sysctls is forbidden in GatewayProxyConfig"
+    );
+    Ok(())
+}
+
+fn is_forbidden_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "POD_NAME"
+            | "POD_NAMESPACE"
+            | "POD_IP"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "OPENSSL_CONF"
+            | "OPENSSL_MODULES"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "KUBERNETES_CLUSTER_DOMAIN"
+            | "KUBERNETES_SERVICE_HOST"
+            | "KUBERNETES_SERVICE_PORT"
+            | "RGNIX_K8S_CLUSTER_DOMAIN"
+            | "RGNIX_RLS_ALLOW_CIDRS"
+            | "RGNIX_SECRET_LABEL_SELECTOR"
+    ) || upper.starts_with("POD_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("RGNIX_ADMIN_")
+        || upper.starts_with("RGNIX_HISTORY_")
+        || upper.starts_with("RGNIX_DEFENSE_GOSSIP_")
+        || upper.starts_with("RGNIX_PLUGIN_TRUST_")
+}
+
+fn validate_env_entry(entry: &Value) -> Result<()> {
+    let map = entry.as_object().context("env entry must be an object")?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.bytes().any(|b| b < b'!' || b == 0x7f))
+        .context("env entry requires a valid name")?;
+    ensure!(
+        !is_forbidden_env_name(name),
+        "env variable {name:?} is reserved or forbidden in GatewayProxyConfig"
+    );
+    if let Some(vf) = map.get("valueFrom") {
+        let vf_map = vf.as_object().context("env.valueFrom must be an object")?;
+        ensure!(
+            !vf_map.contains_key("secretKeyRef"),
+            "env.valueFrom.secretKeyRef is forbidden in GatewayProxyConfig"
+        );
+    }
+    Ok(())
+}
+
+fn validate_volume_entry(entry: &Value) -> Result<()> {
+    let map = entry
+        .as_object()
+        .context("volume entry must be an object")?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| crate::tenancy::dns_subdomain_name(s))
+        .context("volume entry requires a valid name")?;
+    ensure!(name != "drain", "volume name \"drain\" is reserved");
+    let mut source_count = 0usize;
+    for (k, v) in map {
+        if k == "name" {
+            continue;
+        }
+        source_count += 1;
+        match k.as_str() {
+            "configMap" | "emptyDir" | "downwardAPI" => {
+                ensure!(v.is_object(), "volume.{k} must be an object");
+            }
+            "projected" => {
+                let pm = v
+                    .as_object()
+                    .context("volume.projected must be an object")?;
+                if let Some(sources) = pm.get("sources") {
+                    let arr = sources
+                        .as_array()
+                        .context("volume.projected.sources must be an array")?;
+                    for src in arr {
+                        let sm = src
+                            .as_object()
+                            .context("volume.projected.sources entry must be an object")?;
+                        for sk in sm.keys() {
+                            ensure!(
+                                matches!(sk.as_str(), "configMap" | "downwardAPI"),
+                                "volume.projected source {sk:?} is forbidden in GatewayProxyConfig"
+                            );
+                        }
+                    }
+                }
+            }
+            other => bail!("volume source {other:?} is forbidden in GatewayProxyConfig"),
+        }
+    }
+    ensure!(
+        source_count == 1,
+        "volume {name:?} must specify exactly one allowed volume source"
+    );
+    Ok(())
+}
+
+fn validate_volume_mount_entry(entry: &Value) -> Result<()> {
+    let map = entry
+        .as_object()
+        .context("volumeMount entry must be an object")?;
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| crate::tenancy::dns_subdomain_name(s))
+        .context("volumeMount entry requires a valid name")?;
+    ensure!(name != "drain", "volumeMount name \"drain\" is reserved");
+    let mp = map
+        .get("mountPath")
+        .and_then(Value::as_str)
+        .filter(|p| {
+            p.starts_with('/')
+                && p.len() > 1
+                && p.len() <= 256
+                && !p.split('/').any(|seg| seg == ".." || seg == ".")
+                && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+        })
+        .context("volumeMount requires a clean absolute mountPath")?;
+    let norm = mp.trim_end_matches('/');
+    let forbidden_exact = [
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/etc/rgnix",
+        "/var/run/secrets",
+    ];
+    let forbidden_prefix = ["/etc/rgnix/", "/var/run/secrets/", "/proc/", "/sys/"];
+    ensure!(
+        !forbidden_exact.contains(&norm) && !forbidden_prefix.iter().any(|p| norm.starts_with(p)),
+        "volumeMount mountPath {mp:?} targets a protected path"
+    );
+    Ok(())
+}
+
+fn validate_probes(probes: &Value) -> Result<()> {
+    let map = probes.as_object().context("probes must be an object")?;
+    for (k, v) in map {
+        ensure!(
+            matches!(
+                k.as_str(),
+                "livenessProbe"
+                    | "liveness"
+                    | "readinessProbe"
+                    | "readiness"
+                    | "startupProbe"
+                    | "startup"
+            ),
+            "unsupported probe key {k:?}"
+        );
+        let pm = v
+            .as_object()
+            .with_context(|| format!("probes.{k} must be an object"))?;
+        ensure!(
+            !pm.contains_key("exec"),
+            "probes.{k}.exec is forbidden in GatewayProxyConfig"
+        );
+    }
+    Ok(())
+}
+
+fn merge_named_objects(base: &[Value], ov: &[Value]) -> Vec<Value> {
+    let mut out = base.to_vec();
+    for item in ov {
+        if let Some(name) = item.get("name").and_then(Value::as_str)
+            && let Some(slot) = out
+                .iter_mut()
+                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+        {
+            *slot = item.clone();
+            continue;
+        }
+        out.push(item.clone());
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -497,20 +737,29 @@ impl ProxyConfigSpec {
             ensure!(res.is_object(), "resources must be an object");
         }
         if let Some(psc) = &self.pod_security_context {
-            ensure!(psc.is_object(), "podSecurityContext must be an object");
+            validate_pod_security_context(psc)?;
         }
         ensure!(
-            self.env.len() <= 128 && self.env.iter().all(Value::is_object),
+            self.env.len() <= 128,
             "env must contain at most 128 EnvVar objects"
         );
+        for e in &self.env {
+            validate_env_entry(e)?;
+        }
         ensure!(
-            self.volumes.len() <= 64 && self.volumes.iter().all(Value::is_object),
+            self.volumes.len() <= 64,
             "volumes must contain at most 64 Volume objects"
         );
+        for v in &self.volumes {
+            validate_volume_entry(v)?;
+        }
         ensure!(
-            self.volume_mounts.len() <= 64 && self.volume_mounts.iter().all(Value::is_object),
+            self.volume_mounts.len() <= 64,
             "volumeMounts must contain at most 64 VolumeMount objects"
         );
+        for vm in &self.volume_mounts {
+            validate_volume_mount_entry(vm)?;
+        }
         if let Some(st) = &self.strategy {
             ensure!(st.is_object(), "strategy must be an object");
         }
@@ -521,7 +770,7 @@ impl ProxyConfigSpec {
             );
         }
         if let Some(pr) = &self.probes {
-            ensure!(pr.is_object(), "probes must be an object");
+            validate_probes(pr)?;
         }
         if let Some(aff) = &self.affinity {
             ensure!(aff.is_object(), "affinity must be an object");
@@ -548,6 +797,48 @@ impl ProxyConfigSpec {
         Ok(())
     }
 
+    /// Rejects privileged workload fields on namespace-scoped per-Gateway
+    /// `Gateway.spec.infrastructure.parametersRef` overrides so tenant Gateways
+    /// cannot replace container images, ServiceAccounts, env, volumes, probes,
+    /// podSecurityContext, priorityClassName, or arbitrary runtime CLI extraArgs.
+    pub fn validate_gateway_override(&self) -> Result<()> {
+        ensure!(
+            self.image.is_none(),
+            "Gateway parametersRef override cannot set image (set on GatewayClass parametersRef)"
+        );
+        ensure!(
+            self.image_pull_policy.is_none() && self.image_pull_secrets.is_empty(),
+            "Gateway parametersRef override cannot set imagePullPolicy or imagePullSecrets"
+        );
+        ensure!(
+            self.service_account_name.is_none(),
+            "Gateway parametersRef override cannot set serviceAccountName"
+        );
+        ensure!(
+            self.priority_class_name.is_none(),
+            "Gateway parametersRef override cannot set priorityClassName"
+        );
+        ensure!(
+            self.pod_security_context.is_none(),
+            "Gateway parametersRef override cannot set podSecurityContext"
+        );
+        ensure!(
+            self.env.is_empty() && self.volumes.is_empty() && self.volume_mounts.is_empty(),
+            "Gateway parametersRef override cannot set env, volumes, or volumeMounts"
+        );
+        ensure!(
+            self.probes.is_none(),
+            "Gateway parametersRef override cannot set probes"
+        );
+        ensure!(
+            self.runtime
+                .as_ref()
+                .is_none_or(|rt| rt.extra_args.is_empty()),
+            "Gateway parametersRef override cannot set runtime.extraArgs"
+        );
+        Ok(())
+    }
+
     /// True when HPA (operator-managed or externally managed) owns Deployment `spec.replicas`.
     pub fn omits_deployment_replicas(&self) -> bool {
         self.autoscaling
@@ -560,12 +851,9 @@ impl ProxyConfigSpec {
         pod_annotations.extend(ov.pod_annotations.clone());
         let mut node_selector = self.node_selector.clone();
         node_selector.extend(ov.node_selector.clone());
-        let mut env = self.env.clone();
-        env.extend(ov.env.clone());
-        let mut volumes = self.volumes.clone();
-        volumes.extend(ov.volumes.clone());
-        let mut volume_mounts = self.volume_mounts.clone();
-        volume_mounts.extend(ov.volume_mounts.clone());
+        let env = merge_named_objects(&self.env, &ov.env);
+        let volumes = merge_named_objects(&self.volumes, &ov.volumes);
+        let volume_mounts = merge_named_objects(&self.volume_mounts, &ov.volume_mounts);
         Self {
             replicas: ov.replicas.or(self.replicas),
             image: ov.image.clone().or_else(|| self.image.clone()),

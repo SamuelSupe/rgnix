@@ -2567,3 +2567,346 @@ fn gateway_plugin_trust_policy_gates_configmap_and_evicts_revoked_checkpoints() 
         "revoked plugin must be evicted from retained history.scripts"
     );
 }
+
+#[test]
+fn gateway_audit_fixes_domain_ownership_mirror_quota_baseline_and_rls() {
+    let mut init = RuntimeSnapshot::empty(vec![Listener::for_test("127.0.0.1:18080", false)]);
+    init.l4_ports.insert(
+        (crate::proxy::l4::L4Mode::TlsPassthrough, 8443),
+        "127.0.0.1:19443".parse().unwrap(),
+    );
+    let shared = Shared::for_test(init);
+    let mut opts = test_opts(Default::default());
+    opts.namespaces = vec![];
+
+    // 1. Shared first-come domain_owners across L7 HTTPRoute and L4 TLSRoute when tenant_policy has no explicit domains.
+    let tp = crate::tenancy::Policy::parse_bytes(
+        br#"{
+            "namespaces": {
+                "team-a": { "allow_mirroring": false },
+                "team-b": { "allow_mirroring": true }
+            }
+        }"#,
+    )
+    .unwrap();
+    shared
+        .controls
+        .active
+        .store(Arc::new(crate::controls::State {
+            credentials: Default::default(),
+            tenant_policy: Some(tp),
+            digest: "shared-own-v1".into(),
+            metrics: Default::default(),
+        }));
+
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-own"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [
+                    {"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}},
+                    {"name": "tls-pass", "protocol": "TLS", "port": 8443, "tls": {"mode": "Passthrough"}, "allowedRoutes": {"namespaces": {"from": "All"}}}
+                ]
+            }
+        }))],
+    );
+    r.insert(
+        "Service".into(),
+        vec![
+            service("team-a", "api", 8080),
+            service("team-a", "shadow", 8080),
+            service("team-b", "api", 8080),
+            obj(json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "ext-rls", "namespace": "team-b"},
+                "spec": {"type": "ExternalName", "externalName": "169.254.169.254"}
+            })),
+        ],
+    );
+    r.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("team-a", "api", "10.0.0.10", 8080),
+            endpoint_slice("team-a", "shadow", "10.0.0.11", 8080),
+            endpoint_slice("team-b", "api", "10.0.0.12", 8080),
+        ],
+    );
+    r.insert(
+        "ConfigMap".into(),
+        vec![obj(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "decl-params", "namespace": "team-a"},
+            "data": {
+                "params.json": r#"{"rules":[{"name":"m1","mirrors":["shadow:8080"]}]}"#
+            }
+        }))],
+    );
+    r.insert(
+        "RoutePolicy".into(),
+        vec![obj(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "RoutePolicy",
+            "metadata": {"name": "decl-rp", "namespace": "team-a"},
+            "spec": {
+                "targetRefs": [{"group": GROUP, "kind": "HTTPRoute", "name": "decl-mirror"}],
+                "script": {
+                    "configRef": {"configMapRef": "decl-params", "key": "params.json"}
+                }
+            }
+        }))],
+    );
+    let mk_route = |ns: &str, name: &str, host: &str, ts: &str, ann: Option<Value>| {
+        let mut meta = json!({
+            "name": name,
+            "namespace": ns,
+            "uid": format!("uid-{ns}-{name}"),
+            "creationTimestamp": ts
+        });
+        if let Some(a) = ann {
+            meta["annotations"] = a;
+        }
+        obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": meta,
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                "hostnames": [host],
+                "rules": [{"backendRefs": [{"name": "api", "port": 8080}, {"name": "shadow", "port": 8080, "weight": 0}]}]
+            }
+        }))
+    };
+    r.insert(
+        "HTTPRoute".into(),
+        vec![
+            mk_route("team-a", "owner-rt", "shared.example.test", "2026-01-01T00:00:01Z", None),
+            mk_route("team-b", "hijack-rt", "shared.example.test", "2026-01-01T00:00:02Z", None),
+            // team-a has allow_mirroring: false -> declarative mirror in RoutePolicy must be rejected!
+            mk_route("team-a", "decl-mirror", "decl.example.test", "2026-01-01T00:00:03Z", None),
+            // ExternalName Service for external-rate-limit must be rejected!
+            mk_route(
+                "team-b",
+                "bad-rls",
+                "badrls.example.test",
+                "2026-01-01T00:00:04Z",
+                Some(json!({"rgnix.io/external-rate-limit": "http://ext-rls.team-b:8081 domain=api"})),
+            ),
+            // Valid 2-label K8s Service DNS must normalize to canonical trailing-dot FQDN!
+            mk_route(
+                "team-b",
+                "ok-rls",
+                "okrls.example.test",
+                "2026-01-01T00:00:05Z",
+                Some(json!({"rgnix.io/external-rate-limit": "http://api.team-b:8081 domain=api"})),
+            ),
+        ],
+    );
+    r.insert(
+        "TLSRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": "TLSRoute",
+            "metadata": {
+                "name": "hijack-tls",
+                "namespace": "team-b",
+                "uid": "uid-team-b-hijack-tls",
+                "creationTimestamp": "2026-01-01T00:00:06Z"
+            },
+            "spec": {
+                "parentRefs": [{"name": "edge", "namespace": "edge"}],
+                "hostnames": ["shared.example.test"],
+                "rules": [{"backendRefs": [{"name": "api", "port": 8080}]}]
+            }
+        }))],
+    );
+
+    let (built, _) = build(&r, &opts, &shared, History::default());
+    let find_st = |kind: &str, name: &str| {
+        built
+            .updates
+            .iter()
+            .find(|u| u.kind == kind && u.object.name_any() == name)
+            .unwrap()
+            .status
+            .clone()
+    };
+
+    assert_eq!(
+        find_st("HTTPRoute", "owner-rt")["parents"][0]["conditions"][0]["status"],
+        "True"
+    );
+    // In Shared profile (domains: None), L7 HTTPRoutes follow Gateway allowedRoutes,
+    // while non-multiplexable L4 TLSRoute cannot hijack an L7-owned hostname.
+    assert_eq!(
+        find_st("HTTPRoute", "hijack-rt")["parents"][0]["conditions"][0]["status"],
+        "True",
+        "Shared profile L7 routes respect Gateway allowedRoutes"
+    );
+    assert_eq!(
+        find_st("TLSRoute", "hijack-tls")["parents"][0]["conditions"][0]["status"],
+        "False",
+        "second namespace TLSRoute must not hijack L7 HTTPRoute domain owner"
+    );
+    assert_eq!(
+        find_st("HTTPRoute", "decl-mirror")["parents"][0]["conditions"][0]["status"],
+        "False",
+        "declarative params.json mirror must be rejected when allow_mirroring=false"
+    );
+    assert_eq!(
+        find_st("HTTPRoute", "bad-rls")["parents"][0]["conditions"][0]["status"],
+        "False",
+        "ExternalName Service must be rejected for external-rate-limit"
+    );
+    assert_eq!(
+        find_st("HTTPRoute", "ok-rls")["parents"][0]["conditions"][0]["status"],
+        "True"
+    );
+    let ok_rls_entry = built.snapshot.gateway.as_ref().unwrap().listeners[0]
+        .entries
+        .iter()
+        .find(|e| e.route_id.starts_with("team-b/ok-rls:"))
+        .unwrap();
+    assert_eq!(
+        ok_rls_entry
+            .route
+            .settings
+            .traffic
+            .external_rate
+            .as_ref()
+            .map(|e| e.endpoint.as_str()),
+        Some("http://api.team-b.svc.cluster.local.:8081"),
+        "2-label K8s RLS endpoint must normalize to trailing-dot cluster FQDN"
+    );
+
+    // 2. AccessBaseline enforces requireUpstreamTls on RequestMirror shadow backends and
+    //    blocks forged-key JWT overrides even when issuer string matches defaultJwt.
+    shared
+        .controls
+        .active
+        .store(Arc::new(crate::controls::State {
+            credentials: Default::default(),
+            tenant_policy: None,
+            digest: "empty".into(),
+            metrics: Default::default(),
+        }));
+    let (_, _, jwks_bytes) = crate::security::jwt::test_rsa_jwks();
+    let jwks_b64 = openssl::base64::encode_block(&jwks_bytes);
+    let mut r2 = Resources::new();
+    r2.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r2.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-ab2"},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    r2.insert(
+        "Secret".into(),
+        vec![
+            obj(json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "platform-jwks", "namespace": "edge"}, "data": {"jwks.json": jwks_b64}})),
+            obj(json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "forged-jwks", "namespace": "app"}, "data": {"jwks.json": jwks_b64}})),
+        ],
+    );
+    r2.insert(
+        "Service".into(),
+        vec![
+            service("app", "tls-api", 8443),
+            service("app", "plain-shadow", 8080),
+        ],
+    );
+    r2.insert(
+        "EndpointSlice".into(),
+        vec![
+            endpoint_slice("app", "tls-api", "10.0.0.10", 8443),
+            endpoint_slice("app", "plain-shadow", "10.0.0.11", 8080),
+        ],
+    );
+    r2.insert(
+        "BackendTLSPolicy".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "BackendTLSPolicy",
+            "metadata": {"name": "tls-api-btp", "namespace": "app"},
+            "spec": {
+                "targetRefs": [{"group": "", "kind": "Service", "name": "tls-api"}],
+                "validation": {"hostname": "tls-api.internal", "wellKnownCACertificates": "System"}
+            }
+        }))],
+    );
+    r2.insert(
+        "SecurityPolicy".into(),
+        vec![obj(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "SecurityPolicy",
+            "metadata": {"name": "ab", "namespace": "edge"},
+            "spec": {
+                "targetRefs": [{"group": GROUP, "kind": "Gateway", "name": "edge"}],
+                "locked": true,
+                "accessBaseline": {
+                    "requireAuth": "jwt",
+                    "defaultJwt": {
+                        "secretName": "platform-jwks",
+                        "issuer": "https://idp.platform.internal",
+                        "audience": "api"
+                    },
+                    "requireUpstreamTls": true
+                }
+            }
+        }))],
+    );
+    r2.insert(
+        "HTTPRoute".into(),
+        vec![
+            // Primary backend is TLS, but RequestMirror shadow target is plaintext -> PolicyLocked!
+            http_route(
+                "app",
+                "plain-mirror",
+                "uid-pm",
+                None,
+                json!([{
+                    "backendRefs": [{"name": "tls-api", "port": 8443}],
+                    "filters": [{"type": "RequestMirror", "requestMirror": {"backendRef": {"name": "plain-shadow", "port": 8080}}}]
+                }]),
+            ),
+            // Same issuer string as defaultJwt, but forged tenant Secret -> PolicyLocked!
+            http_route(
+                "app",
+                "forged-jwt",
+                "uid-fj",
+                Some(json!({
+                    "rgnix.io/jwt-secret": "forged-jwks",
+                    "rgnix.io/jwt-issuer": "https://idp.platform.internal",
+                    "rgnix.io/jwt-audience": "api"
+                })),
+                json!([{"backendRefs": [{"name": "tls-api", "port": 8443}]}]),
+            ),
+        ],
+    );
+    let (b2, _) = build(&r2, &opts, &shared, History::default());
+    for name in ["plain-mirror", "forged-jwt"] {
+        let st = b2
+            .updates
+            .iter()
+            .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == name)
+            .unwrap()
+            .status
+            .clone();
+        assert_eq!(
+            st["parents"][0]["conditions"][0]["reason"], "PolicyLocked",
+            "{name} must be PolicyLocked: {st}"
+        );
+    }
+}

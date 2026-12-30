@@ -674,21 +674,26 @@ impl Default for MirrorPlatformPolicy {
 }
 
 fn extract_mirror_target_ns_svc(backend_key: &str) -> (Option<&str>, &str) {
-    // Handles keys like `gateway:<uid>:<ns>/<svc>:<port>`, `ingress:<ns>/<svc>:<port>`,
-    // `<ns>/<svc>:<port>`, `<svc>:<port>`, or bare `<svc>`.
+    // Handles keys like `gateway:<uid>:<ns>/<svc>:<port>`, `gateway:l4:<uid>:<ns>/<svc>:<port>`,
+    // `ingress:<ns>/<svc>:<port>`, `<ns>/<ingress>/<svc>:<port-or-name>`, `<ns>/<svc>:<port>`,
+    // `<svc>:<port>`, or bare `<svc>`.
     let tail = backend_key
         .strip_prefix("gateway:")
-        .and_then(|rest| rest.split_once(':').map(|(_, r)| r))
+        .and_then(|rest| {
+            let rest = rest.strip_prefix("l4:").unwrap_or(rest);
+            rest.split_once(':').map(|(_, r)| r)
+        })
         .or_else(|| backend_key.strip_prefix("ingress:"))
         .unwrap_or(backend_key);
     let without_port = tail.rsplit_once(':').map_or(tail, |(lhs, p)| {
-        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
-            lhs
-        } else {
-            tail
-        }
+        let is_port = !lhs.is_empty()
+            && !p.is_empty()
+            && p.len() <= 15
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if is_port { lhs } else { tail }
     });
-    if let Some((ns, svc)) = without_port.split_once('/') {
+    if let Some((ns, rest)) = without_port.split_once('/') {
+        let svc = rest.rsplit_once('/').map_or(rest, |(_, s)| s);
         (Some(ns), svc)
     } else {
         (None, without_port)
@@ -2352,5 +2357,33 @@ mod tests {
             got, want,
             "memoized Settings fingerprint must be bit-for-bit identical to uncached tuple JSON"
         );
+    }
+
+    #[test]
+    fn extract_mirror_target_handles_ingress_three_segment_and_named_ports() {
+        let allowed_ns = vec!["app".to_owned()];
+        let allowed_svcs = vec!["app/shadow-*".to_owned()];
+        for key in [
+            "app/my-ingress/shadow-api:http",
+            "app/my-ingress/shadow-api:8080",
+            "gateway:uid-1:app/shadow-api:8080",
+            "gateway:l4:uid-1:app/shadow-api:8443",
+            "app/shadow-api:grpc-web",
+        ] {
+            assert!(
+                mirror_target_allowed(key, &allowed_ns, &allowed_svcs),
+                "expected {key:?} to match allowed namespace & service pattern"
+            );
+        }
+        for denied in [
+            "app/my-ingress/prod-api:http",
+            "other/my-ingress/shadow-api:http",
+            "gateway:uid-1:other/shadow-api:8080",
+        ] {
+            assert!(
+                !mirror_target_allowed(denied, &allowed_ns, &allowed_svcs),
+                "expected {denied:?} to be denied"
+            );
+        }
     }
 }

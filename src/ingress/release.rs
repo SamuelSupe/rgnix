@@ -148,13 +148,12 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
         serde_json::to_value(&policy)? == serde_json::to_value(&state.policy)?,
         "traffic policy changed; refresh diagnostics"
     );
-    let mut progress = current
-        .annotations()
-        .get(PROGRESS)
-        .map(|v| serde_json::from_str::<Progress>(v))
-        .transpose()?
-        .filter(|p| p.policy_hash == state.policy_hash())
-        .unwrap_or_else(|| initial(state));
+    let mut progress = match current.annotations().get(PROGRESS).map(String::as_str) {
+        Some(raw) => state
+            .parse_progress(Some(raw))?
+            .unwrap_or_else(|| initial(state)),
+        None => initial(state),
+    };
     let (key, value) = match command.operation {
         Operation::Rollback => {
             ensure!(
@@ -177,7 +176,7 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
                     progress.paused = false;
                     progress.started_at = k8s_openapi::chrono::Utc::now()
                         .timestamp()
-                        .max(progress.started_at + 1);
+                        .max(progress.started_at.saturating_add(1));
                 }
                 Operation::Approve => {
                     ensure!(

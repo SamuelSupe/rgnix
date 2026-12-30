@@ -123,6 +123,10 @@ impl Quota {
         settings.send_timeout = settings.send_timeout.min(timeout);
         settings.keepalive = settings.keepalive.min(timeout);
         settings.body_policy.timeout = settings.body_policy.timeout.min(timeout);
+        if !self.allow_mirroring {
+            settings.script_policy.capabilities.allow_mirror = false;
+            settings.script_policy.capabilities.max_mirrors_per_request = 0;
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

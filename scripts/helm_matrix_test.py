@@ -496,6 +496,57 @@ def main() -> None:
     bpf_vol = next(v for v in xdp_pod["volumes"] if v["name"] == "bpf")
     assert bpf_vol["hostPath"]["path"] == "/custom/bpf"
 
+    # 9. Security & stability Helm regression tests: integer CLI formatting (no scientific notation),
+    #    collision-free HTTP/3 UDP port names, defensePrometheusRule float thresholds, and null sections.
+    sec_docs = render(
+        "sec",
+        "edge",
+        "mode=gateway",
+        "hyper.http3=true",
+        "storage.cache.enabled=true",
+        "artifacts.cache.enabled=true",
+        "gateway.extraPorts[0].name=https-tenant-alpha",
+        "gateway.extraPorts[0].protocol=https",
+        "gateway.extraPorts[0].port=8443",
+        "gateway.extraPorts[1].name=https-tenant-beta",
+        "gateway.extraPorts[1].protocol=https",
+        "gateway.extraPorts[1].port=9443",
+        "metrics.enabled=true",
+        "metrics.defensePrometheusRule.enabled=true",
+        "metrics.defensePrometheusRule.blockRateThreshold=0",
+        "metrics.defensePrometheusRule.interval=15s",
+    )
+    sec_deploy = find_one(sec_docs, "Deployment", "sec")
+    sec_c = sec_deploy["spec"]["template"]["spec"]["containers"][0]
+    sec_args = sec_c["args"]
+    assert "--cache-max-size=268435456" in sec_args, f"float scientific notation leak in {sec_args}"
+    assert "--plugin-cache-max-bytes=134217728" in sec_args, f"float scientific notation leak in {sec_args}"
+    assert not any("e+" in a for a in sec_args), f"unexpected scientific notation in args: {sec_args}"
+    sec_udp_ports = [p["name"] for p in sec_c["ports"] if p.get("protocol") == "UDP"]
+    assert "q-8443" in sec_udp_ports and "q-9443" in sec_udp_ports, f"UDP port collision: {sec_udp_ports}"
+    assert len(sec_udp_ports) == len(set(sec_udp_ports)), f"duplicate UDP port names: {sec_udp_ports}"
+    assert all(len(n) <= 15 for n in sec_udp_ports)
+    verify_service_targets_exist(sec_docs, sec_deploy)
+    prom_rule = find_one(sec_docs, "PrometheusRule", "sec-defense")
+    assert prom_rule["spec"]["groups"][0]["interval"] == "15s"
+    block_rule = next(r for r in prom_rule["spec"]["groups"][0]["rules"] if r["alert"] == "RgnixDefenseBlockSpike")
+    assert block_rule["expr"].endswith("> 0"), f"explicit 0 threshold must not fall back to default: {block_rule['expr']}"
+
+    # Optional sections explicitly set to null must render cleanly without nil-pointer template errors.
+    null_docs = render(
+        "nullsafe",
+        "edge",
+        "mode=gateway",
+        "admission=null",
+        "otlpLogs=null",
+        "otlpTraces=null",
+        "rolloutMetrics=null",
+        "tenancy=null",
+        "admin=null",
+        "xdp=null",
+    )
+    assert find_one(null_docs, "Deployment", "nullsafe")
+
     print("PASS: Helm mode/TLS/admission/RBAC/experiment/OpenShift/operator/XDP matrix tests passed")
 
 

@@ -1232,20 +1232,24 @@ mod rustls_socket {
         }
 
         #[inline]
-        fn read_decrypted_into(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<usize> {
+        fn read_decrypted_into(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<ReadDecrypted> {
             let mut reader = self.conn.reader();
             let avail = match reader.fill_buf() {
                 Ok(slice) => slice,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(ReadDecrypted::NeedRead);
+                }
                 Err(e) => return Err(e),
             };
             if avail.is_empty() {
-                return Ok(0);
+                // rustls's Reader::fill_buf() returns Ok(&[]) only when a TLS close_notify
+                // alert has been received; unclean TCP EOF returns Err(UnexpectedEof).
+                return Ok(ReadDecrypted::CleanEof);
             }
             let take = avail.len().min(buf.remaining());
             buf.put_slice(&avail[..take]);
             reader.consume(take);
-            Ok(take)
+            Ok(ReadDecrypted::Progress)
         }
 
         pub(super) fn poll_accept(
@@ -1295,6 +1299,12 @@ mod rustls_socket {
         }
     }
 
+    enum ReadDecrypted {
+        Progress,
+        NeedRead,
+        CleanEof,
+    }
+
     impl AsyncRead for RustlsStream {
         #[inline]
         fn poll_read(
@@ -1308,19 +1318,36 @@ mod rustls_socket {
             }
             loop {
                 match this.read_decrypted_into(buf) {
-                    Ok(n) if n > 0 => return Poll::Ready(Ok(())),
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    Ok(ReadDecrypted::Progress) => return Poll::Ready(Ok(())),
+                    Ok(ReadDecrypted::CleanEof) => {
                         this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    Err(e) => return Poll::Ready(Err(e)),
+                    Ok(ReadDecrypted::NeedRead) => {}
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::UnexpectedEof {
+                            this.eof = true;
+                        }
+                        return Poll::Ready(Err(e));
+                    }
                 }
-                if this.conn.wants_write() {
-                    let _ = this.try_write_tls_once();
+                while this.conn.wants_write() {
+                    match this.try_write_tls_once() {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            match this.tcp.poll_write_ready(cx) {
+                                Poll::Ready(Ok(())) => continue,
+                                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                                Poll::Pending => break,
+                            }
+                        }
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
                 }
                 if this.eof {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                 }
                 let fd = this.tcp.as_raw_fd();
                 match this
@@ -1329,11 +1356,13 @@ mod rustls_socket {
                 {
                     Ok(0) => {
                         this.eof = true;
-                        match this.conn.process_new_packets() {
-                            Ok(state) if state.plaintext_bytes_to_read() > 0 => continue,
-                            Ok(_) => return Poll::Ready(Ok(())),
-                            Err(err) => return Poll::Ready(Err(io::Error::other(err))),
+                        if let Err(err) = this.conn.process_new_packets() {
+                            let _ = this.try_write_tls_once();
+                            return Poll::Ready(Err(io::Error::other(err)));
                         }
+                        // Loop back to read_decrypted_into so rustls emits CleanEof iff
+                        // close_notify arrived, or Err(UnexpectedEof) on unclean truncation.
+                        continue;
                     }
                     Ok(_) => {
                         if let Err(err) = this.conn.process_new_packets() {

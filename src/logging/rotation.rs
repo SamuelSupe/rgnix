@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -292,7 +292,11 @@ impl FileSink {
         replacement
             .as_file()
             .set_permissions(metadata.permissions())?;
-        let writer = OpenOptions::new().append(true).open(replacement.path())?;
+        let mut writer_opts = OpenOptions::new();
+        writer_opts.append(true);
+        #[cfg(unix)]
+        writer_opts.custom_flags(libc::O_NOFOLLOW);
+        let writer = writer_opts.open(replacement.path())?;
         let archives = archives(path)?;
         let sequence = archives.last_key_value().map_or(0, |(n, _)| *n);
         let archive = archive_with_fallback(path, sequence, replacement, true)?;
@@ -345,13 +349,29 @@ fn archives(path: &Path) -> io::Result<BTreeMap<u64, Vec<PathBuf>>> {
 }
 
 pub(super) fn compress(path: &Path) -> io::Result<()> {
-    let mut input = File::open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let input = opts.open(path)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rotated log archive is not a regular file",
+        ));
+    }
     let output = tempfile::NamedTempFile::new_in(parent_dir(path))?;
-    output
-        .as_file()
-        .set_permissions(input.metadata()?.permissions())?;
+    output.as_file().set_permissions(meta.permissions())?;
     let mut gzip = GzEncoder::new(output, Compression::fast());
-    io::copy(&mut input, &mut gzip)?;
+    // Bound compression read to the snapshot file size (+ small headroom, max 4 GiB) so a
+    // malicious or externally growing file cannot exhaust disk space or stall file-logs-bg.
+    let limit = meta
+        .len()
+        .saturating_add(16 * 1024 * 1024)
+        .min(4 * 1024 * 1024 * 1024);
+    let mut bounded = io::Read::take(input, limit);
+    io::copy(&mut bounded, &mut gzip)?;
     let output = gzip.finish()?;
     let mut name = path.as_os_str().to_os_string();
     name.push(".gz");

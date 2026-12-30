@@ -975,12 +975,13 @@ pub(super) fn select(
                     return None;
                 }
             } else {
-                let (nb, na) = crate::proxy::tls_plain_verify_host(
+                let (nb, na) = crate::proxy::tls_plain_verify_host_with_acme(
                     &snapshot,
                     listener.address,
                     sni,
                     &host,
                     now_unix,
+                    listener.shared.acme.as_deref(),
                 )?;
                 if host.as_ref() == sni {
                     connection.tls_fast_not_before.store(nb, Ordering::Relaxed);
@@ -2000,6 +2001,21 @@ fn serve_h1_inner(
     if let Err(failure) = check_max_body(&request, max_body) {
         return fail_ready(guard, connection, failure, head);
     }
+    // Strip spoofed internal `x-rgnix-*` staining/mirror/defense headers before any
+    // script evaluation or upstream forwarding (matching `serve_full` dispatch order).
+    if request.headers().len() > 32
+        || request
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("x-rgnix-"))
+    {
+        for name in crate::defense::DEFENSE_PROTECTED_HEADERS
+            .iter()
+            .chain(crate::proxy::policy::STAINING_HEADERS)
+        {
+            request.headers_mut().remove(*name);
+        }
+    }
     let (lease, inline_client, backend_host, selected_override, script_header_ops) = {
         let prepared = &guard.snapshot.hyper.as_ref().unwrap().routes[guard.prepared_route];
         let (override_target_key, script_header_ops) = if prepared.route.script.is_some() {
@@ -2238,20 +2254,6 @@ fn serve_h1_inner(
         }
     } else {
         strip_hop_headers(request.headers_mut());
-    }
-    // Strip spoofed internal `x-rgnix-*` staining/mirror/defense headers before forwarding.
-    if request.headers().len() > 32
-        || request
-            .headers()
-            .keys()
-            .any(|k| k.as_str().starts_with("x-rgnix-"))
-    {
-        for name in crate::defense::DEFENSE_PROTECTED_HEADERS
-            .iter()
-            .chain(crate::proxy::policy::STAINING_HEADERS)
-        {
-            request.headers_mut().remove(*name);
-        }
     }
     if let std::borrow::Cow::Owned(canon) = crate::proxy::canonicalize_raw_uri(
         request.uri().path_and_query().map_or("/", |p| p.as_str()),

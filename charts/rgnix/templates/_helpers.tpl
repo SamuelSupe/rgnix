@@ -96,8 +96,14 @@ Shared namespace-scoped data-plane RBAC rules for Ingress mode (used in ClusterR
 {{- end -}}
 
 {{/*
-Bound HTTP/3 UDP port name for gateway.extraPorts to <= 15 chars (IANA_SVC_NAME limit).
+Bound HTTP/3 UDP port name for gateway.extraPorts to <= 15 chars (IANA_SVC_NAME limit),
+falling back to unique `q-<port>` when `<name>-udp` exceeds 15 chars to prevent name collisions.
 */}}
 {{- define "rgnix.udpPortName" -}}
-{{- printf "%s-udp" (. | trunc 11 | trimSuffix "-") -}}
+{{- $candidate := printf "%s-udp" .name -}}
+{{- if le (len $candidate) 15 -}}
+{{- $candidate -}}
+{{- else -}}
+{{- printf "q-%v" .port -}}
+{{- end -}}
 {{- end -}}

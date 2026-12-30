@@ -9,6 +9,7 @@ pub(crate) const STAINING_HEADERS: &[&str] = &[
     "x-rgnix-pair-id",
     "x-rgnix-warmup",
     "x-rgnix-mirror-readonly",
+    "x-rgnix-mirror-classification",
     "x-rgnix-mirror",
     "x-rgnix-mirror-hop",
 ];

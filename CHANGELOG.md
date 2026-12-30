@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.3.5 — 2026-12-30 · Patch Release
+
+Pluggable library extension seams, security boundary hardening, and WAF/Operator refinements with zero breaking changes and full backward compatibility with `v2.3.4`. Read the [v2.3.5 release notes](docs/releases/v2.3.5.md) before upgrading.
+
+- **Neutral Library Extension Seams (`McpGovernanceHook`, `AuditSink` / `AuthVerifier`, `HistoryCipher`):**
+  - Expose `McpToolSpec`, `McpBeforeDecision`, `McpGovernanceHook`, `builtin_mcp_tools`, `handle_mcp_message_with_hook`, and `run_mcp_io_with_hook` in `src/script/agent.rs` for pluggable MCP tool registration, filtering, pre-call interception, and post-call receipt augmentation.
+  - Expose `AuditSink` + `Audit::from_sink(...)` in `src/audit.rs`, export `diagnostics::auth`, and add `AuthIdentity`, `AuthVerifier`, and `Credentials::with_custom_verifier(...)` in `src/diagnostics/auth.rs`.
+  - Expose `HistoryCipher`, `HistoryOptions::cipher`, `EncryptedEnvelope`, `ENCRYPTED_HISTORY_FORMAT`, and `history::rewrap_journal(...)` in `src/history.rs` for pluggable envelope encryption and `flock`-protected history key rotation.
+- **ACME, Rollout Metric Gate, Gateway/Operator & TLS Security Hardening:**
+  - Block link-local, unspecified, multicast, broadcast, and cloud IMDS endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) with DNS-pinned HTTP clients in standalone ACME (`src/acme.rs`) and rollout metric-gate polling (`src/rollout/metrics.rs`).
+  - Harden `GatewayProxyConfig` (`podSecurityContext`, `env`, `volumes`, `volumeMounts`, `probes`), Operator reconciliation, `accessBaseline`, Helm chart templates (`charts/rgnix/templates/`), and TLS SNI/Host & effective certificate resolution (`src/proxy/mod.rs`, `src/proxy/hyper/tls.rs`).
+- **WAF Anti-Evasion, Extended Gossip & Non-Blocking Admin Audit:**
+  - Add JSON raw-escape decoding and stricter `multipart/form-data` boundary parsing in `src/defense/inspect.rs`, extended defense gossip wire framing (`GOSSIP_EXT_PACKET_LEN = 105`) in `src/defense/gossip.rs`, non-blocking `spawn_blocking` admin audit writes in `src/diagnostics.rs`, and script compile-queue / controller watch telemetry refinements.
+- **OrbStack Linux verification:** `cargo fmt --package rgnix -- --check`, `cargo clippy --locked --features http3,jemalloc,io-uring --all-targets -- -D warnings`, `cargo test --locked --features http3,jemalloc,io-uring` (`754 lib + 3 bin` passed, `0` failed), `scripts/release_version.py` (`2.3.5`), `helm lint charts/rgnix`, and `scripts/helm_matrix_test.py`: all **PASS**.
+
 ## 2.3.4 — 2026-12-29 · Patch Release
 
 Zero-hardcode runtime, enterprise Kubernetes/OpenShift compatibility, and full subsystem configurability release with zero breaking changes and full backward compatibility with `v2.3.3`. Resolves every audited P0 silent configuration override across traffic mirroring, explicit `rustls` TLS backend fail-fast, HTTP/3 TLS/PQC policy parity, multi-worker `SO_REUSEPORT` L4 listeners, ACME private CA & renewal tuning, all 9 asymmetric JWT algorithms, WAF/taint/forensic sizing, and encrypted history migration; delivers OpenShift restricted-SCC compatibility (`podSecurityContext: null`), IPv6/dual-stack Operator & expanded `GatewayProxyConfig` CRD, private registry & `ServiceAccount` Helm controls, and CGNAT-safe Envoy RLS opt-in (`RGNIX_RLS_ALLOW_CIDRS`); and makes all remaining P2 internal timeouts, caps, pool limits, and poll intervals boundedly configurable. Read the [v2.3.4 release notes](docs/releases/v2.3.4.md) before upgrading.

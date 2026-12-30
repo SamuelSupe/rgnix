@@ -1,7 +1,15 @@
-{{- if and .Values.metrics.defensePrometheusRule.enabled (not .Values.metrics.enabled) }}
+{{- $metrics := default dict .Values.metrics }}
+{{- $rule := default dict $metrics.defensePrometheusRule }}
+{{- if and $rule.enabled (not $metrics.enabled) }}
 {{- fail "metrics.defensePrometheusRule.enabled requires metrics.enabled" }}
 {{- end }}
-{{- if and .Values.metrics.enabled .Values.metrics.defensePrometheusRule.enabled }}
+{{- if and $metrics.enabled $rule.enabled }}
+{{- $blockThr := 10 }}{{- if ne (dig "blockRateThreshold" nil $rule) nil }}{{- $blockThr = $rule.blockRateThreshold }}{{- end }}
+{{- $hpThr := 5 }}{{- if ne (dig "honeypotRateThreshold" nil $rule) nil }}{{- $hpThr = $rule.honeypotRateThreshold }}{{- end }}
+{{- $xdpThr := 2 }}{{- if ne (dig "xdpBanRateThreshold" nil $rule) nil }}{{- $xdpThr = $rule.xdpBanRateThreshold }}{{- end }}
+{{- $evictThr := 5 }}{{- if ne (dig "taintEvictionRateThreshold" nil $rule) nil }}{{- $evictThr = $rule.taintEvictionRateThreshold }}{{- end }}
+{{- $gossipThr := 0.1 }}{{- if ne (dig "gossipInvalidRateThreshold" nil $rule) nil }}{{- $gossipThr = $rule.gossipInvalidRateThreshold }}{{- end }}
+{{- $staleThr := 30 }}{{- if ne (dig "watchStaleSecondsThreshold" nil $rule) nil }}{{- $staleThr = $rule.watchStaleSecondsThreshold }}{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -10,16 +18,16 @@ metadata:
     app.kubernetes.io/name: rgnix
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: defense
-    {{- with .Values.metrics.defensePrometheusRule.labels }}
+    {{- with $rule.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
   groups:
     - name: rgnix.defense.waf_honeypot
-      interval: {{ .Values.metrics.defensePrometheusRule.interval | default "30s" }}
+      interval: {{ $rule.interval | default "30s" | quote }}
       rules:
         - alert: RgnixDefenseBlockSpike
-          expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="block"}[5m])) > {{ .Values.metrics.defensePrometheusRule.blockRateThreshold | default 10 }}
+          expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="block"}[5m])) > {{ printf "%g" (float64 $blockThr) }}
           for: 2m
           labels:
             severity: warning
@@ -28,7 +36,7 @@ spec:
             summary: "Elevated WAF block rate on route {{ "{{" }} $labels.route {{ "}}" }}"
             description: "Route {{ "{{" }} $labels.route {{ "}}" }} is blocking {{ "{{" }} $value | printf \"%.2f\" {{ "}}" }} req/s. Inspect recent events via `rgnix defense events` to distinguish active attack from false positive."
         - alert: RgnixDefenseHoneypotDiversionSpike
-          expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="honeypot"}[5m])) > {{ .Values.metrics.defensePrometheusRule.honeypotRateThreshold | default 5 }}
+          expr: sum by (route) (rate(rgnix_defense_evaluations_total{action="honeypot"}[5m])) > {{ printf "%g" (float64 $hpThr) }}
           for: 2m
           labels:
             severity: warning
@@ -55,7 +63,7 @@ spec:
             summary: "Defense tarpit concurrency budget saturated"
             description: "Independent tarpit budget exhausted; excess trapped requests are failing closed to 403."
         - alert: RgnixDefenseXdpBanStorm
-          expr: sum(rate(rgnix_defense_xdp_bans_total[5m])) > {{ .Values.metrics.defensePrometheusRule.xdpBanRateThreshold | default 2 }}
+          expr: sum(rate(rgnix_defense_xdp_bans_total[5m])) > {{ printf "%g" (float64 $xdpThr) }}
           for: 2m
           labels:
             severity: critical
@@ -64,7 +72,7 @@ spec:
             summary: "Rapid L7-to-XDP dynamic IP banning detected"
             description: "Verify no corporate/carrier NAT egress CIDR is missing from `taint.noXdpBanCidrs` or `bypassCidrs`. Use `rgnix defense taint clear --ip <addr>` to unban false positives."
         - alert: RgnixDefenseTaintEvictionSurge
-          expr: sum by (scope) (rate(rgnix_defense_taint_evictions_total[5m])) > {{ .Values.metrics.defensePrometheusRule.taintEvictionRateThreshold | default 5 }}
+          expr: sum by (scope) (rate(rgnix_defense_taint_evictions_total[5m])) > {{ printf "%g" (float64 $evictThr) }}
           for: 5m
           labels:
             severity: warning
@@ -82,7 +90,7 @@ spec:
             summary: "Forensic OTLP log rate limiter dropping defense events"
             description: "Raise `forensic.maxEventsPerSecond` if full forensic capture is needed during an incident."
         - alert: RgnixDefenseGossipInvalidPackets
-          expr: rate(rgnix_defense_gossip_packets_total{direction="received",result="invalid"}[5m]) > {{ .Values.metrics.defensePrometheusRule.gossipInvalidRateThreshold | default 0.1 }}
+          expr: rate(rgnix_defense_gossip_packets_total{direction="received",result="invalid"}[5m]) > {{ printf "%g" (float64 $gossipThr) }}
           for: 2m
           labels:
             severity: critical
@@ -109,7 +117,7 @@ spec:
             summary: "Gateway replica fleet has not converged on the target configuration digest"
             description: "One or more serving replicas have not acknowledged the target configuration generation/digest within 2 minutes."
         - alert: RgnixSecurityPolicyWatchStale
-          expr: rgnix_config_fresh == 0 or max(rgnix_control_watch_unhealthy_seconds{kind=~"SecurityPolicy|Secret|Gateway"}) > {{ .Values.metrics.defensePrometheusRule.watchStaleSecondsThreshold | default 30 }}
+          expr: rgnix_config_fresh == 0 or max(rgnix_control_watch_unhealthy_seconds{kind=~"SecurityPolicy|Secret|Gateway"}) > {{ printf "%g" (float64 $staleThr) }}
           for: 1m
           labels:
             severity: critical

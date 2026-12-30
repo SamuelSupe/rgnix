@@ -65,12 +65,13 @@ pub(super) async fn forward(
     let snapshot_ref = ctx.snapshot.as_ref().unwrap();
     if connection.tls
         && let Some(sni) = connection.sni.as_deref()
-        && !crate::proxy::tls_sni_matches_host(
+        && !crate::proxy::tls_sni_matches_host_with_acme(
             snapshot_ref,
             listener.address,
             sni,
             &ctx.request.host,
             request.version() != http::Version::HTTP_3,
+            listener.shared.acme.as_deref(),
         )
     {
         return Err(error(421, "misdirected request"));

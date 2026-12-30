@@ -27,8 +27,11 @@ crate::telemetry::define_metrics! {
         }
         extra {
             pub leader_until: AtomicI64 = AtomicI64::new(0),
-            security_unhealthy_count: AtomicUsize = AtomicUsize::new(0),
             security_unhealthy_since: AtomicI64 = AtomicI64::new(0),
+            manual_security_unhealthy_since: AtomicI64 = AtomicI64::new(0),
+            security_unhealthy_watches: std::sync::Mutex<std::collections::HashMap<u64, i64>> =
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_watch_id: AtomicUsize = AtomicUsize::new(1),
             critical_unhealthy_count: AtomicUsize = AtomicUsize::new(0),
             critical_unsynced_count: AtomicUsize = AtomicUsize::new(0),
         }
@@ -68,8 +71,10 @@ impl Controller {
             self.critical_unsynced_count.fetch_add(1, Ordering::AcqRel);
             self.config_fresh.set(0);
         }
+        let watch_id = self.next_watch_id.fetch_add(1, Ordering::Relaxed) as u64;
         Watch {
             controller: self,
+            id: watch_id,
             kind: kind.to_owned(),
             total,
             synced: self.streams.with_label_values(&[kind, "synchronized"]),
@@ -106,14 +111,58 @@ impl Controller {
         }
     }
 
-    pub fn mark_security_unhealthy_at(&self, since_unix: i64) {
+    fn publish_security_unhealthy_since_locked(
+        &self,
+        watches: &std::collections::HashMap<u64, i64>,
+    ) {
+        let manual = self.manual_security_unhealthy_since.load(Ordering::Acquire);
+        let earliest = watches.values().copied().min().unwrap_or(0);
+        let combined = match (earliest > 0, manual > 0) {
+            (true, true) => earliest.min(manual),
+            (true, false) => earliest,
+            (false, true) => manual,
+            (false, false) => 0,
+        };
         self.security_unhealthy_since
+            .store(combined, Ordering::Release);
+    }
+
+    fn set_security_watch_unhealthy(&self, watch_id: u64, unhealthy_since: Option<i64>) {
+        let mut watches = self
+            .security_unhealthy_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match unhealthy_since {
+            Some(since) => {
+                watches.entry(watch_id).or_insert(since.max(1));
+            }
+            None => {
+                watches.remove(&watch_id);
+            }
+        }
+        self.publish_security_unhealthy_since_locked(&watches);
+    }
+
+    pub fn mark_security_unhealthy_at(&self, since_unix: i64) {
+        let watches = self
+            .security_unhealthy_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.manual_security_unhealthy_since
             .store(since_unix.max(1), Ordering::Release);
+        self.publish_security_unhealthy_since_locked(&watches);
         self.config_fresh.set(0);
     }
 
     pub fn mark_security_healthy(&self) {
-        self.security_unhealthy_since.store(0, Ordering::Release);
+        let watches = self
+            .security_unhealthy_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.manual_security_unhealthy_since
+            .store(0, Ordering::Release);
+        self.publish_security_unhealthy_since_locked(&watches);
+        drop(watches);
         self.refresh_freshness();
     }
 
@@ -131,6 +180,7 @@ impl Controller {
 
 pub struct Watch<'a> {
     controller: &'a Controller,
+    id: u64,
     kind: String,
     total: IntGauge,
     synced: IntGauge,
@@ -183,15 +233,7 @@ impl Watch<'_> {
                     );
                 }
                 if self.security {
-                    let prev = self
-                        .controller
-                        .security_unhealthy_count
-                        .fetch_sub(1, Ordering::AcqRel);
-                    if prev <= 1 {
-                        self.controller
-                            .security_unhealthy_since
-                            .store(0, Ordering::Release);
-                    }
+                    self.controller.set_security_watch_unhealthy(self.id, None);
                 }
             }
         } else {
@@ -204,15 +246,8 @@ impl Watch<'_> {
                         .fetch_add(1, Ordering::AcqRel);
                 }
                 if self.security {
-                    let prev = self
-                        .controller
-                        .security_unhealthy_count
-                        .fetch_add(1, Ordering::AcqRel);
-                    if prev == 0 {
-                        self.controller
-                            .security_unhealthy_since
-                            .store(since.max(1), Ordering::Release);
-                    }
+                    self.controller
+                        .set_security_watch_unhealthy(self.id, Some(since));
                 }
             }
         }
@@ -245,15 +280,7 @@ impl Drop for Watch<'_> {
                 );
             }
             if self.security {
-                let prev = self
-                    .controller
-                    .security_unhealthy_count
-                    .fetch_sub(1, Ordering::AcqRel);
-                if prev <= 1 {
-                    self.controller
-                        .security_unhealthy_since
-                        .store(0, Ordering::Release);
-                }
+                self.controller.set_security_watch_unhealthy(self.id, None);
             }
         }
         self.synced.add(-i64::from(self.is_synced));
@@ -261,5 +288,42 @@ impl Drop for Watch<'_> {
         self.unhealthy_secs.set(0);
         self.total.dec();
         self.controller.refresh_freshness();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_security_watches_preserve_earliest_unhealthy_timestamp() {
+        let reg = Registry::new();
+        let ctrl = Controller::new(&reg).unwrap();
+        let mut w1 = ctrl.watch("Secret");
+        let mut w2 = ctrl.watch("SecurityPolicy");
+        w1.synchronized(true);
+        w2.synchronized(true);
+        w1.healthy(true);
+        w2.healthy(true);
+        assert_eq!(ctrl.security_unhealthy_since.load(Ordering::Acquire), 0);
+
+        w1.healthy(false);
+        let t1 = ctrl.security_unhealthy_since.load(Ordering::Acquire);
+        assert!(t1 > 0);
+        w2.healthy(false);
+        assert!(ctrl.security_unhealthy_since.load(Ordering::Acquire) > 0);
+
+        // Recovering w1 while w2 is still unhealthy must NOT clear security_unhealthy_since.
+        w1.healthy(true);
+        assert!(
+            ctrl.security_unhealthy_since.load(Ordering::Acquire) > 0,
+            "remaining unhealthy security watch must keep security_unhealthy_since active"
+        );
+        assert_eq!(ctrl.config_fresh.get(), 0);
+
+        // Dropping w2 clears the last unhealthy watch and restores freshness.
+        drop(w2);
+        assert_eq!(ctrl.security_unhealthy_since.load(Ordering::Acquire), 0);
+        assert_eq!(ctrl.config_fresh.get(), 1);
     }
 }

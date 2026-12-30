@@ -48,25 +48,55 @@ impl Queue {
                     let Some(compiler) = compiler.upgrade() else {
                         return;
                     };
-                    if let Ok(script) = compiler.from_bytes(&job.source, job.wasm) {
-                        let mut warm = compiler.warm.lock().unwrap_or_else(|e| e.into_inner());
-                        warm.retain(|(at, _)| at.elapsed() < Duration::from_secs(30));
-                        while warm.len() >= 64 {
-                            warm.pop_front();
-                        }
-                        warm.push_back((Instant::now(), script));
+                    // Guarantee pending cleanup and wakeups even if Wasm parsing/JIT panics.
+                    struct JobFinish<'a> {
+                        worker: &'a Queue,
+                        compiler: &'a Compiler,
+                        key: [u8; 32],
                     }
-                    worker
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pending
-                        .remove(&job.key);
-                    worker.changed.notify_all();
-                    compiler
-                        .generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Release);
-                    compiler.changed.notify_one();
+                    impl Drop for JobFinish<'_> {
+                        fn drop(&mut self) {
+                            self.worker
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pending
+                                .remove(&self.key);
+                            self.worker.changed.notify_all();
+                            self.compiler
+                                .generation
+                                .fetch_add(1, std::sync::atomic::Ordering::Release);
+                            self.compiler.changed.notify_one();
+                        }
+                    }
+                    let _finish = JobFinish {
+                        worker: &worker,
+                        compiler: &compiler,
+                        key: job.key,
+                    };
+                    let warm_cap = crate::runtime::env_parse_clamped(
+                        "RGNIX_SCRIPT_COMPILE_PENDING_CAP",
+                        128usize,
+                        16,
+                        4096,
+                    )
+                    .max(64);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        compiler.from_bytes(&job.source, job.wasm)
+                    })) {
+                        Ok(Ok(script)) => {
+                            let mut warm = compiler.warm.lock().unwrap_or_else(|e| e.into_inner());
+                            warm.retain(|(at, _)| at.elapsed() < Duration::from_secs(30));
+                            while warm.len() >= warm_cap {
+                                warm.pop_front();
+                            }
+                            warm.push_back((Instant::now(), script));
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            log::error!("rgnix-compiler caught panic while compiling script");
+                        }
+                    }
                 }
             })
             .expect("start compiler worker");

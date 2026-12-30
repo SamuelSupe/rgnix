@@ -25,7 +25,7 @@ const EPOCH_TICK_MS: u64 = 5;
 const FAST_RESET_MEMORY_LIMIT: usize = 256 * 1024;
 const REUSE_SHARDS: usize = 16;
 
-fn wasm_memory_limit_bytes() -> usize {
+pub(super) fn wasm_memory_limit_bytes() -> usize {
     static LIM: OnceLock<usize> = OnceLock::new();
     *LIM.get_or_init(|| {
         crate::runtime::env_parse_clamped(
@@ -406,9 +406,10 @@ impl Compiler {
                 wasmparser::Payload::CustomSection(section) => {
                     if section.name() == "rgnix.constants" {
                         ensure!(constants.is_none(), "duplicate constant pool");
+                        let mem_limit = wasm_memory_limit_bytes();
                         ensure!(
-                            section.data().len() <= MEMORY_LIMIT,
-                            "constant pool exceeds 8 MiB"
+                            section.data().len() <= mem_limit,
+                            "constant pool exceeds {mem_limit} bytes"
                         );
                         constants = Some(Arc::<str>::from(
                             std::str::from_utf8(section.data())

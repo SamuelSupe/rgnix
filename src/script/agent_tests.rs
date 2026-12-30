@@ -1283,3 +1283,113 @@ fn mcp_bounds_timeout_seconds_without_panic_and_caps_inline_corpus() {
             .contains("10000")
     );
 }
+
+#[test]
+fn mcp_governance_hook_filters_intercepts_and_augments() {
+    use crate::script::agent::{
+        McpBeforeDecision, McpGovernanceHook, McpPolicy, McpToolSpec, handle_mcp_message_with_hook,
+    };
+    struct TestHook;
+    impl McpGovernanceHook for TestHook {
+        fn server_name(&self) -> &str {
+            "verigress-test-mcp"
+        }
+        fn extra_tools(&self) -> Vec<McpToolSpec> {
+            vec![McpToolSpec {
+                name: "custom_ping_tool".into(),
+                description: "custom test tool".into(),
+                input_schema: json!({"type": "object"}),
+            }]
+        }
+        fn filter_tools(&self, mut tools: Vec<McpToolSpec>) -> Vec<McpToolSpec> {
+            tools.retain(|t| t.name == "custom_ping_tool" || t.name == "rgnix_verify_rgl");
+            tools
+        }
+        fn before_call(&self, tool: &str, args: &Value) -> Result<McpBeforeDecision> {
+            if tool == "custom_ping_tool" && args["block"] == true {
+                return Ok(McpBeforeDecision::ShortCircuit {
+                    payload: json!({"code": "APPROVAL_REQUIRED"}),
+                    ok: false,
+                });
+            }
+            Ok(McpBeforeDecision::Proceed(args.clone()))
+        }
+        fn call_extra_tool(
+            &self,
+            tool: &str,
+            _args: &Value,
+            _policy: &McpPolicy,
+        ) -> Result<Option<(Value, bool)>> {
+            if tool == "custom_ping_tool" {
+                return Ok(Some((json!({"pong": true}), true)));
+            }
+            Ok(None)
+        }
+        fn after_call(
+            &self,
+            _tool: &str,
+            _args: &Value,
+            result: &Result<(Value, bool)>,
+        ) -> Result<Option<Value>> {
+            if let Ok((val, true)) = result {
+                let mut out = val.clone();
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("_receipt_id".into(), json!("rcpt-1"));
+                }
+                return Ok(Some(out));
+            }
+            Ok(None)
+        }
+    }
+
+    let policy = McpPolicy::default();
+    let hook = TestHook;
+
+    let init = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "verigress-test-mcp");
+
+    let list = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["rgnix_verify_rgl", "custom_ping_tool"]);
+
+    let blocked = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "custom_ping_tool", "arguments": {"block": true}}}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(blocked["result"]["isError"], true);
+    assert!(
+        blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("APPROVAL_REQUIRED")
+    );
+
+    let ok_call = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "custom_ping_tool", "arguments": {}}}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(ok_call["result"]["isError"], false);
+    let parsed: Value =
+        serde_json::from_str(ok_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["pong"], true);
+    assert_eq!(parsed["_receipt_id"], "rcpt-1");
+}

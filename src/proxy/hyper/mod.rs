@@ -715,8 +715,21 @@ impl BackgroundService for Listener {
                                             let live = listener.shared.snapshot.load();
                                             let cert_ok = live
                                                 .indexed_tls_host(listener.address, &sni)
-                                                .and_then(|h| h.certificate.as_ref())
-                                                .is_some_and(|c| c.valid_time().is_ok());
+                                                .is_some_and(|h| {
+                                                    listener
+                                                        .shared
+                                                        .acme
+                                                        .as_deref()
+                                                        .and_then(|a| a.lookup_issued(&sni))
+                                                        .filter(|c| {
+                                                            c.valid_time().is_ok()
+                                                                && c.matches_name(&h.name)
+                                                        })
+                                                        .is_some()
+                                                        || h.certificate
+                                                            .as_ref()
+                                                            .is_some_and(|c| c.valid_time().is_ok())
+                                                });
                                             if !cert_ok {
                                                 listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
                                                 log::debug!("Hyper TLS certificate expired or withdrawn on active snapshot");

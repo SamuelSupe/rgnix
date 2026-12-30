@@ -666,6 +666,18 @@ pub(crate) fn dependencies(
     {
         services.insert((namespace.into(), backend.name));
     }
+    if let Some(value) = values.get("rgnix.io/external-rate-limit")
+        && value != "off"
+    {
+        let args: Vec<&str> = value.split_whitespace().collect();
+        if let Ok(parsed) = crate::traffic::ExternalRateLimit::parse_args(&args)
+            && let Ok(targets) = parsed.k8s_service_targets()
+        {
+            for (target_ns, svc) in targets {
+                services.insert((target_ns, svc));
+            }
+        }
+    }
 }
 fn parse_bool_switch(name: &str, value: &str) -> Result<bool> {
     match value {

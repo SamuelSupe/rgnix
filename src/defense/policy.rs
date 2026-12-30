@@ -477,6 +477,29 @@ impl DefensePolicy {
                 gw.allow_route_exclusions || rtw.exclusions.is_empty(),
                 "route exclusions disallowed",
             )?;
+            for ex in &rtw.exclusions {
+                let broad_path = ex.path_prefix.as_deref().is_none_or(|p| p == "/");
+                let has_wildcard_ruleset = ex.rulesets.iter().any(|r| r == "*");
+                let wildcard_rules =
+                    has_wildcard_ruleset || (ex.rulesets.is_empty() && ex.rule_ids.is_empty());
+                let wildcard_target = ex.target.as_deref().is_none_or(|t| t == "*");
+                lock(
+                    !has_wildcard_ruleset,
+                    "route exclusion cannot use wildcard ruleset \"*\" under locked Gateway",
+                )?;
+                lock(
+                    !(ex.skip_body && broad_path),
+                    "route exclusion cannot set skipBody on \"/\" or unset pathPrefix under locked Gateway",
+                )?;
+                lock(
+                    !(wildcard_rules && wildcard_target && !ex.skip_body),
+                    "route exclusion cannot use catch-all exclusion without target or rulesets/ruleIds under locked Gateway",
+                )?;
+                lock(
+                    !(broad_path && wildcard_rules && !ex.skip_body),
+                    "route exclusion on \"/\" or unset pathPrefix must specify rulesets or ruleIds under locked Gateway",
+                )?;
+            }
             let iso_ok = gw.allow_route_taint_isolation
                 || rtt.scope != taint::TaintScope::Route
                 || gt.scope != taint::TaintScope::Gateway;

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, RwLock, RwLockReadGuard, atomic::AtomicUsize, atomic::Ordering::*};
-use std::{collections::*, path::*, process::Stdio, time::*};
+use std::{collections::*, net::IpAddr, path::*, process::Stdio, time::*};
 
 pub const LETS_ENCRYPT_PROD: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
@@ -323,15 +323,127 @@ fn acme_no_proxy() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
+fn is_imds_or_link_local(ip: IpAddr) -> bool {
+    match crate::identity::canonical_ip(ip) {
+        IpAddr::V4(v) => {
+            v.is_link_local()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.octets() == [100, 100, 100, 200]
+                || v.octets()[0] == 0
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            v.is_unspecified()
+                || v.is_multicast()
+                || (s[0] & 0xffc0) == 0xfe80
+                || v == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+fn build_acme_http_client(
+    ca_pem: Option<&str>,
+    pin: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<Http> {
+    crate::tls_policy::init_crypto_provider();
+    let mut b = Http::builder()
+        .user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(acme_http_connect_timeout())
+        .timeout(acme_http_timeout());
+    if acme_no_proxy() {
+        b = b.no_proxy();
+    }
+    if let Some(ca) = ca_pem {
+        for cert in reqwest::Certificate::from_pem_bundle(ca.as_bytes())? {
+            b = b.add_root_certificate(cert);
+        }
+    }
+    if let Some((host, addrs)) = pin {
+        b = b.resolve_to_addrs(host, addrs);
+    }
+    Ok(b.build()?)
+}
+
+impl AcmeClient {
+    async fn client_for_url(&self, raw: &str, block_private: bool) -> Result<Http> {
+        let u = http_url(raw)?;
+        let same = u
+            .host_str()
+            .zip(self.1.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && u.port_or_known_default() == self.1.port_or_known_default();
+        if same && block_private {
+            return Ok(self.2.clone());
+        }
+        let check_ip = |ip: IpAddr| {
+            if block_private {
+                bad_ip(ip)
+            } else {
+                is_imds_or_link_local(ip)
+            }
+        };
+        let port = u.port_or_known_default().context("ACME URL missing port")?;
+        match u.host() {
+            Some(url::Host::Ipv4(v)) => {
+                ensure!(!check_ip(v.into()), "ACME SSRF blocked");
+                Ok(self.2.clone())
+            }
+            Some(url::Host::Ipv6(v)) => {
+                ensure!(!check_ip(v.into()), "ACME SSRF blocked");
+                Ok(self.2.clone())
+            }
+            Some(url::Host::Domain(host)) => {
+                let l = host.trim_end_matches('.').to_ascii_lowercase();
+                if block_private {
+                    ensure!(
+                        !["localhost", "metadata", "metadata.goog", "instance-data"]
+                            .contains(&l.as_str())
+                            && !l.ends_with(".localhost")
+                            && !l.ends_with(".internal"),
+                        "ACME SSRF blocked"
+                    );
+                } else {
+                    ensure!(
+                        ![
+                            "metadata",
+                            "metadata.goog",
+                            "metadata.google.internal",
+                            "instance-data"
+                        ]
+                        .contains(&l.as_str()),
+                        "ACME webhook SSRF blocked"
+                    );
+                }
+                let addrs: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((host, port)).await?.collect();
+                ensure!(!addrs.is_empty(), "ACME host resolved to no addresses");
+                ensure!(
+                    addrs.iter().all(|a| !check_ip(a.ip())),
+                    "ACME SSRF blocked: resolved to forbidden IP"
+                );
+                build_acme_http_client(self.0.ca_pem.as_deref(), Some((host, &addrs)))
+            }
+            None => bail!("ACME URL missing host"),
+        }
+    }
+}
+
 struct Sess<'a>(&'a AcmeClient, String, Option<String>, String);
 impl Sess<'_> {
     fns! { fn u(&self, v: &Value, k: &str) -> Result<String> => self.0.url(v[k].as_str().context("acme json")?); }
     afns! {
         async fn req(&mut self, u: &str, p: Option<&Value>) -> Result<Resp> => {
-            let (hdr, http, safe) = (|r: &reqwest::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), &self.0.2, self.0.url(u)?);
+            let (hdr, safe) = (|r: &reqwest::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), self.0.url(u)?);
+            let http = self.0.client_for_url(&safe, true).await?;
             let max_nonce_retries = crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_BAD_NONCE_RETRIES", 2u32, 1, 5);
             for i in 0..max_nonce_retries {
-                if self.3.is_empty() { self.3 = hdr(&http.head(&self.1).send().await?, "replay-nonce").context("nonce")?; }
+                if self.3.is_empty() {
+                    let nonce_http = self.0.client_for_url(&self.1, true).await?;
+                    self.3 = hdr(&nonce_http.head(&self.1).send().await?, "replay-nonce").context("nonce")?;
+                }
                 ok(self.3.len() <= 512, "bad nonce")?;
                 let mut prot = json!({"alg": "ES256", "nonce": &self.3, "url": &safe});
                 match &self.2 { Some(kid) => prot["kid"] = json!(kid), None => prot["jwk"] = serde_json::from_str(&jwk_p256(&self.0.3)?)? }
@@ -380,22 +492,9 @@ impl AcmeClient {
         pub fn new(config: AcmeConfig, state: Arc<AcmeState>) -> Result<Self> => {
             config.validate()?;
             let dir = url::Url::parse(&config.directory)?;
-            crate::tls_policy::init_crypto_provider();
-            let mut b = Http::builder()
-                .user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(acme_http_connect_timeout())
-                .timeout(acme_http_timeout());
-            if acme_no_proxy() {
-                b = b.no_proxy();
-            }
-            if let Some(ca) = &config.ca_pem {
-                for cert in reqwest::Certificate::from_pem_bundle(ca.as_bytes())? {
-                    b = b.add_root_certificate(cert);
-                }
-            }
+            let client = build_acme_http_client(config.ca_pem.as_deref(), None)?;
             let key = load_or_create_account_key(&config.storage_dir)?;
-            Ok(Self(config, dir, b.build()?, key, state))
+            Ok(Self(config, dir, client, key, state))
         };
     }
     afns! {
@@ -407,6 +506,12 @@ impl AcmeClient {
                     crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_COMMAND_TIMEOUT_SECS", 30u64, 5, 600)
                 });
                 let (mut c, n) = (tokio::process::Command::new(cmd), Stdio::null);
+                // Strip internal rgnix control/secret env vars before invoking external DNS-01 hooks.
+                for (k, _) in std::env::vars_os() {
+                    if k.to_string_lossy().starts_with("RGNIX_") {
+                        c.env_remove(k);
+                    }
+                }
                 c.args([action, "--", d, txt]).kill_on_drop(true).stdin(n()).stdout(n()).stderr(n());
                 c.envs([("RGNIX_ACME_ACTION", action), ("RGNIX_ACME_DOMAIN", d), ("RGNIX_ACME_RECORD_NAME", &rec), ("RGNIX_ACME_VALUE", txt)]);
                 ok(tokio::time::timeout(sec(cmd_secs), c.status()).await??.success(), "DNS hook failed")?;
@@ -414,9 +519,10 @@ impl AcmeClient {
             if let Some(wh) = &self.0.dns_webhook {
                 let wh_secs = crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_TIMEOUT_SECS", 10u64, 1, 120);
                 let wh_retries = crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_RETRIES", 2u32, 1, 5);
+                let wh_client = self.client_for_url(wh, false).await?;
                 let body = serde_json::to_vec(&json!({"action": action, "domain": d, "record_name": rec, "value": txt}))?;
                 for i in 0..wh_retries {
-                    match self.2.post(wh).timeout(sec(wh_secs)).header("content-type", "application/json").body(body.clone()).send().await {
+                    match wh_client.post(wh).timeout(sec(wh_secs)).header("content-type", "application/json").body(body.clone()).send().await {
                         Ok(r) if r.status().is_success() => return Ok(()),
                         Ok(r) if i + 1 < wh_retries && r.status().is_server_error() => {}
                         Ok(r) => bail!("DNS webhook HTTP {}", r.status().as_u16()),
@@ -483,6 +589,20 @@ impl AcmeClient {
             st.set_issued(d, cert.clone());
             Ok(cert)
         };
+        pub async fn sync_domain(&self, d: &str) -> Result<bool> => {
+            let ts = |t: &openssl::asn1::Asn1TimeRef| Asn1Time::from_unix(0).and_then(|e| e.diff(t)).ok().map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
+            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs() as i64, self.0.renew_before_secs));
+            match load_cached_certificate(&self.0.storage_dir, d).filter(fresh) {
+                Some(c) => {
+                    self.4.set_issued(d, c);
+                    Ok(false)
+                }
+                None => {
+                    self.obtain_certificate(d).await?;
+                    Ok(true)
+                }
+            }
+        };
         pub async fn sync_all(&self) -> Vec<(String, Result<Cert>)> => {
             let ts = |t: &openssl::asn1::Asn1TimeRef| Asn1Time::from_unix(0).and_then(|e| e.diff(t)).ok().map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
             let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs() as i64, self.0.renew_before_secs));
@@ -517,20 +637,28 @@ impl crate::runtime::BackgroundService for AcmeService {
             Err(e) => return log::error!("ACME init: {e:#}"),
         };
         let dur = Duration::from_secs(self.config.check_interval_secs.max(30));
-        let (mut fail_backoff, mut init) = (Duration::from_secs(5), true);
+        let mut fail_backoff = Duration::from_secs(5);
         // Yield briefly on startup so HTTP/TLS listeners finish binding before the first HTTP-01/ALPN-01 challenge.
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
         loop {
-            let res = cli.sync_all().await;
-            let (mut ok, mut any_err) = (false, false);
-            for (d, r) in res {
-                match r {
-                    Ok(_) => {
-                        log::info!("ACME cert ready: {d}");
-                        ok = true;
+            let mut any_err = false;
+            for d in &self.config.domains {
+                if *shutdown.borrow() {
+                    return;
+                }
+                match cli.sync_domain(d).await {
+                    Ok(obtained) => {
+                        if obtained {
+                            log::info!("ACME cert ready: {d}");
+                            let (sh, s2) = (self.shared.clone(), st.clone());
+                            let _ = tokio::task::spawn_blocking(move || {
+                                sh.refresh_acme_certificates(&s2)
+                            })
+                            .await;
+                        }
                     }
                     Err(e) => {
                         log::error!("ACME {d}: {e:#}");
@@ -538,11 +666,11 @@ impl crate::runtime::BackgroundService for AcmeService {
                     }
                 }
             }
-            if ok || std::mem::take(&mut init) {
-                let (sh, s2) = (self.shared.clone(), st.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || sh.refresh_acme_certificates(&s2)).await;
-            }
+            // Always run a refresh pass after syncing all domains so certificates loaded from a
+            // shared storage_dir (e.g. renewed by another replica) hydrate RuntimeSnapshot/HTTP3.
+            // `hydrate_hosts` short-circuits via `Arc::ptr_eq` when no certificate changed.
+            let (sh, s2) = (self.shared.clone(), st.clone());
+            let _ = tokio::task::spawn_blocking(move || sh.refresh_acme_certificates(&s2)).await;
             let retry_after = Duration::from_secs(st.take_retry_after_secs());
             let wait = if any_err {
                 let w = fail_backoff.min(dur).max(retry_after);

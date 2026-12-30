@@ -24,12 +24,22 @@
 {{- $sa := mergeOverwrite (dict "create" true "name" "" "annotations" (dict) "automountServiceAccountToken" nil) (default dict .Values.serviceAccount) }}
 {{- $saName := default .Release.Name $sa.name }}
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
-{{- $adminTls := dig "tlsSecret" "" (default dict .Values.admin) }}
-{{- $adminAuthMaxStale := dig "authMaxStaleSeconds" 0 (default dict .Values.admin) | int }}
+{{- $admission := default dict .Values.admission }}
+{{- $admin := default dict .Values.admin }}
+{{- $rolloutMetrics := default dict .Values.rolloutMetrics }}
+{{- $tenancy := default dict .Values.tenancy }}
+{{- $otlpLogs := default dict .Values.otlpLogs }}
+{{- $otlpTraces := default dict .Values.otlpTraces }}
+{{- $forwarding := default dict .Values.forwarding }}
+{{- $metrics := default dict .Values.metrics }}
+{{- $gateway := default dict .Values.gateway }}
+{{- $service := default dict .Values.service }}
+{{- $adminTls := dig "tlsSecret" "" $admin }}
+{{- $adminAuthMaxStale := dig "authMaxStaleSeconds" 0 $admin | int }}
 {{- if lt $adminAuthMaxStale 0 }}
 {{- fail "admin.authMaxStaleSeconds must be >= 0" }}
 {{- end }}
-{{- if and (eq .Values.mode "operator") .Values.admission.enabled }}
+{{- if and (eq .Values.mode "operator") $admission.enabled }}
 {{- fail "admission.enabled is not supported in mode=operator (the operator command has no admission webhook listener); disable admission or use mode=gateway/ingress" }}
 {{- end }}
 {{- if and (eq .Values.mode "operator") (ne $adminTls "") }}
@@ -39,12 +49,12 @@
 {{- $httpListen := default "0.0.0.0:8080" .Values.httpListen }}
 {{- $httpsListen := default "0.0.0.0:8443" .Values.httpsListen }}
 {{- $adminListen := default "0.0.0.0:9090" .Values.adminListen }}
-{{- $admissionListen := default "0.0.0.0:9443" (dig "listen" "" (default dict .Values.admission)) }}
+{{- $admissionListen := default "0.0.0.0:9443" (dig "listen" "" $admission) }}
 {{- $httpContainerPort := last (splitList ":" $httpListen) | int }}
 {{- $httpsContainerPort := last (splitList ":" $httpsListen) | int }}
 {{- $adminContainerPort := last (splitList ":" $adminListen) | int }}
 {{- $admissionContainerPort := last (splitList ":" $admissionListen) | int }}
-{{- $gatewayExtraPorts := dig "extraPorts" (list) (default dict .Values.gateway) }}
+{{- $gatewayExtraPorts := dig "extraPorts" (list) $gateway }}
 {{- if eq (dig "enabled" "" (default dict .Values.experimentalHyper) | toString) "false" }}
 {{- fail "Hyper is required; remove experimentalHyper.enabled=false" }}
 {{- end }}
@@ -67,13 +77,22 @@
 {{- fail "rbac.allowedSecretNames requires non-empty watchNamespaces (named Secret RBAC is namespace-scoped)" }}
 {{- end }}
 {{- $splitNamedSecrets := gt (len $allowedSecretNames) 0 }}
-{{- $pluginTrustCm := dig "pluginTrustConfigMap" (dict "name" "" "key" "plugin-trust.json") (default dict .Values.tenancy) }}
+{{- $pluginTrustCm := dig "pluginTrustConfigMap" (dict "name" "" "key" "plugin-trust.json") $tenancy }}
 {{- $dpNamespaces := ternary $watchNamespaces (list .Release.Namespace) (gt (len $watchNamespaces) 0) }}
 {{- $operatorCrossNs := dig "operatorCrossNamespaceWatch" false (default dict .Values.rbac) }}
 {{- $isolateDpNs := and (eq .Values.mode "operator") (gt (len $watchNamespaces) 0) (not $operatorCrossNs) }}
 {{- $opDpHasOverrides := or $opDp.createDefaultConfig (ne $opDp.image "") (ne $opDp.imagePullPolicy "") (gt (len $opDp.imagePullSecrets) 0) (gt (len $opDp.resources) 0) (gt (len $opDp.podSecurityContext) 0) (gt (len $opDp.env) 0) (gt (len $opDp.volumes) 0) (gt (len $opDp.volumeMounts) 0) (gt (len $opDp.strategy) 0) (ne $opDp.minReadySeconds nil) (gt (len $opDp.probes) 0) (gt (len $opDp.nodeSelector) 0) (gt (len $opDp.tolerations) 0) (gt (len $opDp.affinity) 0) (gt (len $opDp.topologySpreadConstraints) 0) (ne $opDp.priorityClassName "") (gt (len $opDp.podAnnotations) 0) (gt (len $opDp.autoscaling) 0) (gt (len $opDp.pdb) 0) (gt (len $opDp.shutdown) 0) (gt (len $opDp.service) 0) (gt (len $opDp.runtime) 0) }}
 {{- $opDpConfigName := printf "%s-dataplane-defaults" .Release.Name }}
-{{- $admissionClientCa := dig "clientCaConfigMap" (dict "name" "" "key" "ca.crt") (default dict .Values.admission) }}
+{{- $admissionClientCa := dig "clientCaConfigMap" (dict "name" "" "key" "ca.crt") $admission }}
+{{- $rolloutMetricsSecret := default dict $rolloutMetrics.secret }}
+{{- $adminUsersSecret := default dict $admin.usersSecret }}
+{{- $adminTokenSecret := default dict $admin.tokenSecret }}
+{{- $adminReadTokenSecret := default dict $admin.readTokenSecret }}
+{{- $tenancyPolicyCm := default dict $tenancy.policyConfigMap }}
+{{- $otlpLogsHeadersSecret := default dict $otlpLogs.headersSecret }}
+{{- $otlpLogsCaCm := default dict $otlpLogs.caConfigMap }}
+{{- $otlpTracesHeadersSecret := default dict $otlpTraces.headersSecret }}
+{{- $otlpTracesCaCm := default dict $otlpTraces.caConfigMap }}
 {{- if $sa.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -459,19 +478,19 @@ metadata:
 spec:
   controller: rgnix.io/ingress-controller
 {{- else }}
-{{- if .Values.gateway.createClass }}
+{{- if $gateway.createClass }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
-  name: {{ .Values.gateway.className }}
+  name: {{ default "rgnix" $gateway.className | quote }}
 spec:
   controllerName: rgnix.io/gateway-controller
   {{- if and (eq .Values.mode "operator") $opDpHasOverrides }}
   parametersRef:
     group: rgnix.io
     kind: GatewayProxyConfig
-    name: {{ $opDpConfigName }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ $opDpConfigName | quote }}
+    namespace: {{ .Release.Namespace | quote }}
   {{- end }}
 {{- end }}
 {{- if and (eq .Values.mode "operator") $opDpHasOverrides }}
@@ -581,11 +600,11 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
-  name: {{ default .Release.Name .Values.gateway.name }}
+  name: {{ default .Release.Name $gateway.name | quote }}
 spec:
-  gatewayClassName: {{ .Values.gateway.className }}
+  gatewayClassName: {{ default "rgnix" $gateway.className | quote }}
   listeners:
-    {{- toYaml .Values.gateway.listeners | nindent 4 }}
+    {{- toYaml (default (list) $gateway.listeners) | nindent 4 }}
 {{- end }}
 {{- end }}
 ---
@@ -619,7 +638,7 @@ spec:
         app.kubernetes.io/name: rgnix
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
-      serviceAccountName: {{ $saName }}
+      serviceAccountName: {{ $saName | quote }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- range . }}
@@ -680,114 +699,114 @@ spec:
       {{- end }}
       containers:
         - name: rgnix
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | quote }}
           args:
             {{- if eq .Values.mode "operator" }}
             - operator
-            - --data-plane-image={{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) $opDp.image }}
-            - --data-plane-image-pull-policy={{ default .Values.image.pullPolicy $opDp.imagePullPolicy }}
+            - {{ printf "--data-plane-image=%s" (default (printf "%s:%s" .Values.image.repository .Values.image.tag) $opDp.image) | quote }}
+            - {{ printf "--data-plane-image-pull-policy=%s" (default .Values.image.pullPolicy $opDp.imagePullPolicy) | quote }}
             {{- $dpPullSecrets := ternary $opDp.imagePullSecrets .Values.imagePullSecrets (gt (len $opDp.imagePullSecrets) 0) }}
             {{- range $dpPullSecrets }}
             {{- if kindIs "string" . }}
-            - --data-plane-image-pull-secret={{ . }}
+            - {{ printf "--data-plane-image-pull-secret=%s" . | quote }}
             {{- else }}
-            - --data-plane-image-pull-secret={{ .name }}
+            - {{ printf "--data-plane-image-pull-secret=%s" .name | quote }}
             {{- end }}
             {{- end }}
             {{- with $opDp.listenHost }}
             - {{ printf "--data-plane-listen-host=%s" . | quote }}
             {{- end }}
-            - --service-account={{ $dpServiceAccount }}
-            - --replicas={{ $opDp.replicas }}
-            - --service-type={{ .Values.service.type }}
-            - --admin-port={{ $adminContainerPort }}
+            - {{ printf "--service-account=%s" $dpServiceAccount | quote }}
+            - {{ printf "--replicas=%.0f" (float64 $opDp.replicas) | quote }}
+            - {{ printf "--service-type=%s" (default "LoadBalancer" $service.type) | quote }}
+            - {{ printf "--admin-port=%.0f" (float64 $adminContainerPort) | quote }}
             - {{ printf "--admin-listen=%s" $adminListen | quote }}
-            - --report-replicas={{ .Values.reportReplicas }}
-            - --lease-namespace={{ .Release.Namespace }}
-            - --lease-name={{ .Release.Name }}-operator-leader
+            - {{ printf "--report-replicas=%v" .Values.reportReplicas | quote }}
+            - {{ printf "--lease-namespace=%s" .Release.Namespace | quote }}
+            - {{ printf "--lease-name=%s-operator-leader" .Release.Name | quote }}
             {{- if $isolateDpNs }}
             - --isolate-data-plane-namespace
             {{- end }}
             {{- if ne $secretLabelSelector "" }}
-            - --secret-label-selector={{ $secretLabelSelector }}
+            - {{ printf "--secret-label-selector=%s" $secretLabelSelector | quote }}
             {{- end }}
             {{- range $watchNamespaces }}
-            - --watch-namespace={{ . }}
+            - {{ printf "--watch-namespace=%s" . | quote }}
             {{- end }}
             {{- else }}
             {{- if eq .Values.mode "gateway" }}
             - gateway
-            - --gateway={{ .Release.Namespace }}/{{ default .Release.Name .Values.gateway.name }}
-            - --http-port={{ .Values.service.httpPort }}
-            - --https-port={{ .Values.service.httpsPort }}
+            - {{ printf "--gateway=%s/%s" .Release.Namespace (default .Release.Name $gateway.name) | quote }}
+            - {{ printf "--http-port=%.0f" (float64 (default 80 $service.httpPort)) | quote }}
+            - {{ printf "--https-port=%.0f" (float64 (default 443 $service.httpsPort)) | quote }}
             {{- range $gatewayExtraPorts }}
-            - --gateway-extra-ports={{ lower (default "http" .protocol) }}:{{ .port }}={{ default .port .containerPort }}
+            - {{ printf "--gateway-extra-ports=%s:%.0f=%.0f" (lower (default "http" .protocol)) (float64 .port) (float64 (default .port .containerPort)) | quote }}
             {{- end }}
             {{- else }}
             - ingress
-            - --ingress-class={{ .Values.ingressClass }}
+            - {{ printf "--ingress-class=%s" .Values.ingressClass | quote }}
             {{- end }}
-            - --http-listen={{ $httpListen }}
-            - --https-listen={{ $httpsListen }}
-            - --admin={{ $adminListen }}
-            {{- range .Values.watchNamespaces }}
-            - --watch-namespace={{ . }}
+            - {{ printf "--http-listen=%s" $httpListen | quote }}
+            - {{ printf "--https-listen=%s" $httpsListen | quote }}
+            - {{ printf "--admin=%s" $adminListen | quote }}
+            {{- range $watchNamespaces }}
+            - {{ printf "--watch-namespace=%s" . | quote }}
             {{- end }}
             {{- if ne $secretLabelSelector "" }}
-            - --secret-label-selector={{ $secretLabelSelector }}
+            - {{ printf "--secret-label-selector=%s" $secretLabelSelector | quote }}
             {{- end }}
-            - --publish-service={{ .Release.Namespace }}/{{ .Release.Name }}
-            {{- if .Values.rolloutMetrics.secret.name }}
+            - {{ printf "--publish-service=%s/%s" .Release.Namespace .Release.Name | quote }}
+            {{- if $rolloutMetricsSecret.name }}
             - --rollout-metrics-file=/etc/rgnix/release-metrics/metrics.json
             {{- end }}
-            {{- if .Values.admission.enabled }}
-            - --admission-listen={{ $admissionListen }}
+            {{- if $admission.enabled }}
+            - {{ printf "--admission-listen=%s" $admissionListen | quote }}
             - --admission-tls-cert=/etc/rgnix/admission/tls.crt
             - --admission-tls-key=/etc/rgnix/admission/tls.key
             {{- if $admissionClientCa.name }}
             - --admission-client-ca=/etc/rgnix/admission-client-ca/ca.crt
             {{- end }}
-            - --admission-controller-user=system:serviceaccount:{{ .Release.Namespace }}:{{ $saName }}
+            - {{ printf "--admission-controller-user=system:serviceaccount:%s:%s" .Release.Namespace $saName | quote }}
             {{- end }}
-            - --threads={{ .Values.threads }}
+            - {{ printf "--threads=%.0f" (float64 .Values.threads) | quote }}
             {{- if .Values.engine }}
-            - --engine={{ $engine }}
+            - {{ printf "--engine=%s" $engine | quote }}
             {{- end }}
             {{- if eq $engine "hyper" }}
-            - --hyper-max-connections={{ $hyper.maxConnections }}
-            - --hyper-max-connections-per-ip={{ $hyper.maxConnectionsPerIp | default 0 }}
-            - --hyper-max-connections-per-listener={{ $hyper.maxConnectionsPerListener | default 0 }}
-            - --hyper-max-handshakes={{ $hyper.maxHandshakes | default 0 }}
-            - --hyper-max-handshakes-per-ip={{ $hyper.maxHandshakesPerIp | default 0 }}
-            - --hyper-worker-stall-timeout-seconds={{ $hyper.workerStallTimeoutSeconds | default 5 }}
+            - {{ printf "--hyper-max-connections=%.0f" (float64 $hyper.maxConnections) | quote }}
+            - {{ printf "--hyper-max-connections-per-ip=%.0f" (float64 ($hyper.maxConnectionsPerIp | default 0)) | quote }}
+            - {{ printf "--hyper-max-connections-per-listener=%.0f" (float64 ($hyper.maxConnectionsPerListener | default 0)) | quote }}
+            - {{ printf "--hyper-max-handshakes=%.0f" (float64 ($hyper.maxHandshakes | default 0)) | quote }}
+            - {{ printf "--hyper-max-handshakes-per-ip=%.0f" (float64 ($hyper.maxHandshakesPerIp | default 0)) | quote }}
+            - {{ printf "--hyper-worker-stall-timeout-seconds=%.0f" (float64 ($hyper.workerStallTimeoutSeconds | default 5)) | quote }}
             {{- if $hyper.http3 }}
             - --hyper-http3
             {{- end }}
             {{- end }}
             {{- if $storage.cache.enabled }}
             - --cache-dir=/var/cache/rgnix/proxy
-            - --cache-max-size={{ $storage.cache.maxSizeBytes }}
+            - {{ printf "--cache-max-size=%.0f" (float64 $storage.cache.maxSizeBytes) | quote }}
             {{- if ne $storage.cache.keysSizeBytes nil }}
-            - --cache-keys-size={{ $storage.cache.keysSizeBytes }}
+            - {{ printf "--cache-keys-size=%.0f" (float64 $storage.cache.keysSizeBytes) | quote }}
             {{- end }}
-            - --cache-inactive-secs={{ $storage.cache.inactiveSeconds }}
+            - {{ printf "--cache-inactive-secs=%.0f" (float64 $storage.cache.inactiveSeconds) | quote }}
             {{- end }}
             {{- with $storage.uploadTemp.maxBytes }}
-            - --max-upload-temp-bytes={{ . | toJson | trimAll "\"" }}
+            - {{ printf "--max-upload-temp-bytes=%.0f" (float64 .) | quote }}
             {{- end }}
             {{- if $storage.uploadTemp.enabled }}
             - --upload-temp-dir=/var/cache/rgnix/uploads
             {{- end }}
             {{- range $artifacts.allowedRegistries }}
-            - --allowed-artifact-registry={{ . }}
+            - {{ printf "--allowed-artifact-registry=%s" . | quote }}
             {{- end }}
             {{- range $artifacts.allowedHosts }}
-            - --allowed-artifact-host={{ . }}
+            - {{ printf "--allowed-artifact-host=%s" . | quote }}
             {{- end }}
             {{- if $artifacts.cache.enabled }}
             - --plugin-cache-dir=/var/cache/rgnix/plugins
-            - --plugin-cache-max-bytes={{ $artifacts.cache.maxSizeBytes }}
+            - {{ printf "--plugin-cache-max-bytes=%.0f" (float64 $artifacts.cache.maxSizeBytes) | quote }}
             {{- end }}
             {{- if $artifacts.caConfigMap.name }}
             - --artifact-ca-file=/etc/rgnix/artifact-ca/ca.crt
@@ -800,61 +819,61 @@ spec:
             - --admin-tls-key=/etc/rgnix/admin-tls/tls.key
             {{- end }}
             {{- if $xdpBan.enabled }}
-            - --ebpf-ban-socket={{ printf "%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename }}
+            - {{ printf "--ebpf-ban-socket=%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename | quote }}
             {{- end }}
             {{- if ne .Values.upstreamKeepalivePoolSize nil }}
-            - --upstream-keepalive-pool-size={{ .Values.upstreamKeepalivePoolSize }}
+            - {{ printf "--upstream-keepalive-pool-size=%.0f" (float64 .Values.upstreamKeepalivePoolSize) | quote }}
             {{- end }}
             {{- if $shutdown.enabled }}
-            - --drain-file={{ $drainFile }}
-            - --shutdown-grace-seconds={{ $shutdown.graceSeconds }}
-            - --shutdown-timeout-seconds={{ $shutdown.timeoutSeconds }}
+            - {{ printf "--drain-file=%s" $drainFile | quote }}
+            - {{ printf "--shutdown-grace-seconds=%.0f" (float64 $shutdown.graceSeconds) | quote }}
+            - {{ printf "--shutdown-timeout-seconds=%.0f" (float64 $shutdown.timeoutSeconds) | quote }}
             {{- end }}
             {{- if .Values.reportReplicas }}
             - --report-replicas
             {{- end }}
-            - --max-inflight={{ .Values.maxInflight }}
-            - --max-plugin-instances={{ .Values.maxPluginInstances }}
+            - {{ printf "--max-inflight=%.0f" (float64 .Values.maxInflight) | quote }}
+            - {{ printf "--max-plugin-instances=%.0f" (float64 .Values.maxPluginInstances) | quote }}
             {{- if ne .Values.maxMirrors nil }}
-            - --max-mirrors={{ .Values.maxMirrors }}
+            - {{ printf "--max-mirrors=%.0f" (float64 .Values.maxMirrors) | quote }}
             {{- end }}
             {{- if ne .Values.rateLimitTableCapacity nil }}
-            - --rate-limit-table-capacity={{ .Values.rateLimitTableCapacity }}
+            - {{ printf "--rate-limit-table-capacity=%.0f" (float64 .Values.rateLimitTableCapacity) | quote }}
             {{- end }}
             {{- if ne $defense.taintTableCapacity nil }}
-            - --taint-table-capacity={{ $defense.taintTableCapacity }}
+            - {{ printf "--taint-table-capacity=%.0f" (float64 $defense.taintTableCapacity) | quote }}
             {{- end }}
             {{- if ne $defense.maxTarpitConcurrent nil }}
-            - --max-tarpit-concurrent={{ $defense.maxTarpitConcurrent }}
+            - {{ printf "--max-tarpit-concurrent=%.0f" (float64 $defense.maxTarpitConcurrent) | quote }}
             {{- end }}
             {{- if ne $defense.forensicRingCapacity nil }}
-            - --forensic-ring-capacity={{ $defense.forensicRingCapacity }}
+            - {{ printf "--forensic-ring-capacity=%.0f" (float64 $defense.forensicRingCapacity) | quote }}
             {{- end }}
-            - --upstream-max-fails={{ .Values.upstreamMaxFails }}
-            - --upstream-fail-timeout-secs={{ .Values.upstreamFailTimeoutSeconds }}
-            - --real-ip-header={{ .Values.forwarding.header }}
-            {{- range .Values.forwarding.trustedProxies }}
-            - --trusted-proxy={{ . }}
+            - {{ printf "--upstream-max-fails=%.0f" (float64 .Values.upstreamMaxFails) | quote }}
+            - {{ printf "--upstream-fail-timeout-secs=%.0f" (float64 .Values.upstreamFailTimeoutSeconds) | quote }}
+            - {{ printf "--real-ip-header=%s" (default "X-Forwarded-For" $forwarding.header) | quote }}
+            {{- range (default (list) $forwarding.trustedProxies) }}
+            - {{ printf "--trusted-proxy=%s" . | quote }}
             {{- end }}
-            {{- if .Values.forwarding.recursive }}
+            {{- if $forwarding.recursive }}
             - --real-ip-recursive
             {{- end }}
-            {{- if .Values.forwarding.proxyProtocol }}
+            {{- if $forwarding.proxyProtocol }}
             - --proxy-protocol
             {{- end }}
-            {{- if .Values.admin.usersSecret.name }}
+            {{- if $adminUsersSecret.name }}
             - --admin-users-file=/etc/rgnix/admin-users/users.json
             {{- end }}
-            {{- if .Values.admin.tokenSecret.name }}
+            {{- if $adminTokenSecret.name }}
             - --admin-token-file=/etc/rgnix/admin/token
             {{- end }}
-            {{- if .Values.admin.readTokenSecret.name }}
+            {{- if $adminReadTokenSecret.name }}
             - --admin-read-token-file=/etc/rgnix/admin-read/token
             {{- end }}
             {{- if gt $adminAuthMaxStale 0 }}
-            - --admin-auth-max-stale-seconds={{ $adminAuthMaxStale }}
+            - {{ printf "--admin-auth-max-stale-seconds=%.0f" (float64 $adminAuthMaxStale) | quote }}
             {{- end }}
-            {{- if .Values.tenancy.policyConfigMap.name }}
+            {{- if $tenancyPolicyCm.name }}
             - --tenant-policy-file=/etc/rgnix/tenancy/policy.json
             {{- end }}
             {{- if $pluginTrustCm.name }}
@@ -875,7 +894,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- with $experiments := .Values.metrics.experiments }}
+            {{- with $experiments := $metrics.experiments }}
             {{- if and (hasKey . "enabled") (not (kindIs "bool" .enabled)) }}
             {{- fail "metrics.experiments.enabled must be a boolean" }}
             {{- end }}
@@ -905,40 +924,40 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- if and (ne .Values.mode "operator") (or .Values.otlpLogs.endpoint .Values.otlpTraces.endpoint) }}
+            {{- if and (ne .Values.mode "operator") (or $otlpLogs.endpoint $otlpTraces.endpoint) }}
             - name: OTEL_SERVICE_NAME
-              value: {{ .Values.otlpLogs.serviceName | quote }}
+              value: {{ default "rgnix" $otlpLogs.serviceName | quote }}
             - name: OTEL_RESOURCE_ATTRIBUTES
-              value: {{ printf "k8s.namespace.name=%s,k8s.pod.name=$(POD_NAME)%s" .Release.Namespace (ternary (printf ",%s" .Values.otlpLogs.resourceAttributes) "" (ne .Values.otlpLogs.resourceAttributes "")) | quote }}
+              value: {{ printf "k8s.namespace.name=%s,k8s.pod.name=$(POD_NAME)%s" .Release.Namespace (ternary (printf ",%s" $otlpLogs.resourceAttributes) "" (ne (default "" $otlpLogs.resourceAttributes) "")) | quote }}
             {{- end }}
-            {{- if and (ne .Values.mode "operator") .Values.otlpLogs.endpoint }}
+            {{- if and (ne .Values.mode "operator") $otlpLogs.endpoint }}
             - name: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
-              value: {{ .Values.otlpLogs.endpoint | quote }}
-            {{- if .Values.otlpLogs.headersSecret.name }}
+              value: {{ $otlpLogs.endpoint | quote }}
+            {{- if $otlpLogsHeadersSecret.name }}
             - name: OTEL_EXPORTER_OTLP_LOGS_HEADERS
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.otlpLogs.headersSecret.name | quote }}
-                  key: {{ .Values.otlpLogs.headersSecret.key | quote }}
+                  name: {{ $otlpLogsHeadersSecret.name | quote }}
+                  key: {{ default "headers" $otlpLogsHeadersSecret.key | quote }}
             {{- end }}
-            {{- if .Values.otlpLogs.caConfigMap.name }}
+            {{- if $otlpLogsCaCm.name }}
             - name: OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE
               value: /etc/rgnix/otlp-ca/ca.crt
             {{- end }}
             {{- end }}
-            {{- if and (ne .Values.mode "operator") .Values.otlpTraces.endpoint }}
+            {{- if and (ne .Values.mode "operator") $otlpTraces.endpoint }}
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-              value: {{ .Values.otlpTraces.endpoint | quote }}
+              value: {{ $otlpTraces.endpoint | quote }}
             - name: RGNIX_TRACE_SAMPLE_RATIO
-              value: {{ .Values.otlpTraces.sampleRatio | quote }}
-            {{- if .Values.otlpTraces.headersSecret.name }}
+              value: {{ default "0.01" $otlpTraces.sampleRatio | quote }}
+            {{- if $otlpTracesHeadersSecret.name }}
             - name: OTEL_EXPORTER_OTLP_TRACES_HEADERS
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.otlpTraces.headersSecret.name | quote }}
-                  key: {{ .Values.otlpTraces.headersSecret.key | quote }}
+                  name: {{ $otlpTracesHeadersSecret.name | quote }}
+                  key: {{ default "headers" $otlpTracesHeadersSecret.key | quote }}
             {{- end }}
-            {{- if .Values.otlpTraces.caConfigMap.name }}
+            {{- if $otlpTracesCaCm.name }}
             - name: OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE
               value: /etc/rgnix/trace-ca/ca.crt
             {{- end }}
@@ -953,7 +972,7 @@ spec:
               drop: [ALL]
           ports:
             {{- if ne .Values.mode "operator" }}
-            {{- if .Values.admission.enabled }}
+            {{- if $admission.enabled }}
             - name: admission
               containerPort: {{ $admissionContainerPort }}
             {{- end }}
@@ -968,10 +987,10 @@ spec:
             {{- end }}
             {{- if eq .Values.mode "gateway" }}
             {{- range $gatewayExtraPorts }}
-            - name: {{ .name }}
+            - name: {{ .name | quote }}
               containerPort: {{ default .port .containerPort }}
             {{- if and $hyper.http3 (eq (lower (default "http" .protocol)) "https") }}
-            - name: {{ include "rgnix.udpPortName" .name }}
+            - name: {{ include "rgnix.udpPortName" . | quote }}
               containerPort: {{ default .port .containerPort }}
               protocol: UDP
             {{- end }}
@@ -1046,7 +1065,7 @@ spec:
             - name: xdp-ban-socket
               mountPath: {{ $xdpBan.hostPath | quote }}
             {{- end }}
-            {{- if .Values.admission.enabled }}
+            {{- if $admission.enabled }}
             - name: admission-tls
               mountPath: /etc/rgnix/admission
               readOnly: true
@@ -1056,22 +1075,22 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
-            {{- if .Values.rolloutMetrics.secret.name }}
+            {{- if $rolloutMetricsSecret.name }}
             - name: release-metrics
               mountPath: /etc/rgnix/release-metrics
               readOnly: true
             {{- end }}
-            {{- if .Values.admin.usersSecret.name }}
+            {{- if $adminUsersSecret.name }}
             - name: admin-users
               mountPath: /etc/rgnix/admin-users
               readOnly: true
             {{- end }}
-            {{- if .Values.admin.readTokenSecret.name }}
+            {{- if $adminReadTokenSecret.name }}
             - name: admin-read-token
               mountPath: /etc/rgnix/admin-read
               readOnly: true
             {{- end }}
-            {{- if .Values.tenancy.policyConfigMap.name }}
+            {{- if $tenancyPolicyCm.name }}
             - name: tenancy
               mountPath: /etc/rgnix/tenancy
               readOnly: true
@@ -1081,17 +1100,17 @@ spec:
               mountPath: /etc/rgnix/plugin-trust
               readOnly: true
             {{- end }}
-            {{- if and .Values.otlpLogs.endpoint .Values.otlpLogs.caConfigMap.name }}
+            {{- if and $otlpLogs.endpoint $otlpLogsCaCm.name }}
             - name: otlp-ca
               mountPath: /etc/rgnix/otlp-ca
               readOnly: true
             {{- end }}
-            {{- if and .Values.otlpTraces.endpoint .Values.otlpTraces.caConfigMap.name }}
+            {{- if and $otlpTraces.endpoint $otlpTracesCaCm.name }}
             - name: trace-ca
               mountPath: /etc/rgnix/trace-ca
               readOnly: true
             {{- end }}
-            {{- if .Values.admin.tokenSecret.name }}
+            {{- if $adminTokenSecret.name }}
             - name: admin-token
               mountPath: /etc/rgnix/admin
               readOnly: true
@@ -1099,10 +1118,10 @@ spec:
       volumes:
         - name: drain
           emptyDir: {}
-        {{- if .Values.admission.enabled }}
+        {{- if $admission.enabled }}
         - name: admission-tls
           secret:
-            secretName: {{ required "admission.tlsSecret is required" .Values.admission.tlsSecret | quote }}
+            secretName: {{ required "admission.tlsSecret is required" $admission.tlsSecret | quote }}
         {{- if $admissionClientCa.name }}
         - name: admission-client-ca
           configMap:
@@ -1112,36 +1131,36 @@ spec:
                 path: ca.crt
         {{- end }}
         {{- end }}
-        {{- if .Values.rolloutMetrics.secret.name }}
+        {{- if $rolloutMetricsSecret.name }}
         - name: release-metrics
           secret:
-            secretName: {{ .Values.rolloutMetrics.secret.name | quote }}
+            secretName: {{ $rolloutMetricsSecret.name | quote }}
             items:
-              - key: {{ .Values.rolloutMetrics.secret.key | quote }}
+              - key: {{ default "metrics.json" $rolloutMetricsSecret.key | quote }}
                 path: metrics.json
         {{- end }}
-        {{- if .Values.admin.usersSecret.name }}
+        {{- if $adminUsersSecret.name }}
         - name: admin-users
           secret:
-            secretName: {{ .Values.admin.usersSecret.name | quote }}
+            secretName: {{ $adminUsersSecret.name | quote }}
             items:
-              - key: {{ .Values.admin.usersSecret.key | quote }}
+              - key: {{ default "users.json" $adminUsersSecret.key | quote }}
                 path: users.json
         {{- end }}
-        {{- if .Values.admin.readTokenSecret.name }}
+        {{- if $adminReadTokenSecret.name }}
         - name: admin-read-token
           secret:
-            secretName: {{ .Values.admin.readTokenSecret.name | quote }}
+            secretName: {{ $adminReadTokenSecret.name | quote }}
             items:
-              - key: {{ .Values.admin.readTokenSecret.key | quote }}
+              - key: {{ default "token" $adminReadTokenSecret.key | quote }}
                 path: token
         {{- end }}
-        {{- if .Values.tenancy.policyConfigMap.name }}
+        {{- if $tenancyPolicyCm.name }}
         - name: tenancy
           configMap:
-            name: {{ .Values.tenancy.policyConfigMap.name | quote }}
+            name: {{ $tenancyPolicyCm.name | quote }}
             items:
-              - key: {{ .Values.tenancy.policyConfigMap.key | quote }}
+              - key: {{ default "policy.json" $tenancyPolicyCm.key | quote }}
                 path: policy.json
         {{- end }}
         {{- if $pluginTrustCm.name }}
@@ -1152,28 +1171,28 @@ spec:
               - key: {{ default "plugin-trust.json" $pluginTrustCm.key | quote }}
                 path: plugin-trust.json
         {{- end }}
-        {{- if and .Values.otlpLogs.endpoint .Values.otlpLogs.caConfigMap.name }}
+        {{- if and $otlpLogs.endpoint $otlpLogsCaCm.name }}
         - name: otlp-ca
           configMap:
-            name: {{ .Values.otlpLogs.caConfigMap.name | quote }}
+            name: {{ $otlpLogsCaCm.name | quote }}
             items:
-              - key: {{ .Values.otlpLogs.caConfigMap.key | quote }}
+              - key: {{ default "ca.crt" $otlpLogsCaCm.key | quote }}
                 path: ca.crt
         {{- end }}
-        {{- if and .Values.otlpTraces.endpoint .Values.otlpTraces.caConfigMap.name }}
+        {{- if and $otlpTraces.endpoint $otlpTracesCaCm.name }}
         - name: trace-ca
           configMap:
-            name: {{ .Values.otlpTraces.caConfigMap.name | quote }}
+            name: {{ $otlpTracesCaCm.name | quote }}
             items:
-              - key: {{ .Values.otlpTraces.caConfigMap.key | quote }}
+              - key: {{ default "ca.crt" $otlpTracesCaCm.key | quote }}
                 path: ca.crt
         {{- end }}
-        {{- if .Values.admin.tokenSecret.name }}
+        {{- if $adminTokenSecret.name }}
         - name: admin-token
           secret:
-            secretName: {{ .Values.admin.tokenSecret.name | quote }}
+            secretName: {{ $adminTokenSecret.name | quote }}
             items:
-              - key: {{ .Values.admin.tokenSecret.key | quote }}
+              - key: {{ default "token" $adminTokenSecret.key | quote }}
                 path: token
         {{- end }}
         {{- if or $storage.cache.enabled $storage.uploadTemp.enabled $artifacts.cache.enabled }}
@@ -1218,26 +1237,27 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}
-  {{- with .Values.service.annotations }}
+  {{- with $service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.type }}
-  {{- with .Values.service.ipFamilyPolicy }}
-  ipFamilyPolicy: {{ . }}
+  {{- $svcType := default "LoadBalancer" $service.type }}
+  type: {{ $svcType | quote }}
+  {{- with $service.ipFamilyPolicy }}
+  ipFamilyPolicy: {{ . | quote }}
   {{- end }}
-  {{- with .Values.service.ipFamilies }}
+  {{- with $service.ipFamilies }}
   ipFamilies:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- if or (eq .Values.service.type "LoadBalancer") (eq .Values.service.type "NodePort") }}
-  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- if or (eq $svcType "LoadBalancer") (eq $svcType "NodePort") }}
+  externalTrafficPolicy: {{ default "Local" $service.externalTrafficPolicy | quote }}
   {{- end }}
-  {{- if eq .Values.service.type "LoadBalancer" }}
-  allocateLoadBalancerNodePorts: {{ .Values.service.allocateLoadBalancerNodePorts }}
-  {{- if .Values.service.loadBalancerClass }}
-  loadBalancerClass: {{ .Values.service.loadBalancerClass }}
+  {{- if eq $svcType "LoadBalancer" }}
+  allocateLoadBalancerNodePorts: {{ ternary $service.allocateLoadBalancerNodePorts true (hasKey $service "allocateLoadBalancerNodePorts") }}
+  {{- if $service.loadBalancerClass }}
+  loadBalancerClass: {{ $service.loadBalancerClass | quote }}
   {{- end }}
   {{- end }}
   selector:
@@ -1245,26 +1265,26 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
     - name: http
-      port: {{ .Values.service.httpPort }}
+      port: {{ default 80 $service.httpPort }}
       targetPort: http
     - name: https
-      port: {{ .Values.service.httpsPort }}
+      port: {{ default 443 $service.httpsPort }}
       targetPort: https
     {{- if $hyper.http3 }}
     - name: http3
-      port: {{ .Values.service.httpsPort }}
+      port: {{ default 443 $service.httpsPort }}
       targetPort: http3
       protocol: UDP
     {{- end }}
     {{- if eq .Values.mode "gateway" }}
     {{- range $gatewayExtraPorts }}
-    - name: {{ .name }}
+    - name: {{ .name | quote }}
       port: {{ .port }}
-      targetPort: {{ .name }}
+      targetPort: {{ .name | quote }}
     {{- if and $hyper.http3 (eq (lower (default "http" .protocol)) "https") }}
-    - name: {{ include "rgnix.udpPortName" .name }}
+    - name: {{ include "rgnix.udpPortName" . | quote }}
       port: {{ .port }}
-      targetPort: {{ include "rgnix.udpPortName" .name }}
+      targetPort: {{ include "rgnix.udpPortName" . | quote }}
       protocol: UDP
     {{- end }}
     {{- end }}
@@ -1288,7 +1308,7 @@ spec:
       app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
-{{- if and .Values.admission.enabled (ne .Values.mode "operator") }}
+{{- if and $admission.enabled (ne .Values.mode "operator") }}
 ---
 apiVersion: v1
 kind: Service
@@ -1303,23 +1323,23 @@ spec:
       port: 443
       targetPort: admission
 {{- end }}
-{{- if and .Values.admission.enabled .Values.admission.register (ne .Values.mode "operator") }}
+{{- if and $admission.enabled $admission.register (ne .Values.mode "operator") }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
   name: {{ .Release.Namespace }}-{{ .Release.Name }}
-  {{- if .Values.admission.certManagerCertificate }}
+  {{- if $admission.certManagerCertificate }}
   annotations:
-    cert-manager.io/inject-ca-from: {{ printf "%s/%s" .Release.Namespace .Values.admission.certManagerCertificate | quote }}
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" .Release.Namespace $admission.certManagerCertificate | quote }}
   {{- end }}
 webhooks:
   - name: {{ .Values.mode }}.rgnix.io
     admissionReviewVersions: [v1]
     sideEffects: None
-    failurePolicy: {{ .Values.admission.failurePolicy }}
+    failurePolicy: {{ default "Fail" $admission.failurePolicy | quote }}
     matchPolicy: Equivalent
-    timeoutSeconds: {{ default 10 .Values.admission.timeoutSeconds }}
+    timeoutSeconds: {{ default 10 $admission.timeoutSeconds }}
     matchConditions:
       - name: selected-controller
         expression: >-
@@ -1328,25 +1348,25 @@ webhooks:
             (request.kind.group == 'rgnix.io' && request.kind.kind in ['RoutePolicy', 'SecurityPolicy'] ?
               true :
               request.kind.kind == 'Gateway' ?
-                o.metadata.namespace == {{ .Release.Namespace | squote }} && o.metadata.name == {{ default .Release.Name .Values.gateway.name | squote }} :
+                o.metadata.namespace == {{ .Release.Namespace | squote }} && o.metadata.name == {{ default .Release.Name $gateway.name | squote }} :
                 has(o.spec.parentRefs) && o.spec.parentRefs.exists(p,
                   (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
                   (!has(p.kind) || p.kind == 'Gateway') &&
-                  p.name == {{ default .Release.Name .Values.gateway.name | squote }} &&
+                  p.name == {{ default .Release.Name $gateway.name | squote }} &&
                   (has(p.namespace) ? p.namespace : o.metadata.namespace) == {{ .Release.Namespace | squote }})))
           {{- else }}
           [object, oldObject].exists(o, o != null &&
             (has(o.spec.ingressClassName) ? o.spec.ingressClassName == {{ .Values.ingressClass | squote }} : {{ .Values.defaultIngressClass }}))
           {{- end }}
-    {{- if .Values.watchNamespaces }}
+    {{- if $watchNamespaces }}
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: In
-          values: {{ if eq .Values.mode "gateway" }}{{ append .Values.watchNamespaces .Release.Namespace | uniq | toJson }}{{ else }}{{ .Values.watchNamespaces | toJson }}{{ end }}
+          values: {{ if eq .Values.mode "gateway" }}{{ append $watchNamespaces .Release.Namespace | uniq | toJson }}{{ else }}{{ $watchNamespaces | toJson }}{{ end }}
     {{- else }}
     namespaceSelector:
-      {{- toYaml .Values.admission.namespaceSelector | nindent 6 }}
+      {{- toYaml (default dict $admission.namespaceSelector) | nindent 6 }}
     {{- end }}
     clientConfig:
       service:
@@ -1354,8 +1374,8 @@ webhooks:
         name: {{ .Release.Name }}-admission
         path: /admission/{{ .Values.mode }}
         port: 443
-      {{- if not .Values.admission.certManagerCertificate }}
-      caBundle: {{ required "admission.caBundle is required" .Values.admission.caBundle | quote }}
+      {{- if not $admission.certManagerCertificate }}
+      caBundle: {{ required "admission.caBundle is required" $admission.caBundle | quote }}
       {{- end }}
     rules:
       {{- if eq .Values.mode "gateway" }}

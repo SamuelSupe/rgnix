@@ -270,7 +270,8 @@ fn resolve_same_origin_uri(
     base_uri: &str,
 ) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 8192 || authority.is_empty() {
+    let max_len = cache::max_cache_key_len();
+    if trimmed.is_empty() || trimmed.len() > max_len || authority.is_empty() {
         return None;
     }
     let scheme = if scheme.is_empty() { "http" } else { scheme };
@@ -300,7 +301,7 @@ fn resolve_same_origin_uri(
         out.push('?');
         out.push_str(query);
     }
-    if out.len() > 8192 {
+    if out.len() > max_len {
         return None;
     }
     Some(out)
@@ -394,7 +395,7 @@ pub(super) async fn begin(
         } else {
             scope_cache_key(ctx, expand_default_key(ctx, target))
         };
-        let key = if !raw_key.is_empty() && raw_key.len() <= 8192 {
+        let key = if !raw_key.is_empty() && raw_key.len() <= cache::max_cache_key_len() {
             cache::digest(&raw_key)
         } else {
             String::new()
@@ -430,7 +431,7 @@ pub(super) async fn begin(
         return Decision::Forward(None);
     }
     let key = expand_cache_key(policy, ctx, target);
-    if key.is_empty() || key.len() > 8192 {
+    if key.is_empty() || key.len() > cache::max_cache_key_len() {
         ctx.cache_status = Some("BYPASS");
         return Decision::Forward(None);
     }

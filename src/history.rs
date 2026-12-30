@@ -17,7 +17,35 @@ use std::{
     sync::Arc,
 };
 
-const ENCRYPTED_HISTORY_FORMAT: &str = "rgnix-history-enc-v1";
+pub const ENCRYPTED_HISTORY_FORMAT: &str = "rgnix-history-enc-v1";
+
+/// Plug-in cipher for encrypting and decrypting standalone `history.json` journals.
+///
+/// The built-in implementation is [`HistoryKeyRing`] (`rgnix-history-enc-v1`).
+/// External callers (e.g., KMS/Vault/HSM envelope ciphers) can attach a custom
+/// cipher via [`HistoryOptions::cipher`].
+pub trait HistoryCipher: Send + Sync {
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>>;
+    fn decrypt(&self, encoded: &[u8]) -> Result<Vec<u8>>;
+    fn is_encrypted(&self, encoded: &[u8]) -> bool {
+        looks_like_encrypted_envelope(encoded)
+    }
+}
+
+fn looks_like_encrypted_envelope(encoded: &[u8]) -> bool {
+    if serde_json::from_slice::<EncryptedEnvelope>(encoded).is_ok() {
+        return true;
+    }
+    serde_json::from_slice::<serde_json::Value>(encoded)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|obj| {
+            obj.get("format")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|f| f.contains("-history-"))
+                && obj.get("ciphertext").is_some()
+        })
+}
 
 #[derive(Clone, Default)]
 pub struct HistoryOptions {
@@ -25,6 +53,7 @@ pub struct HistoryOptions {
     pub secret_mode: SecretMode,
     pub key_file: Option<PathBuf>,
     pub max_secret_revisions: Option<usize>,
+    pub cipher: Option<Arc<dyn HistoryCipher>>,
 }
 
 #[derive(Clone)]
@@ -40,14 +69,14 @@ struct KeyRingJson {
     keys: BTreeMap<String, String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EncryptedEnvelope {
-    format: String,
-    key_id: String,
-    nonce: String,
-    ciphertext: String,
-    tag: String,
+pub struct EncryptedEnvelope {
+    pub format: String,
+    pub key_id: String,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub tag: String,
 }
 
 fn decode_key_material(raw: &str) -> Result<[u8; 32]> {
@@ -171,6 +200,34 @@ impl HistoryKeyRing {
     }
 }
 
+impl HistoryCipher for HistoryKeyRing {
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        HistoryKeyRing::encrypt(self, plaintext)
+    }
+
+    fn decrypt(&self, encoded: &[u8]) -> Result<Vec<u8>> {
+        let env: EncryptedEnvelope = serde_json::from_slice(encoded)
+            .context("parse encrypted history envelope (rgnix-history-enc-v1)")?;
+        HistoryKeyRing::decrypt(self, &env)
+    }
+
+    fn is_encrypted(&self, encoded: &[u8]) -> bool {
+        serde_json::from_slice::<EncryptedEnvelope>(encoded).is_ok()
+    }
+}
+
+fn resolve_cipher(options: &HistoryOptions) -> Result<Option<Arc<dyn HistoryCipher>>> {
+    if let Some(cipher) = &options.cipher {
+        return Ok(Some(cipher.clone()));
+    }
+    Ok(options
+        .key_file
+        .as_deref()
+        .map(HistoryKeyRing::load)
+        .transpose()?
+        .map(|kr| Arc::new(kr) as Arc<dyn HistoryCipher>))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Revision {
     version: u64,
@@ -184,7 +241,7 @@ struct Journal {
 pub struct History {
     directory: PathBuf,
     journal: Journal,
-    keyring: Option<HistoryKeyRing>,
+    cipher: Option<Arc<dyn HistoryCipher>>,
     max_secret_revisions: Option<usize>,
     _lock: File,
 }
@@ -205,18 +262,25 @@ fn lock_timeout_ms() -> u64 {
     crate::runtime::env_parse_clamped("RGNIX_HISTORY_LOCK_TIMEOUT_MS", 250u64, 25, 30_000)
 }
 
-fn read(directory: &Path, keyring: Option<&HistoryKeyRing>) -> Result<Option<Journal>> {
+fn read(directory: &Path, cipher: Option<&dyn HistoryCipher>) -> Result<Option<Journal>> {
     let path = directory.join("history.json");
     if !path.exists() {
         return Ok(None);
     }
     let read_cap = max_history_bytes().saturating_mul(3) / 2;
     let bytes = crate::controls::read_bounded(&path, read_cap.max(96 * 1024 * 1024))?;
-    let plaintext = if let Ok(env) = serde_json::from_slice::<EncryptedEnvelope>(&bytes) {
-        let Some(kr) = keyring else {
-            bail!("history.json is encrypted; provide --history-key-file to open it");
-        };
-        kr.decrypt(&env)?
+    let plaintext = if let Some(cipher) = cipher {
+        if cipher.is_encrypted(&bytes) || looks_like_encrypted_envelope(&bytes) {
+            cipher.decrypt(&bytes)?
+        } else {
+            bail!(
+                "history.json is unencrypted plaintext; refusing to bypass --history-key-file AEAD verification"
+            );
+        }
+    } else if looks_like_encrypted_envelope(&bytes) {
+        bail!(
+            "history.json is encrypted; provide --history-key-file or a configured history cipher to open it"
+        );
     } else {
         bytes
     };
@@ -228,12 +292,46 @@ fn read(directory: &Path, keyring: Option<&HistoryKeyRing>) -> Result<Option<Jou
     );
     Ok(Some(journal))
 }
-fn encode_journal(journal: &Journal, keyring: Option<&HistoryKeyRing>) -> Result<Vec<u8>> {
+fn encode_journal(journal: &Journal, cipher: Option<&dyn HistoryCipher>) -> Result<Vec<u8>> {
     let raw = serde_json::to_vec(journal)?;
-    match keyring {
-        Some(kr) => kr.encrypt(&raw),
+    match cipher {
+        Some(c) => c.encrypt(&raw),
         None => Ok(raw),
     }
+}
+
+/// Re-encrypts (or migrates plaintext/legacy-encrypted) `history.json` under exclusive `flock`
+/// using `from` to read and `to` to re-encode atomically.
+pub fn rewrap_journal(
+    directory: &Path,
+    from: Option<&dyn HistoryCipher>,
+    to: Option<&dyn HistoryCipher>,
+) -> Result<serde_json::Value> {
+    ensure!(
+        directory.join("history.json").exists(),
+        "history directory does not contain history.json"
+    );
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join("lock"))?;
+    acquire_lock(&lock)?;
+    let journal =
+        read(directory, from)?.context("history directory does not contain history.json")?;
+    let encoded = encode_journal(&journal, to)?;
+    crate::controls::write_atomic(&directory.join("history.json"), &encoded, Some(0o600), true)?;
+    let versions: Vec<u64> = journal.revisions.iter().map(|r| r.version).collect();
+    Ok(serde_json::json!({
+        "kind": "history-rewrap",
+        "history_dir": directory,
+        "source": journal.source,
+        "encrypted": to.is_some(),
+        "revisions": versions.len(),
+        "versions": versions,
+    }))
 }
 fn canonical_or_parent(path: &Path) -> Option<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
@@ -294,13 +392,9 @@ pub fn initial_with_options(
     options: &HistoryOptions,
     compiler: &Compiler,
 ) -> Result<RuntimeSnapshot> {
-    let keyring = options
-        .key_file
-        .as_deref()
-        .map(HistoryKeyRing::load)
-        .transpose()?;
+    let cipher = resolve_cipher(options)?;
     if let Some(directory) = directory
-        && let Some(journal) = read(directory, keyring.as_ref())?
+        && let Some(journal) = read(directory, cipher.as_deref())?
     {
         ensure!(
             matches_source(&journal.source, source, options.migrate_from.as_deref()),
@@ -354,6 +448,7 @@ pub fn migrate_with_key(
     let logical = std::path::absolute(source)?;
     let previous = previous.map(std::path::absolute).transpose()?;
     let keyring = key_file.map(HistoryKeyRing::load).transpose()?;
+    let cipher_ref = keyring.as_ref().map(|kr| kr as &dyn HistoryCipher);
     std::fs::metadata(&logical)
         .with_context(|| format!("configuration file not found: {}", logical.display()))?;
     ensure!(
@@ -368,8 +463,8 @@ pub fn migrate_with_key(
         .mode(0o600)
         .open(directory.join("lock"))?;
     acquire_lock(&lock)?;
-    let mut journal = read(directory, keyring.as_ref())?
-        .context("history directory does not contain history.json")?;
+    let mut journal =
+        read(directory, cipher_ref)?.context("history directory does not contain history.json")?;
     ensure!(
         matches_source(&journal.source, &logical, previous.as_deref()),
         "{}",
@@ -379,7 +474,7 @@ pub fn migrate_with_key(
     let migrated = previous_source != logical;
     if migrated {
         journal.source = logical.clone();
-        let encoded = encode_journal(&journal, keyring.as_ref())?;
+        let encoded = encode_journal(&journal, cipher_ref)?;
         crate::controls::write_atomic(
             &directory.join("history.json"),
             &encoded,
@@ -428,6 +523,7 @@ pub fn purge_secrets(directory: &Path, key_file: Option<&Path>) -> Result<serde_
         "history directory does not contain history.json"
     );
     let keyring = key_file.map(HistoryKeyRing::load).transpose()?;
+    let cipher_ref = keyring.as_ref().map(|kr| kr as &dyn HistoryCipher);
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -436,8 +532,8 @@ pub fn purge_secrets(directory: &Path, key_file: Option<&Path>) -> Result<serde_
         .mode(0o600)
         .open(directory.join("lock"))?;
     acquire_lock(&lock)?;
-    let mut journal = read(directory, keyring.as_ref())?
-        .context("history directory does not contain history.json")?;
+    let mut journal =
+        read(directory, cipher_ref)?.context("history directory does not contain history.json")?;
     let mut purged_assets = 0usize;
     let mut affected_revisions = 0usize;
     for rev in &mut journal.revisions {
@@ -449,7 +545,7 @@ pub fn purge_secrets(directory: &Path, key_file: Option<&Path>) -> Result<serde_
             rev.bundle = Arc::new(cloned);
         }
     }
-    let encoded = encode_journal(&journal, keyring.as_ref())?;
+    let encoded = encode_journal(&journal, cipher_ref)?;
     crate::controls::write_atomic(&directory.join("history.json"), &encoded, Some(0o600), true)?;
     Ok(serde_json::json!({
         "kind": "history-purge-secrets",
@@ -484,11 +580,7 @@ impl History {
         source: &Path,
         options: &HistoryOptions,
     ) -> Result<Self> {
-        let keyring = options
-            .key_file
-            .as_deref()
-            .map(HistoryKeyRing::load)
-            .transpose()?;
+        let cipher = resolve_cipher(options)?;
         let existed = directory.exists();
         std::fs::create_dir_all(directory)?;
         if !existed {
@@ -507,7 +599,7 @@ impl History {
             .mode(0o600)
             .open(directory.join("lock"))?;
         acquire_lock(&lock)?;
-        let existing = read(directory, keyring.as_ref())?;
+        let existing = read(directory, cipher.as_deref())?;
         let had_existing = existing.is_some();
         let mut journal = existing.unwrap_or_else(|| Journal {
             source: source.into(),
@@ -521,7 +613,7 @@ impl History {
         if had_existing && journal.source != source {
             // Migrate legacy canonicalized paths to the stable logical symlink path.
             journal.source = source.into();
-            let encoded = encode_journal(&journal, keyring.as_ref())?;
+            let encoded = encode_journal(&journal, cipher.as_deref())?;
             crate::controls::write_atomic(
                 &directory.join("history.json"),
                 &encoded,
@@ -532,7 +624,7 @@ impl History {
         Ok(Self {
             directory: directory.into(),
             journal,
-            keyring,
+            cipher,
             max_secret_revisions: options.max_secret_revisions,
             _lock: lock,
         })
@@ -602,10 +694,10 @@ impl History {
             source: self.journal.source.clone(),
             revisions,
         };
-        let mut encoded = encode_journal(&journal, self.keyring.as_ref())?;
+        let mut encoded = encode_journal(&journal, self.cipher.as_deref())?;
         while encoded.len() > max_bytes && journal.revisions.len() > 1 {
             journal.revisions.remove(0);
-            encoded = encode_journal(&journal, self.keyring.as_ref())?;
+            encoded = encode_journal(&journal, self.cipher.as_deref())?;
         }
         ensure!(
             encoded.len() <= max_bytes,
@@ -1079,6 +1171,22 @@ mod tests {
         assert_eq!(mig_rep["versions"], serde_json::json!([1]));
         let h_after = History::open_with_options(&enc_mig_dir, &new_conf, &mig_opts)?;
         assert_eq!(h_after.versions(), vec![1]);
+
+        // 5) Plaintext downgrade attack: opening an unencrypted history.json when key_file is
+        //    configured must fail closed instead of silently trusting unauthenticated plaintext.
+        let plain_dir = dir.path().join("hist-plain-downgrade");
+        let mut h_plain = History::open(&plain_dir, &old_conf)?;
+        let mut ps = Arc::new(Bundle::capture(&old_conf)?).compile(&compiler, 1)?;
+        ps.version = 1;
+        h_plain.record(&ps)?;
+        drop(h_plain);
+        let err = History::open_with_options(&plain_dir, &old_conf, &mig_opts)
+            .err()
+            .expect("plaintext history.json must fail closed when keyring is configured");
+        assert!(
+            format!("{err:#}").contains("unencrypted"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 }

@@ -410,12 +410,20 @@ pub(crate) fn build(
     let mut l4_steady = std::mem::take(&mut history.typed.l4_steady);
     let prev_l4_routes = std::mem::take(&mut history.typed.l4_routes);
     let empty_counts = routes::Counts::new();
+    let empty_owners = BTreeMap::new();
 
     if !has_l7
         && !prepared_gw.3.2.is_empty()
         && l4::try_reuse_steady(
             &l4_steady,
-            (&prepared_gw, resources, options, &controls, &empty_counts),
+            (
+                &prepared_gw,
+                resources,
+                options,
+                &controls,
+                &empty_counts,
+                &empty_owners,
+            ),
             (None, &mut snapshot, &mut updates),
         )
     {
@@ -520,6 +528,7 @@ pub(crate) fn build(
                 options,
                 &controls,
                 &route_out.counts,
+                &route_out.domain_owners,
             ),
             (Some(&mut route_out.domains), &mut snapshot, &mut updates),
         ) {
@@ -532,6 +541,7 @@ pub(crate) fn build(
                 bidx: &backend_index,
                 controls: &controls,
                 seed_counts: &route_out.counts,
+                seed_owners: &route_out.domain_owners,
                 ts: ts.as_str(),
             };
             l4::process_l4_routes(

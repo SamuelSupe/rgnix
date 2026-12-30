@@ -363,7 +363,7 @@ impl Client {
                     .ok()
                     .map(|ip| SocketAddr::new(ip, port));
                 let sni_lower = if https {
-                    clean_host.to_ascii_lowercase()
+                    clean_host.trim_end_matches('.').to_ascii_lowercase()
                 } else {
                     String::new()
                 };
@@ -432,14 +432,15 @@ impl Client {
         }
 
         let tls_cfg = if https {
+            let sni_trimmed = sni_host.trim_end_matches('.');
             let mut transport = crate::upstream::Transport::default();
             transport.protocol = crate::upstream::Protocol::Http2;
-            transport.server_name = Some(sni_host.to_owned());
+            transport.server_name = Some(sni_trimmed.to_owned());
             if let Some(pem) = ca_pem {
                 transport.set_ca(pem.to_owned())?;
             }
             let connector = tls::connector(&transport)?;
-            Some((sni_host.to_owned(), connector))
+            Some((sni_trimmed.to_owned(), connector))
         } else {
             None
         };

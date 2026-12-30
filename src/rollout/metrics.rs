@@ -522,6 +522,39 @@ fn build_ca_client(ca_path: &Path) -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
+fn is_forbidden_metric_gate_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(dom)) => {
+            let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "metadata.google.internal" | "metadata.goog" | "instance-data"
+            )
+        }
+        Some(url::Host::Ipv4(v4)) => {
+            let o = v4.octets();
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || o == [169, 254, 169, 254]
+                || o == [100, 100, 100, 200]
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let o = v4.octets();
+                return v4.is_unspecified()
+                    || v4.is_link_local()
+                    || o == [169, 254, 169, 254]
+                    || o == [100, 100, 100, 200];
+            }
+            let s = v6.segments();
+            v6.is_unspecified()
+                || (s[0] & 0xffc0) == 0xfe80
+                || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+        None => true,
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metrics {
@@ -548,10 +581,11 @@ impl Metrics {
             ensure!(
                 matches!(url.scheme(), "http" | "https")
                     && url.host_str().is_some()
+                    && !is_forbidden_metric_gate_host(&url)
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.fragment().is_none(),
-                "metric gate requires HTTP(S) without URL credentials"
+                "metric gate requires HTTP(S) without URL credentials or cloud metadata host"
             );
             ensure!(
                 gate.pointer.starts_with('/') && gate.pointer.len() <= 512,
@@ -591,6 +625,12 @@ impl Metrics {
                 ensure!(
                     url.scheme() == "https",
                     "metric gate ca_file requires an https:// endpoint"
+                );
+                ensure!(
+                    !ca_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                    "metric gate ca_file must not contain parent directory traversal (`..`)"
                 );
                 let resolved = if ca_path.is_relative() {
                     base_dir.map_or_else(|| ca_path.clone(), |dir| dir.join(ca_path))
@@ -702,63 +742,61 @@ impl Poller {
             }
         }))
         .buffer_unordered(metric_gate_concurrency());
-        let mut batch = Vec::new();
+        let is_active = || self.0.controls.active.load().digest == state.digest;
         loop {
             let result =
                 tokio::select! { _=shutdown.changed()=>return false, result=checks.next()=>result };
             let Some((name, passed, checked)) = result else {
                 break;
             };
-            if self.0.controls.active.load().digest != state.digest {
+            if !is_active() {
                 // Discard stale observations if controls reloaded while probes were in flight.
                 return true;
             }
-            batch.push((name, passed, checked));
+            // Commit each gate observation immediately and evaluate referencing rollouts
+            // incrementally so one slow/timed-out gate cannot stall or expire fast gates.
+            let results = self
+                .0
+                .metric_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut results = results;
+            if !is_active() {
+                return true;
+            }
+            results.insert(
+                name.clone(),
+                Observation {
+                    digest: state.digest.clone(),
+                    passed,
+                    checked,
+                },
+            );
+            for rollout in self.0.rollouts.active() {
+                if !is_active() {
+                    return true;
+                }
+                if !rollout.policy.metric_gates.iter().any(|g| g == &name) {
+                    continue;
+                }
+                if rollout.evaluate_metrics_checked(&state.digest, &results, is_active) {
+                    self.0.telemetry.rollbacks.inc();
+                    log::warn!(
+                        "external metric triggered rollback for {} revision {}",
+                        rollout.owner,
+                        rollout.policy.revision
+                    );
+                }
+            }
         }
-        if self.0.controls.active.load().digest != state.digest {
-            return true;
-        }
-        {
+        if is_active() {
             let mut results = self
                 .0
                 .metric_results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if self.0.controls.active.load().digest != state.digest {
-                return true;
-            }
-            for (name, passed, checked) in batch {
-                results.insert(
-                    name,
-                    Observation {
-                        digest: state.digest.clone(),
-                        passed,
-                        checked,
-                    },
-                );
-            }
-            results.retain(|name, _| state.metrics.gates.contains_key(name));
-        }
-        let results = self
-            .0
-            .metric_results
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let is_active = || self.0.controls.active.load().digest == state.digest;
-        if !is_active() {
-            return true;
-        }
-        for rollout in self.0.rollouts.active() {
-            if !is_active() {
-                break;
-            }
-            if rollout.evaluate_metrics_checked(&state.digest, &results, is_active) {
-                self.0.telemetry.rollbacks.inc();
-                log::warn!(
-                    "external metric triggered rollback for {} revision {}",
-                    rollout.owner,
-                    rollout.policy.revision
-                );
+            if is_active() {
+                results.retain(|name, _| state.metrics.gates.contains_key(name));
             }
         }
         true
@@ -770,6 +808,7 @@ impl crate::runtime::BackgroundService for Poller {
     async fn start(&self, mut shutdown: crate::runtime::ShutdownWatch) {
         let mut tick =
             tokio::time::interval(std::time::Duration::from_secs(metric_gate_poll_secs()));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { _=shutdown.changed()=>break, _=tick.tick()=>{} }
             if !self.poll_once(&mut shutdown).await {

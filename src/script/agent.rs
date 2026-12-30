@@ -1947,13 +1947,18 @@ impl McpPolicy {
         let candidate = if raw.is_relative() {
             canon_root.join(raw)
         } else {
+            // Lexically reject absolute paths outside configured read_root before issuing any
+            // symlink_metadata/canonicalize syscalls to prevent a host path existence oracle.
+            ensure!(
+                raw.starts_with(&canon_root) || raw.starts_with(root),
+                "MCP_PATH_FORBIDDEN: path is outside configured read_root"
+            );
             raw.to_path_buf()
         };
         if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
             ensure!(
                 !meta.file_type().is_symlink(),
-                "MCP_PATH_FORBIDDEN: symlinks are not allowed ({})",
-                raw.display()
+                "MCP_PATH_FORBIDDEN: path is outside configured read_root"
             );
         }
         for base in [canon_root.as_path(), root] {
@@ -1965,8 +1970,7 @@ impl McpPolicy {
                         if let Ok(meta) = std::fs::symlink_metadata(&cur) {
                             ensure!(
                                 !meta.file_type().is_symlink(),
-                                "MCP_PATH_FORBIDDEN: symlinks are not allowed ({})",
-                                raw.display()
+                                "MCP_PATH_FORBIDDEN: path is outside configured read_root"
                             );
                         }
                     }
@@ -1974,17 +1978,13 @@ impl McpPolicy {
                 break;
             }
         }
-        let canon_target = candidate.canonicalize().map_err(|_| {
-            anyhow::anyhow!(
-                "MCP_PATH_FORBIDDEN: path does not exist or is outside configured read_root ({})",
-                raw.display()
-            )
-        })?;
-        ensure!(
-            canon_target.starts_with(&canon_root),
-            "MCP_PATH_FORBIDDEN: path escapes configured read_root ({})",
-            raw.display()
-        );
+        let canon_target = candidate
+            .canonicalize()
+            .ok()
+            .filter(|t| t.starts_with(&canon_root))
+            .ok_or_else(|| {
+                anyhow::anyhow!("MCP_PATH_FORBIDDEN: path is outside configured read_root")
+            })?;
         let meta = std::fs::metadata(&canon_target)
             .with_context(|| format!("stat {}", canon_target.display()))?;
         ensure!(
@@ -2050,10 +2050,19 @@ pub fn run_mcp_io_with_policy(
     writer: &mut impl Write,
     policy: &McpPolicy,
 ) -> Result<()> {
+    run_mcp_io_with_hook(reader, writer, policy, None)
+}
+
+pub fn run_mcp_io_with_hook(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    policy: &McpPolicy,
+    hook: Option<&dyn McpGovernanceHook>,
+) -> Result<()> {
     loop {
         match read_mcp_message(reader) {
             Ok(Some(msg)) => {
-                if let Some(reply) = handle_mcp_message_with_policy(&msg, policy) {
+                if let Some(reply) = handle_mcp_message_with_hook(&msg, policy, hook) {
                     writer.write_all(serde_json::to_string(&reply)?.as_bytes())?;
                     writer.write_all(b"\n")?;
                     writer.flush()?;
@@ -2189,6 +2198,214 @@ fn read_mcp_message(reader: &mut impl BufRead) -> std::result::Result<Option<Val
     }
 }
 
+/// Declarative MCP tool descriptor returned by `tools/list`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpToolSpec {
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+/// Decision returned by [`McpGovernanceHook::before_call`].
+#[derive(Clone, Debug)]
+pub enum McpBeforeDecision {
+    /// Proceed to tool execution using the supplied (possibly normalized) arguments.
+    Proceed(Value),
+    /// Short-circuit tool execution and return a structured JSON payload (e.g., approval ticket
+    /// or policy denial) without invoking the underlying tool handler.
+    ShortCircuit { payload: Value, ok: bool },
+}
+
+/// Pluggable governance and tool-extension hook for the MCP JSON-RPC dispatcher.
+pub trait McpGovernanceHook: Send + Sync {
+    fn server_name(&self) -> &str {
+        "rgnix-mcp"
+    }
+
+    fn protocol_version(&self) -> &str {
+        "2024-11-05"
+    }
+
+    fn extra_tools(&self) -> Vec<McpToolSpec> {
+        Vec::new()
+    }
+
+    fn filter_tools(&self, tools: Vec<McpToolSpec>) -> Vec<McpToolSpec> {
+        tools
+    }
+
+    fn before_call(&self, _tool: &str, args: &Value) -> Result<McpBeforeDecision> {
+        Ok(McpBeforeDecision::Proceed(args.clone()))
+    }
+
+    fn call_extra_tool(
+        &self,
+        _tool: &str,
+        _args: &Value,
+        _policy: &McpPolicy,
+    ) -> Result<Option<(Value, bool)>> {
+        Ok(None)
+    }
+
+    fn after_call(
+        &self,
+        _tool: &str,
+        _args: &Value,
+        _result: &Result<(Value, bool)>,
+    ) -> Result<Option<Value>> {
+        Ok(None)
+    }
+}
+
+/// Returns the built-in open-source MCP tool descriptors for the supplied `WriteGuard`.
+pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpToolSpec> {
+    let tool = |name: &str, desc: &str, req: &[&str], strs: &[&str], extra: &[(&str, Value)]| {
+        let mut props = serde_json::Map::new();
+        for &k in strs {
+            props.insert(k.into(), json!({"type": "string"}));
+        }
+        for (k, v) in extra {
+            props.insert((*k).into(), v.clone());
+        }
+        let mut schema = json!({"type": "object", "properties": props});
+        if !req.is_empty() {
+            schema["required"] = json!(req);
+        }
+        McpToolSpec {
+            name: name.into(),
+            description: desc.into(),
+            input_schema: schema,
+        }
+    };
+    let ty = |t: &str| json!({"type": t});
+    let def = |t: &str, v: Value| json!({"type": t, "default": v});
+    let mut tools = vec![
+        tool(
+            "rgnix_inspect_route",
+            "Inspect a K8s Gateway route contract (backends, Service labels, RGL API, capabilities, TTL, live status). Supports K8s API (k8s_namespace), local manifest, or admin_url.",
+            &[],
+            &[
+                "route",
+                "k8s_namespace",
+                "manifest_path",
+                "manifest_yaml",
+                "admin_url",
+                "token_file",
+                "ca_file",
+            ],
+            &[],
+        ),
+        tool(
+            "rgnix_verify_rgl",
+            "Verify Agent RGL script or scriptless declarative params.json rules: strict null-safety, capabilities (incl. allowProxy), TTL/warmup, unit tests, fuzz + fuel, corpus diff & preflight.",
+            &[],
+            &[
+                "source",
+                "source_path",
+                "before_source",
+                "validate_admin_url",
+                "validate_token_file",
+                "validate_manifest_yaml",
+            ],
+            &[
+                ("params", ty("object")),
+                ("contract", ty("object")),
+                ("strict", def("boolean", json!(true))),
+                (
+                    "fuzz_cases",
+                    json!({"type": "integer", "default": 100, "minimum": 0, "maximum": 1000}),
+                ),
+                ("max_fuel_pct", def("number", json!(50.0))),
+                ("tests", ty("object")),
+                ("before_params", ty("object")),
+                ("corpus", ty("array")),
+            ],
+        ),
+        tool(
+            "rgnix_wait_ready",
+            "Wait for Gateway replicas to converge on expected_sha256 via K8s RoutePolicy.status (preferred single-channel) or legacy admin_url.",
+            &["expected_sha256"],
+            &[
+                "k8s_namespace",
+                "route_policy",
+                "admin_url",
+                "token_file",
+                "expected_sha256",
+                "ca_file",
+            ],
+            &[
+                ("replicas", def("integer", json!(1))),
+                ("timeout_seconds", def("integer", json!(60))),
+            ],
+        ),
+        tool(
+            "rgnix_defense_inspect",
+            "Inspect a K8s SecurityPolicy (rgnix.io/v1beta1) or Standalone defense policy file, merged effective policy, sha256 digest, taint scope, and convergence status.",
+            &[],
+            &[
+                "k8s_namespace",
+                "policy",
+                "file_path",
+                "gateway_baseline_path",
+            ],
+            &[],
+        ),
+        tool(
+            "rgnix_defense_verify",
+            "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.",
+            &[],
+            &["policy_yaml", "file_path", "gateway_policy_yaml"],
+            &[
+                ("policy_json", ty("object")),
+                ("gateway_policy_json", ty("object")),
+                ("corpus", ty("array")),
+                ("attacks", ty("array")),
+            ],
+        ),
+        tool(
+            "rgnix_defense_wait",
+            "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.",
+            &["k8s_namespace", "policy", "expected_sha256"],
+            &["k8s_namespace", "policy", "expected_sha256"],
+            &[
+                ("replicas", def("integer", json!(1))),
+                ("timeout_seconds", def("integer", json!(60))),
+            ],
+        ),
+        tool(
+            "rgnix_defense_taint_list",
+            "Inspect live top tainted/trapped/banned sources and gossip peer status via the server-pinned rgnix Admin API.",
+            &[],
+            &["admin_url", "token_file", "ca_file"],
+            &[("limit", def("integer", json!(100)))],
+        ),
+        tool(
+            "rgnix_defense_events",
+            "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the server-pinned rgnix Admin API.",
+            &[],
+            &[
+                "admin_url",
+                "token_file",
+                "ca_file",
+                "route",
+                "action",
+                "ip",
+            ],
+            &[("limit", def("integer", json!(50)))],
+        ),
+    ];
+    if guard.enabled {
+        tools.extend([
+            tool("rgnix_defense_apply", "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.", &["reason"], &["k8s_namespace", "policy", "target_file", "manifest_yaml", "expected_sha256", "reason"], &[("spec", ty("object")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
+            tool("rgnix_defense_patch", "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.", &["ops", "reason"], &["k8s_namespace", "policy", "target_file", "expected_sha256", "reason"], &[("ops", ty("array")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
+            tool("rgnix_defense_rollback", "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).", &["reason"], &["k8s_namespace", "policy", "target_file", "history_dir", "to_sha256", "reason"], &[("emergency_observe", def("boolean", json!(false)))]),
+            tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP (or all entries) via the server-pinned rgnix Admin API, propagating gossip clear and XDP unban.", &["reason"], &["admin_url", "token_file", "ca_file", "ip", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
+        ]);
+    }
+    tools
+}
+
 pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
     handle_mcp_message_with_guard(msg, &crate::defense::cli::WriteGuard::default())
 }
@@ -2202,6 +2419,14 @@ pub fn handle_mcp_message_with_guard(
 }
 
 pub fn handle_mcp_message_with_policy(msg: &Value, policy: &McpPolicy) -> Option<Value> {
+    handle_mcp_message_with_hook(msg, policy, None)
+}
+
+pub fn handle_mcp_message_with_hook(
+    msg: &Value,
+    policy: &McpPolicy,
+    hook: Option<&dyn McpGovernanceHook>,
+) -> Option<Value> {
     let guard = &policy.guard;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
@@ -2209,58 +2434,74 @@ pub fn handle_mcp_message_with_policy(msg: &Value, policy: &McpPolicy) -> Option
         "initialize" => Some(json!({
             "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null),
             "result": {
-                "protocolVersion": "2024-11-05", "capabilities": { "tools": {} },
-                "serverInfo": { "name": "rgnix-mcp", "version": env!("CARGO_PKG_VERSION") }
+                "protocolVersion": hook.map_or("2024-11-05", |h| h.protocol_version()),
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": hook.map_or("rgnix-mcp", |h| h.server_name()),
+                    "version": env!("CARGO_PKG_VERSION")
+                }
             }
         })),
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}})),
         "tools/list" => id.map(|id| {
-            let tool = |name: &str, desc: &str, req: &[&str], strs: &[&str], extra: &[(&str, Value)]| {
-                let mut props = serde_json::Map::new();
-                for &k in strs {
-                    props.insert(k.into(), json!({"type": "string"}));
-                }
-                for (k, v) in extra {
-                    props.insert((*k).into(), v.clone());
-                }
-                let mut schema = json!({"type": "object", "properties": props});
-                if !req.is_empty() {
-                    schema["required"] = json!(req);
-                }
-                json!({"name": name, "description": desc, "inputSchema": schema})
-            };
-            let ty = |t: &str| json!({"type": t});
-            let def = |t: &str, v: Value| json!({"type": t, "default": v});
-            let mut tools = vec![
-                tool("rgnix_inspect_route", "Inspect a K8s Gateway route contract (backends, Service labels, RGL API, capabilities, TTL, live status). Supports K8s API (k8s_namespace), local manifest, or admin_url.", &[], &["route", "k8s_namespace", "manifest_path", "manifest_yaml", "admin_url", "token_file", "ca_file"], &[]),
-                tool("rgnix_verify_rgl", "Verify Agent RGL script or scriptless declarative params.json rules: strict null-safety, capabilities (incl. allowProxy), TTL/warmup, unit tests, fuzz + fuel, corpus diff & preflight.", &[], &["source", "source_path", "before_source", "validate_admin_url", "validate_token_file", "validate_manifest_yaml"], &[
-                    ("params", ty("object")), ("contract", ty("object")), ("strict", def("boolean", json!(true))),
-                    ("fuzz_cases", json!({"type": "integer", "default": 100, "minimum": 0, "maximum": 1000})),
-                    ("max_fuel_pct", def("number", json!(50.0))), ("tests", ty("object")),
-                    ("before_params", ty("object")), ("corpus", ty("array")),
-                ]),
-                tool("rgnix_wait_ready", "Wait for Gateway replicas to converge on expected_sha256 via K8s RoutePolicy.status (preferred single-channel) or legacy admin_url.", &["expected_sha256"], &["k8s_namespace", "route_policy", "admin_url", "token_file", "expected_sha256", "ca_file"], &[("replicas", def("integer", json!(1))), ("timeout_seconds", def("integer", json!(60)))]),
-                tool("rgnix_defense_inspect", "Inspect a K8s SecurityPolicy (rgnix.io/v1beta1) or Standalone defense policy file, merged effective policy, sha256 digest, taint scope, and convergence status.", &[], &["k8s_namespace", "policy", "file_path", "gateway_baseline_path"], &[]),
-                tool("rgnix_defense_verify", "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.", &[], &["policy_yaml", "file_path", "gateway_policy_yaml"], &[("policy_json", ty("object")), ("gateway_policy_json", ty("object")), ("corpus", ty("array")), ("attacks", ty("array"))]),
-                tool("rgnix_defense_wait", "Wait for Gateway replicas to converge on a SecurityPolicy expected_sha256 via K8s SecurityPolicy.status.", &["k8s_namespace", "policy", "expected_sha256"], &["k8s_namespace", "policy", "expected_sha256"], &[("replicas", def("integer", json!(1))), ("timeout_seconds", def("integer", json!(60)))]),
-                tool("rgnix_defense_taint_list", "Inspect live top tainted/trapped/banned sources and gossip peer status via the server-pinned rgnix Admin API.", &[], &["admin_url", "token_file", "ca_file"], &[("limit", def("integer", json!(100)))]),
-                tool("rgnix_defense_events", "Query recent redacted WAF/honeypot forensic hit events from the live in-memory ring buffer via the server-pinned rgnix Admin API.", &[], &["admin_url", "token_file", "ca_file", "route", "action", "ip"], &[("limit", def("integer", json!(50)))]),
-            ];
-            if guard.enabled {
-                tools.extend([
-                    tool("rgnix_defense_apply", "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.", &["reason"], &["k8s_namespace", "policy", "target_file", "manifest_yaml", "expected_sha256", "reason"], &[("spec", ty("object")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
-                    tool("rgnix_defense_patch", "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.", &["ops", "reason"], &["k8s_namespace", "policy", "target_file", "expected_sha256", "reason"], &[("ops", ty("array")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
-                    tool("rgnix_defense_rollback", "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).", &["reason"], &["k8s_namespace", "policy", "target_file", "history_dir", "to_sha256", "reason"], &[("emergency_observe", def("boolean", json!(false)))]),
-                    tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP (or all entries) via the server-pinned rgnix Admin API, propagating gossip clear and XDP unban.", &["reason"], &["admin_url", "token_file", "ca_file", "ip", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
-                ]);
+            let mut tools = builtin_mcp_tools(guard);
+            if let Some(h) = hook {
+                tools.extend(h.extra_tools());
+                tools = h.filter_tools(tools);
             }
             json!({"jsonrpc": "2.0", "id": id, "result": { "tools": tools }})
         }),
         "tools/call" => id.map(|id| {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
-            let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_mcp_tool(name, &args, policy) {
+            let raw_args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+            let effective_args = if let Some(h) = hook {
+                match h.before_call(name, &raw_args) {
+                    Ok(McpBeforeDecision::Proceed(args)) => args,
+                    Ok(McpBeforeDecision::ShortCircuit { payload, ok }) => {
+                        return json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                                "isError": !ok
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        return json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("{err:#}") }],
+                                "isError": true
+                            }
+                        });
+                    }
+                }
+            } else {
+                raw_args
+            };
+            let exec_result = if let Some(h) = hook {
+                match h.call_extra_tool(name, &effective_args, policy) {
+                    Ok(Some(res)) => Ok(res),
+                    Ok(None) => dispatch_mcp_tool(name, &effective_args, policy),
+                    Err(err) => Err(err),
+                }
+            } else {
+                dispatch_mcp_tool(name, &effective_args, policy)
+            };
+            let final_result = if let Some(h) = hook {
+                match h.after_call(name, &effective_args, &exec_result) {
+                    Ok(Some(augmented)) => match exec_result {
+                        Ok((_, ok)) => Ok((augmented, ok)),
+                        Err(_) => Ok((augmented, false)),
+                    },
+                    Ok(None) => exec_result,
+                    Err(err) => Err(err),
+                }
+            } else {
+                exec_result
+            };
+            match final_result {
                 Ok((val, ok)) => json!({
                     "jsonrpc": "2.0", "id": id,
                     "result": { "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "isError": !ok }

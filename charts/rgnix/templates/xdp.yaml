@@ -1,17 +1,18 @@
-{{- if .Values.xdp.enabled }}
-{{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) (default dict .Values.xdp)) }}
-{{- $xdpHostPaths := mergeOverwrite (dict "bpf" "/sys/fs/bpf" "locks" "/run/rgnix-xdp" "history" "/var/lib/rgnix-xdp") (dig "hostPaths" (dict) (default dict .Values.xdp)) }}
-{{- $xdpProbes := mergeOverwrite (dict "readiness" (dict "periodSeconds" 5) "liveness" (dict "periodSeconds" 10)) (dig "probes" (dict) (default dict .Values.xdp)) }}
-{{- $xdpPullSecrets := default .Values.imagePullSecrets .Values.xdp.imagePullSecrets }}
-{{- $xdpInitRes := ternary .Values.xdp.initResources .Values.xdp.resources (gt (len (default dict .Values.xdp.initResources)) 0) }}
+{{- $xdp := default dict .Values.xdp }}
+{{- if $xdp.enabled }}
+{{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) $xdp) }}
+{{- $xdpHostPaths := mergeOverwrite (dict "bpf" "/sys/fs/bpf" "locks" "/run/rgnix-xdp" "history" "/var/lib/rgnix-xdp") (dig "hostPaths" (dict) $xdp) }}
+{{- $xdpProbes := mergeOverwrite (dict "readiness" (dict "periodSeconds" 5) "liveness" (dict "periodSeconds" 10)) (dig "probes" (dict) $xdp) }}
+{{- $xdpPullSecrets := default .Values.imagePullSecrets $xdp.imagePullSecrets }}
+{{- $xdpInitRes := ternary $xdp.initResources $xdp.resources (gt (len (default dict $xdp.initResources)) 0) }}
 {{- $banGid := 10101 }}
-{{- if ne (dig "banSocketGid" nil (default dict .Values.xdp)) nil }}
-{{- $banGid = dig "banSocketGid" 10101 (default dict .Values.xdp) }}
+{{- if ne (dig "banSocketGid" nil $xdp) nil }}
+{{- $banGid = dig "banSocketGid" 10101 $xdp }}
 {{- end }}
-{{- if ne (dig "banSocket" "gid" nil (default dict .Values.xdp)) nil }}
-{{- $banGid = dig "banSocket" "gid" 10101 (default dict .Values.xdp) }}
+{{- if ne (dig "banSocket" "gid" nil $xdp) nil }}
+{{- $banGid = dig "banSocket" "gid" 10101 $xdp }}
 {{- end }}
-{{- $image := printf "%s:%s" .Values.xdp.image.repository (required "xdp.image.tag must select an image matching the compiled XDP policy ABI" .Values.xdp.image.tag) }}
+{{- $image := printf "%s:%s" $xdp.image.repository (required "xdp.image.tag must select an image matching the compiled XDP policy ABI" $xdp.image.tag) }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -61,7 +62,7 @@ spec:
       initContainers:
         - name: verify-policy
           image: {{ $image | quote }}
-          imagePullPolicy: {{ .Values.xdp.image.pullPolicy }}
+          imagePullPolicy: {{ .Values.xdp.image.pullPolicy | quote }}
           args: [xdp, check, {{ printf "/policy/%s" .Values.xdp.policyKey | quote }}, --config, {{ printf "/policy/%s" .Values.xdp.configKey | quote }}, --kernel]
           securityContext:
             runAsUser: 0
@@ -81,7 +82,7 @@ spec:
       containers:
         - name: xdp
           image: {{ $image | quote }}
-          imagePullPolicy: {{ .Values.xdp.image.pullPolicy }}
+          imagePullPolicy: {{ .Values.xdp.image.pullPolicy | quote }}
           args:
             - xdp
             - run
@@ -107,7 +108,7 @@ spec:
             - --ban-socket
             - {{ printf "%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename | quote }}
             - --ban-socket-gid
-            - {{ $banGid | quote }}
+            - {{ printf "%.0f" (float64 $banGid) | quote }}
             {{- end }}
             {{- range .Values.xdp.extraArgs }}
             - {{ . | quote }}
@@ -129,7 +130,7 @@ spec:
             - name: OTEL_EXPORTER_OTLP_LOGS_HEADERS
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.xdp.otlpHeadersSecret }}
+                  name: {{ .Values.xdp.otlpHeadersSecret | quote }}
                   key: {{ default "headers" .Values.xdp.otlpHeadersSecretKey | quote }}
             {{- end }}
             {{- with .Values.xdp.extraEnv }}
@@ -180,7 +181,7 @@ spec:
       volumes:
         - name: policy
           configMap:
-            name: {{ required "xdp.policyConfigMap is required" .Values.xdp.policyConfigMap }}
+            name: {{ required "xdp.policyConfigMap is required" .Values.xdp.policyConfigMap | quote }}
         - name: bpf
           hostPath:
             path: {{ $xdpHostPaths.bpf | quote }}

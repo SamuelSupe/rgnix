@@ -1467,6 +1467,22 @@ pub fn apply_to_k8s(
         let api = k8s_api(ns).await?;
         let (prev, prev_sha, prev_raw, prev_rv) = if let Some(obj) = api.get_opt(name).await? {
             let ps = k8s_spec(&obj)?;
+            for r in &ps.target_refs {
+                guard.check_k8s_target(ns, r.kind.as_deref().unwrap_or(""))?;
+            }
+            ensure!(
+                ps.target_refs == spec.target_refs,
+                "DEFENSE_TARGET_MUTATION_FORBIDDEN: cannot change targetRefs of existing SecurityPolicy {ns}/{name}"
+            );
+            let baseline_changed = (ps.access_baseline.is_some()
+                && spec.access_baseline != ps.access_baseline)
+                || (ps.mirror_baseline.is_some() && spec.mirror_baseline != ps.mirror_baseline);
+            if baseline_changed {
+                ensure!(
+                    guard.allow_downgrade && allow_down,
+                    "DEFENSE_DOWNGRADE_FORBIDDEN: modifying or removing accessBaseline/mirrorBaseline requires --allow-downgrade"
+                );
+            }
             let p = ps.to_defense_policy();
             (
                 Some(p.clone()),
@@ -1551,18 +1567,15 @@ pub fn patch_k8s(
         "invalid Kubernetes SecurityPolicy name {name:?}"
     );
     let spec = k8s_spec(&k8s_get(ns, name)?)?;
+    for r in &spec.target_refs {
+        guard.check_k8s_target(ns, r.kind.as_deref().unwrap_or(""))?;
+    }
     let mut p = spec.to_defense_policy();
     apply_patch_ops(&mut p, ops)?;
-    apply_to_k8s(
-        ns,
-        name,
-        &K8sSpec::from_defense_policy(spec.target_refs, p),
-        guard,
-        exp,
-        reason,
-        dry_run,
-        allow_down,
-    )
+    let mut next = K8sSpec::from_defense_policy(spec.target_refs, p);
+    next.access_baseline = spec.access_baseline;
+    next.mirror_baseline = spec.mirror_baseline;
+    apply_to_k8s(ns, name, &next, guard, exp, reason, dry_run, allow_down)
 }
 
 pub fn rollback_k8s(

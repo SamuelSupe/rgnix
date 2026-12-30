@@ -647,7 +647,7 @@ fn build(
                     }
                     if let Some(auth) = policy_values
                         .get("rgnix.io/auth-service")
-                        .and_then(|v| policy::auth_service(v).ok())
+                        .and_then(|v| policy::auth_service_with_scheme(v).ok())
                     {
                         new_backends.insert(backend_alias(&auth.0));
                     }
@@ -716,8 +716,15 @@ fn build(
                     );
                 }
 
-                if let Some(ext) = &settings.traffic.external_rate {
+                if let Some(ext) = &mut settings.traffic.external_rate {
                     ext.validate_kubernetes_namespace(&ns)?;
+                    ext.validate_kubernetes_services(|tns, svc| {
+                        backends.service(tns, svc).is_some_and(|s| {
+                            s.spec.as_ref().and_then(|sp| sp.type_.as_deref())
+                                == Some("ExternalName")
+                        })
+                    })?;
+                    ext.normalize_kubernetes_endpoints()?;
                 }
                 policy::apply_resources(&mut settings, &policy_values, &resources, &backends, &ns)?;
                 Ok(settings.body_policy)
@@ -978,8 +985,18 @@ fn build(
             if let Some(accepted) = history.accepted.get(&uid) {
                 settings.body_policy = accepted.body_policy;
             }
-            if let Some(ext) = &settings.traffic.external_rate
-                && let Err(error) = ext.validate_kubernetes_namespace(&ns)
+            if let Some(ext) = &mut settings.traffic.external_rate
+                && let Err(error) = ext
+                    .validate_kubernetes_namespace(&ns)
+                    .and_then(|_| {
+                        ext.validate_kubernetes_services(|tns, svc| {
+                            backends.service(tns, svc).is_some_and(|s| {
+                                s.spec.as_ref().and_then(|sp| sp.type_.as_deref())
+                                    == Some("ExternalName")
+                            })
+                        })
+                    })
+                    .and_then(|_| ext.normalize_kubernetes_endpoints())
             {
                 invalid = true;
                 push_diag(
@@ -1087,7 +1104,10 @@ fn build(
                     (None, Vec::new())
                 }
             };
-            if traffic_policy.as_ref().is_some_and(|p| p.has_mirrors()) {
+            let has_traffic_mirror = traffic_policy.as_ref().is_some_and(|p| p.has_mirrors());
+            let has_script_mirror =
+                script.is_some() && settings.script_policy.capabilities.allow_mirror;
+            if has_traffic_mirror {
                 if quota.is_some_and(|q| !q.allow_mirroring) {
                     invalid = true;
                     push_diag(
@@ -1096,36 +1116,39 @@ fn build(
                         "NamespaceQuota",
                         "administrator policy forbids mirroring",
                     );
-                } else if let Some(mp) = tenant_policy.and_then(|p| p.mirror_policy.as_ref()) {
-                    if let Some(pol) = &traffic_policy {
-                        for m in pol.all_mirrors() {
-                            let target_key = format!("{ns}/{}", m.service);
-                            if !mp.allows_target(&target_key) {
-                                invalid = true;
-                                push_diag(
-                                    &mut diagnostics,
-                                    ingress,
-                                    "PolicyLocked",
-                                    format!(
-                                        "PolicyLocked: traffic mirror target {target_key} is not allowed by platform mirror policy"
-                                    ),
-                                );
-                            }
+                } else if let Some(mp) = tenant_policy.and_then(|p| p.mirror_policy.as_ref())
+                    && let Some(pol) = &traffic_policy
+                {
+                    for m in pol.all_mirrors() {
+                        let target_key = format!("{ns}/{}", m.service);
+                        if !mp.allows_target(&target_key) {
+                            invalid = true;
+                            push_diag(
+                                &mut diagnostics,
+                                ingress,
+                                "PolicyLocked",
+                                format!(
+                                    "PolicyLocked: traffic mirror target {target_key} is not allowed by platform mirror policy"
+                                ),
+                            );
                         }
                     }
-                    if !invalid {
-                        match mp.apply_to_guard(settings.experiment.mirror_guard.take()) {
-                            Ok(g) => settings.experiment.mirror_guard = Some(g),
-                            Err(err) => {
-                                invalid = true;
-                                push_diag(
-                                    &mut diagnostics,
-                                    ingress,
-                                    "PolicyLocked",
-                                    format!("{err:#}"),
-                                );
-                            }
-                        }
+                }
+            }
+            if !invalid
+                && (has_traffic_mirror || has_script_mirror)
+                && let Some(mp) = tenant_policy.and_then(|p| p.mirror_policy.as_ref())
+            {
+                match mp.apply_to_guard(settings.experiment.mirror_guard.take()) {
+                    Ok(g) => settings.experiment.mirror_guard = Some(g),
+                    Err(err) => {
+                        invalid = true;
+                        push_diag(
+                            &mut diagnostics,
+                            ingress,
+                            "PolicyLocked",
+                            format!("{err:#}"),
+                        );
                     }
                 }
             }

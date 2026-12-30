@@ -444,6 +444,7 @@ pub fn serve(
             secret_mode: diagnostics.history_secret_mode,
             key_file: diagnostics.history_key_file.clone(),
             max_secret_revisions: diagnostics.history_max_secret_revisions,
+            cipher: None,
         };
         let mut durable = crate::history::History::open_with_options(directory, path, &hist_opts)?;
         durable.record(&snapshot)?;

@@ -1,7 +1,9 @@
-{{- if and .Values.metrics.serviceMonitor.enabled (not .Values.metrics.enabled) }}
+{{- $metrics := default dict .Values.metrics }}
+{{- $sm := default dict $metrics.serviceMonitor }}
+{{- if and $sm.enabled (not $metrics.enabled) }}
 {{- fail "metrics.serviceMonitor.enabled requires metrics.enabled" }}
 {{- end }}
-{{- if .Values.metrics.enabled }}
+{{- if $metrics.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -19,13 +21,13 @@ spec:
     - name: metrics
       port: {{ last (splitList ":" (default "0.0.0.0:9090" .Values.adminListen)) | int }}
       targetPort: admin
-{{- if .Values.metrics.serviceMonitor.enabled }}
+{{- if $sm.enabled }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: {{ .Release.Name }}
-  {{- with .Values.metrics.serviceMonitor.labels }}
+  {{- with $sm.labels }}
   labels:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -43,19 +45,19 @@ spec:
       path: /metrics
       {{- if dig "tlsSecret" "" (default dict .Values.admin) }}
       scheme: https
-      {{- with .Values.metrics.serviceMonitor.tlsConfig }}
+      {{- with $sm.tlsConfig }}
       tlsConfig:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- end }}
-      interval: {{ .Values.metrics.serviceMonitor.interval | quote }}
-      scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout | quote }}
-      honorLabels: {{ default false .Values.metrics.serviceMonitor.honorLabels }}
-      {{- with .Values.metrics.serviceMonitor.relabelings }}
+      interval: {{ default "15s" $sm.interval | quote }}
+      scrapeTimeout: {{ default "10s" $sm.scrapeTimeout | quote }}
+      honorLabels: {{ default false $sm.honorLabels }}
+      {{- with $sm.relabelings }}
       relabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.metrics.serviceMonitor.metricRelabelings }}
+      {{- with $sm.metricRelabelings }}
       metricRelabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}

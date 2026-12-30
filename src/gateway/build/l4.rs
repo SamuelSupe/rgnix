@@ -27,6 +27,7 @@ type RIn<'a> = (
     &'a Options,
     &'a crate::controls::State,
     &'a super::routes::Counts,
+    &'a BTreeMap<String, String>,
 );
 type ROut<'a> = (Option<&'a mut Doms>, &'a mut Snap, &'a mut Vec<Update>);
 pub(super) struct L4Ctx<'a> {
@@ -36,6 +37,7 @@ pub(super) struct L4Ctx<'a> {
     pub bidx: &'a Br<'a>,
     pub controls: &'a crate::controls::State,
     pub seed_counts: &'a super::routes::Counts,
+    pub seed_owners: &'a BTreeMap<String, String>,
     pub ts: &'a str,
 }
 const KS: &str = "TLSRoute TCPRoute Service EndpointSlice ReferenceGrant Namespace";
@@ -49,6 +51,7 @@ struct L4SteadyKey {
     namespaces: Vec<String>,
     controls_digest: String,
     seed_counts: super::routes::Counts,
+    seed_owners: BTreeMap<String, String>,
     snaps: Vec<Ov>,
 }
 #[derive(Clone, Default)]
@@ -129,7 +132,7 @@ fn within_l4_quota(
 }
 pub(super) fn try_reuse_steady(
     st: &L4Steady,
-    (pg, res, opt, controls, seed_counts): RIn<'_>,
+    (pg, res, opt, controls, seed_counts, seed_owners): RIn<'_>,
     o: ROut<'_>,
 ) -> bool {
     let k = &st.0;
@@ -138,7 +141,8 @@ pub(super) fn try_reuse_steady(
         && k.ids[1] == opt.name
         && k.namespaces == opt.namespaces
         && k.controls_digest == controls.digest
-        && k.seed_counts == *seed_counts;
+        && k.seed_counts == *seed_counts
+        && k.seed_owners == *seed_owners;
     let mut it = k.snaps.iter().zip(KS.split(' '));
     let i_ok = k.snaps.len() == 6 && it.all(|(a, n)| ptr_eq_slice(a, objects(res, n)));
     let ok = k.gw.as_ref().is_some_and(|g| Arc::ptr_eq(g, pg.0)) && o_ok && i_ok;
@@ -161,7 +165,11 @@ pub(super) fn process_l4_routes(c: &L4Ctx<'_>, prev: &RtE, st: &mut L4Steady, o:
     }
     let tenants = c.controls.tenant_policy.as_ref();
     let grants = tenants.and_then(|p| p.domains.as_ref());
-    let mut owners = BTreeMap::<String, String>::new();
+    let mut owners = if tenants.is_some() {
+        c.seed_owners.clone()
+    } else {
+        BTreeMap::new()
+    };
     let mut counts = if tenants.is_some() {
         c.seed_counts.clone()
     } else {
@@ -339,6 +347,7 @@ pub(super) fn process_l4_routes(c: &L4Ctx<'_>, prev: &RtE, st: &mut L4Steady, o:
         namespaces: c.opt.namespaces.clone(),
         controls_digest: c.controls.digest.clone(),
         seed_counts: c.seed_counts.clone(),
+        seed_owners: c.seed_owners.clone(),
         snaps,
     };
     st.1 = (snap.l4.clone(), bes, l4_d, cnts, l4_up);

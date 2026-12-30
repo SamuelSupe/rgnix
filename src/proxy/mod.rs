@@ -608,21 +608,41 @@ pub(crate) fn filter_trailer_header_values(
     })
 }
 
+#[inline]
+fn resolve_effective_tls_cert(
+    host: &crate::model::TlsHost,
+    lookup_name: &str,
+    acme: Option<&crate::acme::AcmeState>,
+    now_unix: Option<i64>,
+) -> Option<Arc<crate::model::Certificate>> {
+    if let Some(issued) = acme.and_then(|a| a.lookup_issued(lookup_name))
+        && issued.matches_name(&host.name)
+        && match now_unix {
+            Some(now) => issued.valid_time_at(now).is_ok(),
+            None => issued.valid_time().is_ok(),
+        }
+    {
+        return Some(issued);
+    }
+    host.certificate.clone()
+}
+
 /// Fast-path SNI + certificate validity + `client_auth == Off` check for `plain.rs`.
 /// Returns `Some((not_before_unix, not_after_unix))` when eligible for connection-level caching.
 #[inline]
-pub(crate) fn tls_plain_verify_host(
+pub(crate) fn tls_plain_verify_host_with_acme(
     snapshot: &RuntimeSnapshot,
     listener: SocketAddr,
     sni: &str,
     request_host: &str,
     now_unix: i64,
+    acme: Option<&crate::acme::AcmeState>,
 ) -> Option<(i64, i64)> {
     let req_tls = snapshot.indexed_tls_host(listener, request_host)?;
     if req_tls.client_auth.mode != crate::security::mtls::Mode::Off {
         return None;
     }
-    let req_cert = req_tls.certificate.as_ref()?;
+    let req_cert = resolve_effective_tls_cert(req_tls, request_host, acme, Some(now_unix))?;
     req_cert.valid_time_at(now_unix).ok()?;
     let (nb, na) = (req_cert.not_before_unix?, req_cert.not_after_unix?);
     if request_host == sni {
@@ -637,8 +657,8 @@ pub(crate) fn tls_plain_verify_host(
     {
         return None;
     }
-    let sni_cert = sni_tls.certificate.as_ref()?;
-    if Arc::ptr_eq(sni_cert, req_cert) {
+    let sni_cert = resolve_effective_tls_cert(sni_tls, sni, acme, Some(now_unix))?;
+    if Arc::ptr_eq(&sni_cert, &req_cert) {
         return Some((nb, na));
     }
     match (
@@ -650,23 +670,38 @@ pub(crate) fn tls_plain_verify_host(
     }
 }
 
+/// Fast-path SNI + certificate validity + `client_auth == Off` check without live ACME state.
+#[cfg(test)]
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn tls_plain_verify_host(
+    snapshot: &RuntimeSnapshot,
+    listener: SocketAddr,
+    sni: &str,
+    request_host: &str,
+    now_unix: i64,
+) -> Option<(i64, i64)> {
+    tls_plain_verify_host_with_acme(snapshot, listener, sni, request_host, now_unix, None)
+}
+
 /// Verifies RFC 9110 §15.5.21 / RFC 9113 §9.1.1 SNI-to-Host binding on TLS listeners.
 /// Returns `false` (421 Misdirected Request) when the request host selects a withdrawn/expired
 /// certificate, a different TLS certificate than the negotiated SNI, or (when
 /// `require_same_client_auth` is true, i.e. OpenSSL TCP listeners) a different mTLS policy.
 /// HTTP/3 negotiates a listener-wide CA union and enforces per-host `client_auth.authorize`
 /// immediately after this check.
-pub(crate) fn tls_sni_matches_host(
+pub(crate) fn tls_sni_matches_host_with_acme(
     snapshot: &RuntimeSnapshot,
     listener: SocketAddr,
     sni: &str,
     request_host: &str,
     require_same_client_auth: bool,
+    acme: Option<&crate::acme::AcmeState>,
 ) -> bool {
     let Some(req_tls) = snapshot.indexed_tls_host(listener, request_host) else {
         return false;
     };
-    let Some(req_cert) = req_tls.certificate.as_ref() else {
+    let Some(req_cert) = resolve_effective_tls_cert(req_tls, request_host, acme, None) else {
         return false;
     };
     if req_cert.valid_time().is_err() {
@@ -684,10 +719,10 @@ pub(crate) fn tls_sni_matches_host(
     {
         return false;
     }
-    let Some(sni_cert) = sni_tls.certificate.as_ref() else {
+    let Some(sni_cert) = resolve_effective_tls_cert(sni_tls, sni, acme, None) else {
         return false;
     };
-    if Arc::ptr_eq(sni_cert, req_cert) {
+    if Arc::ptr_eq(&sni_cert, &req_cert) {
         return true;
     }
     match (
@@ -697,6 +732,24 @@ pub(crate) fn tls_sni_matches_host(
         (Ok(a), Ok(b)) => a.as_ref() == b.as_ref(),
         _ => false,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn tls_sni_matches_host(
+    snapshot: &RuntimeSnapshot,
+    listener: SocketAddr,
+    sni: &str,
+    request_host: &str,
+    require_same_client_auth: bool,
+) -> bool {
+    tls_sni_matches_host_with_acme(
+        snapshot,
+        listener,
+        sni,
+        request_host,
+        require_same_client_auth,
+        None,
+    )
 }
 
 pub(crate) fn request_host_from_field<'a>(
@@ -735,7 +788,13 @@ pub(crate) fn request_host_from_field<'a>(
             }
             if simple {
                 let host_end = match colon {
-                    Some(idx) if idx > 0 && idx + 1 < bytes.len() => idx,
+                    Some(idx)
+                        if idx > 0
+                            && idx + 1 < bytes.len()
+                            && value[idx + 1..].parse::<u16>().is_ok() =>
+                    {
+                        idx
+                    }
                     None => bytes.len(),
                     _ => 0,
                 };
@@ -754,6 +813,15 @@ pub(crate) fn request_host_from_field<'a>(
             .map_err(|_| error(400, "invalid request authority"))?;
         if authority.host().is_empty() || value.contains('@') {
             return Err(error(400, "invalid request authority"));
+        }
+        let after_host = &value[authority.host().len()..];
+        if !after_host.is_empty() {
+            let Some(port_str) = after_host.strip_prefix(':') else {
+                return Err(error(400, "invalid request authority"));
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return Err(error(400, "invalid request authority"));
+            }
         }
         Ok(std::borrow::Cow::Owned(
             authority.host().to_ascii_lowercase(),
@@ -1076,7 +1144,11 @@ mod request_validation_tests {
         let base = b"Example.test:8080";
         let mut cases = vec![
             b"[2001:DB8::A]:443".to_vec(),
+            b"[2001:DB8::A]:99999".to_vec(),
+            b"[2001:DB8::A]garbage".to_vec(),
             b"test:999999999".to_vec(),
+            b"app:99999".to_vec(),
+            b"app:abc".to_vec(),
             b"".to_vec(),
             b"user@host".to_vec(),
             b"test:".to_vec(),
@@ -1095,13 +1167,44 @@ mod request_validation_tests {
             };
             let expected = value.to_str().ok().and_then(|text| {
                 let a = text.parse::<http::uri::Authority>().ok()?;
-                (!a.host().is_empty() && !text.contains('@')).then(|| a.host().to_ascii_lowercase())
+                if a.host().is_empty() || text.contains('@') {
+                    return None;
+                }
+                let after = &text[a.host().len()..];
+                if !after.is_empty() {
+                    let port = after.strip_prefix(':')?;
+                    if port.is_empty() || port.parse::<u16>().is_err() {
+                        return None;
+                    }
+                }
+                Some(a.host().to_ascii_lowercase())
             });
             let mut headers = http::HeaderMap::new();
             headers.insert(http::header::HOST, value);
             let actual = request_host_parts(&headers, &uri, http::Version::HTTP_11);
             assert_eq!(actual.ok().map(|v| v.into_owned()), expected, "{headers:?}");
         }
+        for bad in [
+            "app:99999",
+            "app:abc",
+            "app:",
+            "[::1]:99999",
+            "[::1]trailing",
+        ] {
+            let mut h = http::HeaderMap::new();
+            h.insert(
+                http::header::HOST,
+                http::HeaderValue::from_str(bad).unwrap(),
+            );
+            assert!(
+                request_host_parts(&h, &uri, http::Version::HTTP_11).is_err(),
+                "invalid host port {bad:?} must return 400"
+            );
+        }
+        assert!(
+            crate::proxy::policy::STAINING_HEADERS.contains(&"x-rgnix-mirror-classification"),
+            "mirror classification header must be stripped from client inputs"
+        );
         let mut headers = http::HeaderMap::new();
         assert!(request_host_parts(&headers, &uri, http::Version::HTTP_11).is_err());
         headers.append(

@@ -13,6 +13,7 @@ pub(crate) struct ReloadingCertificate {
     kind: &'static str,
     cert: PathBuf,
     key: PathBuf,
+    initial_digest: [u8; 32],
     active: Arc<ArcSwap<Certificate>>,
     expiry: IntGauge,
     valid: IntGauge,
@@ -28,7 +29,7 @@ impl ReloadingCertificate {
         registry: &Registry,
         kind: &'static str,
     ) -> Result<Self> {
-        let (_, active) = Self::read(kind, &cert, &key)?;
+        let (digest, active) = Self::read(kind, &cert, &key)?;
         let expiry = IntGauge::new(
             format!("rgnix_{kind}_certificate_expiry_timestamp_seconds"),
             format!("{kind} TLS certificate expiration"),
@@ -50,6 +51,7 @@ impl ReloadingCertificate {
             kind,
             cert,
             key,
+            initial_digest: digest,
             active: Arc::new(ArcSwap::from_pointee(active)),
             expiry,
             valid,
@@ -89,19 +91,27 @@ impl BackgroundService for ReloadingCertificate {
         let watch_secs =
             crate::runtime::env_parse_clamped("RGNIX_CERT_WATCH_INTERVAL_SECS", 2u64, 1, 300);
         let mut tick = tokio::time::interval(Duration::from_secs(watch_secs));
-        let mut digest = None;
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut digest = Some(self.initial_digest);
         let mut last_error = String::new();
         loop {
             tokio::select! { _ = shutdown.changed() => break, _ = tick.tick() => {} }
-            match ReloadingCertificate::read(self.kind, &self.cert, &self.key) {
-                Ok((next, certificate)) => {
+            let kind = self.kind;
+            let cert_path = self.cert.clone();
+            let key_path = self.key.clone();
+            let read_res = tokio::task::spawn_blocking(move || {
+                ReloadingCertificate::read(kind, &cert_path, &key_path)
+            })
+            .await;
+            match read_res {
+                Ok(Ok((next, certificate))) => {
                     if digest != Some(next) {
                         self.active.store(Arc::new(certificate));
                         digest = Some(next);
                     }
                     last_error.clear();
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     let error = error.to_string();
                     if last_error != error {
                         self.failures.inc();
@@ -111,6 +121,9 @@ impl BackgroundService for ReloadingCertificate {
                         );
                         last_error = error;
                     }
+                }
+                Err(error) => {
+                    log::error!("{} TLS reload task join error: {error}", self.kind);
                 }
             }
             let cert = self.active.load();

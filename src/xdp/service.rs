@@ -152,6 +152,7 @@ pub fn run(options: Options) -> Result<()> {
             crate::runtime::env_parse_clamped("RGNIX_XDP_RATE_SCAN_SECS", 30u64, 5, 600);
         let prune_every = (5000u64 / tick_ms).max(1);
         let rate_scan_every = ((rate_scan_secs * 1000) / tick_ms).max(1);
+        let watch_every = ((options.watch_interval.saturating_mul(1000)) / tick_ms).max(1);
         let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0u64;
@@ -211,7 +212,7 @@ pub fn run(options: Options) -> Result<()> {
                     } else if let Ok(mut active) = state.try_lock() {
                         super::events::export(&mut active.loaded, exporter.as_deref())?;
                     }
-                    if options.watch_interval == 0 || !ticks.is_multiple_of(5 * options.watch_interval) { continue; }
+                    if options.watch_interval == 0 || !ticks.is_multiple_of(watch_every) { continue; }
                     false
                 }
             };

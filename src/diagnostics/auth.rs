@@ -3,7 +3,37 @@ use crate::model::RuntimeSnapshot;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
+
+/// Extended identity metadata returned by external [`AuthVerifier`] implementations
+/// (e.g., OIDC/mTLS agent verifiers) without altering [`Principal`] wire compatibility.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AuthIdentity {
+    pub principal: Principal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_sponsor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+}
+
+/// Pluggable authentication verifier for Admin API and management surfaces.
+pub trait AuthVerifier: Send + Sync {
+    fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal>;
+
+    fn authenticate_identity(&self, headers: &http::HeaderMap) -> Option<AuthIdentity> {
+        self.authenticate(headers).map(|principal| AuthIdentity {
+            principal,
+            agent_id: None,
+            human_sponsor: None,
+            auth_method: Some("static_bearer".into()),
+            groups: Vec::new(),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +74,7 @@ pub struct Credentials {
     entries: Vec<([u8; 32], Principal)>,
     disabled: bool,
     revoked: Vec<[u8; 32]>,
+    custom_verifier: Option<Arc<dyn AuthVerifier>>,
 }
 fn parse_sha256_hex(hex: &str, label: &str) -> Result<[u8; 32]> {
     ensure!(
@@ -132,7 +163,12 @@ impl Credentials {
             entries,
             disabled,
             revoked,
+            custom_verifier: None,
         })
+    }
+    pub fn with_custom_verifier(mut self, verifier: Arc<dyn AuthVerifier>) -> Self {
+        self.custom_verifier = Some(verifier);
+        self
     }
     pub fn is_disabled(&self) -> bool {
         self.disabled
@@ -140,6 +176,11 @@ impl Credentials {
     pub fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal> {
         if self.disabled {
             return None;
+        }
+        if let Some(custom) = &self.custom_verifier
+            && let Some(principal) = custom.authenticate(headers)
+        {
+            return Some(principal);
         }
         let mut values = headers.get_all("authorization").iter();
         let token = values.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
@@ -158,6 +199,30 @@ impl Credentials {
             .iter()
             .find(|(expected, _)| openssl::memcmp::eq(expected, &hash))
             .map(|(_, user)| user.clone())
+    }
+}
+
+impl AuthVerifier for Credentials {
+    fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal> {
+        Credentials::authenticate(self, headers)
+    }
+
+    fn authenticate_identity(&self, headers: &http::HeaderMap) -> Option<AuthIdentity> {
+        if self.disabled {
+            return None;
+        }
+        if let Some(custom) = &self.custom_verifier
+            && let Some(identity) = custom.authenticate_identity(headers)
+        {
+            return Some(identity);
+        }
+        self.authenticate(headers).map(|principal| AuthIdentity {
+            principal,
+            agent_id: None,
+            human_sponsor: None,
+            auth_method: Some("static_bearer".into()),
+            groups: Vec::new(),
+        })
     }
 }
 impl Principal {

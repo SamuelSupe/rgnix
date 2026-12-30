@@ -1703,3 +1703,189 @@ fn differential_http_fast_allow_never_has_false_negatives_vs_full_evaluate() {
         "expected dirty/tainted/decoy requests to fall back"
     );
 }
+
+#[test]
+fn waf_audit_regression_bypasses_and_locked_exclusions() {
+    let pol = owasp_policy();
+    let compiled = pol.compile(None, None).unwrap();
+    let now = Instant::now();
+    let eval_fresh = |req: &crate::script::RequestData| {
+        evaluate(&compiled, "r1", req, None, &taint::TaintTable::new(64), now)
+    };
+
+    // 1. Content-Type parameters containing "+json" must not misclassify multipart/form bodies.
+    let mut h_mp = http::HeaderMap::new();
+    h_mp.insert(
+        "content-type",
+        "multipart/form-data; boundary=abc+json".parse().unwrap(),
+    );
+    let mp_body = b"--abc+json\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--abc+json--\r\n";
+    let v_mp = eval_fresh(&make_req("POST", "/submit", "", h_mp, Some(mp_body)));
+    assert_eq!(
+        v_mp.effective_action,
+        DefenseAction::Block,
+        "multipart boundary containing +json must still be inspected as multipart"
+    );
+
+    let mut h_form = http::HeaderMap::new();
+    h_form.insert(
+        "content-type",
+        "application/x-www-form-urlencoded; x=+json"
+            .parse()
+            .unwrap(),
+    );
+    let v_form = eval_fresh(&make_req(
+        "POST",
+        "/submit",
+        "",
+        h_form,
+        Some(b"q=1'+UNION+SELECT+password+FROM+users--"),
+    ));
+    assert_eq!(
+        v_form.effective_action,
+        DefenseAction::Block,
+        "urlencoded Content-Type parameter containing +json must still decode form '+' and inspect"
+    );
+
+    // 2. Cookie name SQLi, bare cookie without '=', and empty-value cookie must all be inspected.
+    for cookie in [
+        "1' UNION SELECT password FROM users--=1",
+        "1' UNION SELECT password FROM users--",
+        "1' UNION SELECT password FROM users--=",
+    ] {
+        let mut h = http::HeaderMap::new();
+        h.insert("cookie", cookie.parse().unwrap());
+        let v = eval_fresh(&make_req("GET", "/app", "", h, None));
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Block,
+            "cookie payload {cookie:?} must be blocked"
+        );
+    }
+
+    // 3. Deeply nested JSON (>16 levels) using \uXXXX escapes must still be decoded in raw fallback.
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+    let deep_json = format!(
+        "{}\"1\\u0027 UNION SELECT password FROM users--\"{}",
+        "[".repeat(20),
+        "]".repeat(20)
+    );
+    let v_deep = eval_fresh(&make_req(
+        "POST",
+        "/api",
+        "",
+        h_json,
+        Some(deep_json.as_bytes()),
+    ));
+    assert_eq!(
+        v_deep.effective_action,
+        DefenseAction::Block,
+        "deep JSON raw fallback must decode \\uXXXX escapes"
+    );
+
+    // 4. Multipart duplicate boundary= and empty filename="" must not allow body bypass.
+    let mut h_dup = http::HeaderMap::new();
+    h_dup.insert(
+        "content-type",
+        "multipart/form-data; boundary=a; boundary=b"
+            .parse()
+            .unwrap(),
+    );
+    let dup_body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--b--\r\n";
+    let v_dup = eval_fresh(&make_req("POST", "/upload", "", h_dup, Some(dup_body)));
+    assert!(
+        v_dup.hits.iter().any(|h| h.id == "WAF-PROTO-001"),
+        "duplicate multipart boundary must emit WAF-PROTO-001: {:?}",
+        v_dup.hits
+    );
+    assert_eq!(v_dup.effective_action, DefenseAction::Block);
+
+    let mut h_empty_fn = http::HeaderMap::new();
+    h_empty_fn.insert(
+        "content-type",
+        "multipart/form-data; boundary=bnd".parse().unwrap(),
+    );
+    let empty_fn_body = b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--bnd--\r\n";
+    let v_efn = eval_fresh(&make_req(
+        "POST",
+        "/upload",
+        "",
+        h_empty_fn,
+        Some(empty_fn_body),
+    ));
+    assert_eq!(
+        v_efn.effective_action,
+        DefenseAction::Block,
+        "empty filename=\"\" must not skip body scanning"
+    );
+
+    // 5. Stacked and unsupported Content-Encoding must fail closed (score >= 20 -> Block).
+    for ce in ["gzip, deflate", "br"] {
+        let mut h = http::HeaderMap::new();
+        h.insert("content-type", "application/json".parse().unwrap());
+        h.insert("content-encoding", ce.parse().unwrap());
+        let v = eval_fresh(&make_req("POST", "/api", "", h, Some(b"opaque-payload")));
+        assert_eq!(
+            v.effective_action,
+            DefenseAction::Block,
+            "Content-Encoding {ce:?} must fail closed"
+        );
+    }
+
+    // 6. Locked Gateway rejects catch-all route exclusions while permitting scoped ones.
+    let mut gw = owasp_policy();
+    gw.locked = true;
+    gw.allow_route_exclusions = true;
+    for bad in [
+        waf::ExclusionSpec {
+            path_prefix: Some("/api".into()),
+            rulesets: vec!["*".into()],
+            ..Default::default()
+        },
+        waf::ExclusionSpec {
+            path_prefix: Some("/".into()),
+            skip_body: true,
+            ..Default::default()
+        },
+        waf::ExclusionSpec {
+            skip_body: true,
+            ..Default::default()
+        },
+        waf::ExclusionSpec {
+            path_prefix: Some("/".into()),
+            ..Default::default()
+        },
+        waf::ExclusionSpec {
+            path_prefix: Some("/api".into()),
+            ..Default::default()
+        },
+    ] {
+        let mut rt = gw.clone();
+        rt.waf.exclusions = vec![bad.clone()];
+        assert!(
+            DefensePolicy::merge_gateway_and_route(&gw, &rt).is_err(),
+            "locked Gateway must reject broad route exclusion {bad:?}"
+        );
+    }
+    for good in [
+        waf::ExclusionSpec {
+            path_prefix: Some("/api/upload".into()),
+            skip_body: true,
+            ..Default::default()
+        },
+        waf::ExclusionSpec {
+            path_prefix: Some("/api/webhook".into()),
+            target: Some("arg:payload".into()),
+            rule_ids: vec!["WAF-XSS-001".into()],
+            ..Default::default()
+        },
+    ] {
+        let mut rt = gw.clone();
+        rt.waf.exclusions = vec![good.clone()];
+        assert!(
+            DefensePolicy::merge_gateway_and_route(&gw, &rt).is_ok(),
+            "locked Gateway must allow scoped route exclusion {good:?}"
+        );
+    }
+}

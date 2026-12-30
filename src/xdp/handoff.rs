@@ -641,23 +641,42 @@ pub mod ban_server {
             );
             std::fs::remove_file(path)?;
         }
-        let std_listener = StdUnixListener::bind(path)
-            .with_context(|| format!("bind dynamic ban socket {}", path.display()))?;
-        let meta = std::fs::symlink_metadata(path)?;
-        ensure!(
-            meta.file_type().is_socket() && !meta.file_type().is_symlink(),
-            "bound ban socket changed unexpectedly"
+        // Bind to a private sibling path, tighten permissions/group ownership before
+        // publishing, then atomically rename onto `path` to eliminate any umask window.
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(
+            ".rgnix-ban-{}-{:016x}.sock",
+            std::process::id(),
+            rand::random::<u64>()
         );
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-        if let Some(gid) = allowed_gid {
-            let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-            let rc = unsafe { libc::chown(cpath.as_ptr(), libc::uid_t::MAX, gid as libc::gid_t) };
+        let tmp_path = parent.join(tmp_name);
+        let std_listener = StdUnixListener::bind(&tmp_path)
+            .with_context(|| format!("bind dynamic ban socket {}", tmp_path.display()))?;
+        let publish = (|| -> Result<()> {
+            let meta = std::fs::symlink_metadata(&tmp_path)?;
             ensure!(
-                rc == 0,
-                "chown dynamic ban socket {} failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
+                meta.file_type().is_socket() && !meta.file_type().is_symlink(),
+                "bound ban socket changed unexpectedly"
             );
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o660))?;
+            if let Some(gid) = allowed_gid {
+                let cpath = std::ffi::CString::new(tmp_path.as_os_str().as_bytes())?;
+                let rc =
+                    unsafe { libc::chown(cpath.as_ptr(), libc::uid_t::MAX, gid as libc::gid_t) };
+                ensure!(
+                    rc == 0,
+                    "chown dynamic ban socket {} failed: {}",
+                    tmp_path.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+            std::fs::rename(&tmp_path, path)
+                .with_context(|| format!("publish dynamic ban socket {}", path.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = publish {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
         std_listener.set_nonblocking(true)?;
         Ok(UnixListener::from_std(std_listener)?)

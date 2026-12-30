@@ -1175,6 +1175,7 @@ fn main() -> Result<()> {
                 secret_mode: diagnostics.history_secret_mode,
                 key_file: diagnostics.history_key_file.clone(),
                 max_secret_revisions: diagnostics.history_max_secret_revisions,
+                cipher: None,
             };
             let snapshot = rgnix::history::initial_with_options(
                 &path,

@@ -222,6 +222,49 @@ impl ExternalRateLimit {
     ) -> Result<()> {
         self.check_k8s(Some(ns), allow_cross_ns)
     }
+    pub fn k8s_service_targets(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for (_, u) in self.parse_endpoint_urls()? {
+            let Some(url::Host::Domain(dom)) = u.host() else {
+                bail!("Kubernetes endpoint must use DNS Service hostname");
+            };
+            let (svc, target_ns) = Self::parse_k8s_service_dns(dom)?;
+            out.push((target_ns, svc));
+        }
+        Ok(out)
+    }
+    pub fn validate_kubernetes_services(
+        &self,
+        mut is_external_name: impl FnMut(&str, &str) -> bool,
+    ) -> Result<()> {
+        for (target_ns, svc) in self.k8s_service_targets()? {
+            ensure!(
+                !is_external_name(&target_ns, &svc),
+                "Kubernetes ExternalName Service `{target_ns}/{svc}` is forbidden for external rate limit"
+            );
+        }
+        Ok(())
+    }
+    /// Rewrites 2/3-label Kubernetes Service DNS hostnames (`<svc>.<ns>`, `<svc>.<ns>.svc`,
+    /// `<svc>.<ns>.svc.<cluster_domain>`) to canonical trailing-dot FQDNs so `/etc/resolv.conf`
+    /// search-domain fallthrough cannot reach public TLDs (e.g. `.app`, `.dev`, `.io`).
+    pub fn normalize_kubernetes_endpoints(&mut self) -> Result<()> {
+        let cluster_domain = Self::configured_k8s_cluster_domain();
+        let parsed = self.parse_endpoint_urls()?;
+        let mut normalized = Vec::with_capacity(parsed.len());
+        for (_, u) in parsed {
+            let Some(url::Host::Domain(dom)) = u.host() else {
+                bail!("Kubernetes endpoint must use DNS Service hostname");
+            };
+            let (svc, target_ns) = Self::parse_k8s_service_dns_with_domain(dom, cluster_domain)?;
+            let fqdn = format!("{svc}.{target_ns}.svc.{cluster_domain}.");
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let path = if u.path() == "/" { "" } else { u.path() };
+            normalized.push(format!("{}://{fqdn}{port}{path}", u.scheme()));
+        }
+        self.endpoint = normalized.join(",");
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         let uris = self.endpoints()?;
         if let Some(pem) = &self.ca_pem {
