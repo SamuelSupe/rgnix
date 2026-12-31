@@ -88,9 +88,91 @@ impl Options {
             .transpose()
     }
 }
+/// Authenticated request passed to an [`AdminExtension`] handler.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct AdminRequest<'a> {
+    pub method: &'a http::Method,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub headers: &'a http::HeaderMap,
+    pub body: &'a [u8],
+    pub identity: &'a auth::AuthIdentity,
+}
+
+/// Response returned by an [`AdminExtension`] handler.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct AdminResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub content_type: String,
+}
+
+impl AdminResponse {
+    pub fn json(status: u16, value: &Value) -> Self {
+        Self {
+            status,
+            body: serde_json::to_vec(value).unwrap_or_default(),
+            content_type: "application/json".into(),
+        }
+    }
+
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into().into_bytes(),
+            content_type: "text/plain; charset=utf-8".into(),
+        }
+    }
+}
+
+/// Pluggable extension mounted behind the authenticated, audited Admin API listener.
+///
+/// Built-in `/v1/*` routes always take precedence over extensions.
+#[async_trait]
+pub trait AdminExtension: Send + Sync {
+    /// Returns `true` when this extension handles the given `/v1/*` path.
+    fn handles_path(&self, path: &str) -> bool;
+
+    /// Optional custom audit operation name for `path` (defaults to `path`).
+    fn audit_operation(&self, _method: &http::Method, path: &str) -> String {
+        path.to_owned()
+    }
+
+    async fn handle(&self, req: &AdminRequest<'_>, shared: &Arc<Shared>) -> AdminResponse;
+
+    /// Optional replacement HTML for `/ui` (served with the same hash-pinned CSP headers).
+    fn custom_ui_html(&self) -> Option<&str> {
+        None
+    }
+}
+
 pub struct Admin {
     pub shared: Arc<Shared>,
     pub audit: Arc<crate::audit::Audit>,
+    pub extension: Option<Arc<dyn AdminExtension>>,
+}
+fn is_builtin_admin_path(path: &str) -> bool {
+    path.starts_with("/v1/rollback/")
+        || matches!(
+            path,
+            "/v1/config"
+                | "/v1/topology"
+                | "/v1/diagnostics"
+                | "/v1/fleet"
+                | "/v1/routes"
+                | "/v1/backends"
+                | "/v1/history"
+                | "/v1/explain"
+                | "/v1/simulate"
+                | "/v1/rollouts"
+                | "/v1/validate"
+                | "/v1/validate-ingress"
+                | "/v1/validate-gateway"
+                | "/v1/defense/taint"
+                | "/v1/defense/events"
+        )
 }
 #[async_trait]
 impl Handler for Admin {
@@ -100,17 +182,38 @@ impl Handler for Admin {
             && session.req_header().method == http::Method::GET
             && matches!(path, "/ui" | "/ui/")
         {
-            return ui::ui_response();
+            return match self.extension.as_deref().and_then(|e| e.custom_ui_html()) {
+                Some(html) => ui::ui_response_for_html(html),
+                None => ui::ui_response(),
+            };
         }
         let (status, body, content_type) = if !path.starts_with("/v1/") {
-            self.shared.telemetry.render(path)
+            let (st, body, ct) = self.shared.telemetry.render(path);
+            (st, body, ct.to_owned())
         } else {
-            let auth_outcome = self
-                .shared
-                .controls
-                .authenticate(&session.req_header().headers);
+            let auth_outcome = if self.shared.controls.has_blocking_verifier() {
+                let controls = self.shared.controls.clone();
+                let headers = session.req_header().headers.clone();
+                match tokio::task::spawn_blocking(move || controls.authenticate(&headers)).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        log::error!("admin verifier task failed: {e}");
+                        crate::controls::AuthOutcome::Denied("verifier task failed".into())
+                    }
+                }
+            } else {
+                self.shared
+                    .controls
+                    .authenticate(&session.req_header().headers)
+            };
+            let auth_identity = auth_outcome.identity().cloned();
+            let auth_detail = match &auth_outcome {
+                crate::controls::AuthOutcome::Denied(reason) => Some(reason.clone()),
+                _ => None,
+            };
             let actor = match &auth_outcome {
-                crate::controls::AuthOutcome::Authenticated(p) => p.name.as_str(),
+                crate::controls::AuthOutcome::Authenticated(id) => id.principal.name.as_str(),
+                crate::controls::AuthOutcome::Denied(_) => "auth_denied",
                 crate::controls::AuthOutcome::Disabled => "auth_disabled",
                 crate::controls::AuthOutcome::StaleUnavailable => "auth_stale",
                 crate::controls::AuthOutcome::Unauthorized => "unauthenticated",
@@ -120,6 +223,11 @@ impl Handler for Admin {
             } else {
                 "diagnostics"
             };
+            let handled_by_ext = !is_builtin_admin_path(path)
+                && self
+                    .extension
+                    .as_deref()
+                    .is_some_and(|ext| ext.handles_path(path));
             let audit_operation = if operation == "rollback" {
                 format!(
                     "rollback/{}",
@@ -127,6 +235,11 @@ impl Handler for Admin {
                         .and_then(|v| v.parse::<u64>().ok())
                         .map_or_else(|| "invalid".into(), |v| v.to_string())
                 )
+            } else if handled_by_ext {
+                self.extension
+                    .as_deref()
+                    .map(|ext| ext.audit_operation(&session.req_header().method, path))
+                    .unwrap_or_else(|| "unknown".into())
             } else {
                 match path {
                     "/v1/config"
@@ -151,13 +264,20 @@ impl Handler for Admin {
                 .to_string()
             };
             let version = self.shared.snapshot.load().version;
-            let (st, body) = match auth_outcome {
+            let (st, body, ct) = match auth_outcome {
                 crate::controls::AuthOutcome::Unauthorized => (
                     401,
                     serde_json::to_vec(
                         &json!({"error":"diagnostics require a configured bearer token"}),
                     )
                     .unwrap_or_default(),
+                    "application/json".to_owned(),
+                ),
+                crate::controls::AuthOutcome::Denied(_) => (
+                    401,
+                    serde_json::to_vec(&json!({"error":"authentication rejected"}))
+                        .unwrap_or_default(),
+                    "application/json".to_owned(),
                 ),
                 crate::controls::AuthOutcome::Disabled => (
                     503,
@@ -165,6 +285,7 @@ impl Handler for Admin {
                         &json!({"error":"management authentication is administratively disabled"}),
                     )
                     .unwrap_or_default(),
+                    "application/json".to_owned(),
                 ),
                 crate::controls::AuthOutcome::StaleUnavailable => (
                     503,
@@ -172,19 +293,30 @@ impl Handler for Admin {
                         &json!({"error":"management authentication unavailable: credential state is stale"}),
                     )
                     .unwrap_or_default(),
+                    "application/json".to_owned(),
                 ),
-                crate::controls::AuthOutcome::Authenticated(ref p)
-                    if operation == "rollback" && !(p.writer() && p.global()) =>
+                crate::controls::AuthOutcome::Authenticated(ref id)
+                    if operation == "rollback"
+                        && !(id.principal.writer() && id.principal.global()) =>
                 {
                     (
                         403,
                         serde_json::to_vec(&json!({"error":"rollback requires a global writer"}))
                             .unwrap_or_default(),
+                        "application/json".to_owned(),
                     )
                 }
-                crate::controls::AuthOutcome::Authenticated(_)
+                crate::controls::AuthOutcome::Authenticated(ref id)
                     if self
-                        .record_audit(actor, &audit_operation, version, "attempt", true)
+                        .record_audit_event(
+                            actor,
+                            &audit_operation,
+                            version,
+                            "attempt",
+                            true,
+                            Some(id.clone()),
+                            None,
+                        )
                         .await
                         .is_err() =>
                 {
@@ -192,12 +324,14 @@ impl Handler for Admin {
                         503,
                         serde_json::to_vec(&json!({"error":"audit output unavailable"}))
                             .unwrap_or_default(),
+                        "application/json".to_owned(),
                     )
                 }
-                crate::controls::AuthOutcome::Authenticated(ref p)
+                crate::controls::AuthOutcome::Authenticated(ref id)
                     if path == "/v1/topology"
                         && session.req_header().method == http::Method::GET =>
                 {
+                    let p = &id.principal;
                     let current = self.shared.snapshot.load_full();
                     let scoped;
                     let snapshot: &RuntimeSnapshot = if p.global() {
@@ -206,27 +340,57 @@ impl Handler for Admin {
                         scoped = p.view(&current);
                         &scoped
                     };
-                    topology_query_bytes(
+                    let (code, bytes) = topology_query_bytes(
                         &self.shared,
                         snapshot,
                         p,
                         session.req_header().uri.query(),
-                    )
+                    );
+                    (code, bytes, "application/json".to_owned())
                 }
-                crate::controls::AuthOutcome::Authenticated(ref p) => {
-                    let (code, val) = self.handle(session, p).await;
-                    (code, serde_json::to_vec(&val).unwrap_or_default())
+                crate::controls::AuthOutcome::Authenticated(ref id) if handled_by_ext => {
+                    let ext = self.extension.clone().unwrap();
+                    match read_bounded_body(session).await {
+                        Ok(req_body) => {
+                            let head = session.req_header();
+                            let ext_req = AdminRequest {
+                                method: &head.method,
+                                path: head.uri.path(),
+                                query: head.uri.query(),
+                                headers: &head.headers,
+                                body: &req_body,
+                                identity: id,
+                            };
+                            let resp = ext.handle(&ext_req, &self.shared).await;
+                            (resp.status, resp.body, resp.content_type)
+                        }
+                        Err((code, val)) => (
+                            code,
+                            serde_json::to_vec(&val).unwrap_or_default(),
+                            "application/json".to_owned(),
+                        ),
+                    }
+                }
+                crate::controls::AuthOutcome::Authenticated(ref id) => {
+                    let (code, val) = self.handle(session, id).await;
+                    (
+                        code,
+                        serde_json::to_vec(&val).unwrap_or_default(),
+                        "application/json".to_owned(),
+                    )
                 }
             };
             let durable_result =
                 matches!(auth_outcome, crate::controls::AuthOutcome::Authenticated(_));
             if let Err(e) = self
-                .record_audit(
+                .record_audit_event(
                     actor,
                     &audit_operation,
                     self.shared.snapshot.load().version,
                     &st.to_string(),
                     durable_result,
+                    auth_identity,
+                    auth_detail,
                 )
                 .await
             {
@@ -238,35 +402,41 @@ impl Handler for Admin {
                     413,
                     format!("{{\"error\":\"diagnostic response exceeds {max_resp} bytes\"}}")
                         .into_bytes(),
-                    "application/json",
+                    "application/json".to_owned(),
                 )
             } else {
-                (st, body, "application/json")
+                (st, body, ct)
             }
         };
         http::Response::builder()
             .status(status)
-            .header("Content-Type", content_type)
+            .header("Content-Type", content_type.as_str())
             .header("Cache-Control", "no-store")
             .body(body)
             .unwrap()
     }
 }
 impl Admin {
-    async fn record_audit(
+    #[allow(clippy::too_many_arguments)]
+    async fn record_audit_event(
         &self,
         actor: &str,
         operation: &str,
         version: u64,
         result: &str,
         sync: bool,
+        identity: Option<auth::AuthIdentity>,
+        detail: Option<String>,
     ) -> Result<()> {
         let audit = self.audit.clone();
         let actor = actor.to_owned();
         let operation = operation.to_owned();
         let result = result.to_owned();
         tokio::task::spawn_blocking(move || {
-            audit.record_with_sync(&actor, &operation, version, &result, sync)
+            let record = crate::audit::AuditRecord::new(&actor, &operation, version, &result, sync)
+                .with_identity(identity.as_ref())
+                .with_detail(detail.as_deref());
+            audit.record_event(&record)
         })
         .await
         .map_err(|e| anyhow::anyhow!("audit task join error: {e}"))?
@@ -274,8 +444,9 @@ impl Admin {
     async fn handle(
         &self,
         session: &mut ServerSession,
-        principal: &auth::Principal,
+        identity: &auth::AuthIdentity,
     ) -> (u16, Value) {
+        let principal = &identity.principal;
         if matches!(
             session.req_header().uri.path(),
             "/v1/validate" | "/v1/validate-ingress" | "/v1/validate-gateway"
@@ -301,12 +472,14 @@ impl Admin {
                 command.owner, command.revision, command.operation
             );
             if self
-                .record_audit(
+                .record_audit_event(
                     &principal.name,
                     &operation,
                     self.shared.snapshot.load().version,
                     "attempt",
                     true,
+                    Some(identity.clone()),
+                    None,
                 )
                 .await
                 .is_err()
@@ -796,15 +969,12 @@ fn admin_body_read_timeout() -> std::time::Duration {
     ))
 }
 
-pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
+async fn read_bounded_body(
     session: &mut ServerSession,
-) -> std::result::Result<T, (u16, Value)> {
-    if session.req_header().method != http::Method::POST {
-        return Err((405, json!({"error":"POST required"})));
-    }
+) -> std::result::Result<Vec<u8>, (u16, Value)> {
     let max_bytes = admin_max_request_bytes(session.req_header().uri.path());
     let timeout = admin_body_read_timeout();
-    let bytes = tokio::time::timeout(timeout, async {
+    tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
         loop {
             match session.read_request_body().await {
@@ -822,7 +992,16 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
         }
     })
     .await
-    .map_err(|_| (408, json!({"error":"request body deadline exceeded"})))??;
+    .map_err(|_| (408, json!({"error":"request body deadline exceeded"})))?
+}
+
+pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
+    session: &mut ServerSession,
+) -> std::result::Result<T, (u16, Value)> {
+    if session.req_header().method != http::Method::POST {
+        return Err((405, json!({"error":"POST required"})));
+    }
+    let bytes = read_bounded_body(session).await?;
     serde_json::from_slice(&bytes).map_err(|_| (400, json!({"error":"invalid request JSON"})))
 }
 

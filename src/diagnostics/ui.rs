@@ -104,15 +104,23 @@ impl<'a> Gr<'a> {
 fns! {
     pub fn ui_response() -> http::Response<Vec<u8>> => {
         static CSP: OnceLock<String> = OnceLock::new();
-        let csp: &str = CSP.get_or_init(|| {
-            let js = UI_HTML.split_once("<script>").and_then(|(_, r)| r.split_once("</script>")).map_or("", |x| x.0);
-            let h = openssl::base64::encode_block(&Sha256::digest(js.as_bytes()));
-            format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{h}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
-        });
+        let csp: &str = CSP.get_or_init(|| ui_csp_header(UI_HTML));
+        ui_response_with_csp(UI_HTML, csp)
+    };
+    pub fn ui_response_for_html(html: &str) -> http::Response<Vec<u8>> => {
+        let csp = ui_csp_header(html);
+        ui_response_with_csp(html, &csp)
+    };
+    fn ui_csp_header(html: &str) -> String => {
+        let js = html.split_once("<script>").and_then(|(_, r)| r.split_once("</script>")).map_or("", |x| x.0);
+        let h = openssl::base64::encode_block(&Sha256::digest(js.as_bytes()));
+        format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{h}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
+    };
+    fn ui_response_with_csp(html: &str, csp: &str) -> http::Response<Vec<u8>> => {
         let hs = "Content-Type=text/html; charset=utf-8|Cache-Control=no-store|Referrer-Policy=no-referrer|X-Content-Type-Options=nosniff|X-Frame-Options=DENY";
         let mut b = http::Response::builder().status(200).header("Content-Security-Policy", csp);
         for (k, v) in hs.split('|').filter_map(|p| p.split_once('=')) { b = b.header(k, v); }
-        b.body(UI_HTML.as_bytes().to_vec()).unwrap()
+        b.body(html.as_bytes().to_vec()).unwrap()
     };
     pub fn topology_json(s: &Shared, sn: &Snap, p: &Principal) -> Vec<u8> => topology_json_paged(s, sn, p, 0, DEFAULT_TOPOLOGY_LIMIT);
     pub fn topology_payload(s: &Shared, sn: &Snap, p: &Principal) -> Value => topology_payload_paged(s, sn, p, 0, DEFAULT_TOPOLOGY_LIMIT);

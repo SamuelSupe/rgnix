@@ -1324,6 +1324,7 @@ fn ce13_cross_namespace_route_policy_cannot_poison_or_preempt_timestamped_policy
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        controller_name: None,
     };
     let mut updates = vec![];
     let policies = Policies::build(&resources, &options, &mut updates);

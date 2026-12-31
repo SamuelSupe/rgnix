@@ -1,4 +1,4 @@
-use super::{env_clamped, monotonic_ns};
+use super::monotonic_ns;
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use jsonwebtoken::{
@@ -103,25 +103,25 @@ impl Default for JwtLimits {
 impl JwtLimits {
     pub fn from_env() -> Self {
         Self {
-            max_stale_secs: env_clamped(
+            max_stale_secs: crate::runtime::env_parse_clamped(
                 "RGNIX_JWKS_MAX_STALE_SECS",
                 DEFAULT_JWKS_MAX_STALE_SECS,
                 MIN_JWKS_MAX_STALE_SECS,
                 MAX_JWKS_MAX_STALE_SECS,
             ),
-            max_claims: env_clamped(
+            max_claims: crate::runtime::env_parse_clamped(
                 "RGNIX_JWT_MAX_CLAIMS",
                 DEFAULT_MAX_JWT_CLAIMS,
                 1,
                 MAX_JWT_CLAIMS_CEILING,
             ),
-            max_claim_value_bytes: env_clamped(
+            max_claim_value_bytes: crate::runtime::env_parse_clamped(
                 "RGNIX_JWT_MAX_CLAIM_VALUE_BYTES",
                 DEFAULT_MAX_JWT_CLAIM_VALUE_BYTES,
                 MIN_JWT_CLAIM_VALUE_BYTES,
                 MAX_JWT_CLAIM_VALUE_BYTES_CEILING,
             ),
-            leeway_secs: env_clamped(
+            leeway_secs: crate::runtime::env_parse_clamped(
                 "RGNIX_JWT_LEEWAY_SECS",
                 DEFAULT_JWT_LEEWAY_SECS,
                 0,

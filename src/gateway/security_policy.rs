@@ -1,7 +1,7 @@
 //! Independent Gateway API Policy Attachment CRD (`rgnix.io/v1beta1`, kind `SecurityPolicy`).
 
 use super::{
-    CONTROLLER, GROUP,
+    GROUP,
     access_baseline::{AccessBaselineSpec, CompiledAccessBaseline},
     controller::{Options, Resources},
     references::{find, objects, permitted_from_group},
@@ -232,6 +232,7 @@ fn prepare(
 fn policy_status(
     obj: &DynamicObject,
     anc: &serde_json::Value,
+    controller_name: &str,
     rsn: &str,
     msg: &str,
     v: Option<&Validated>,
@@ -246,7 +247,7 @@ fn policy_status(
         condition(obj, "Accepted", ok, rsn, msg),
         condition(obj, "Converged", ok, cr, cm),
     ];
-    let mut st = json!({ "readyReplicas": 0, "ancestors": [{ "ancestorRef": anc, "controllerName": CONTROLLER, "conditions": conds }] });
+    let mut st = json!({ "readyReplicas": 0, "ancestors": [{ "ancestorRef": anc, "controllerName": controller_name, "conditions": conds }] });
     if let Some(v) = v {
         st["observedDeclaredDigest"] = json!(v.declared_digest);
         st["observedDefenseDigest"] = json!(v.template.digest);
@@ -272,7 +273,7 @@ struct Sink<'a> {
 impl Sink<'_> {
     fn emit(&mut self, obj: &Arc<DynamicObject>, rsn: &str, msg: &str, v: Option<&Validated>) {
         let anc = json!({ "group": GROUP, "kind": "Gateway", "name": self.opt.name, "namespace": self.opt.namespace });
-        let st = policy_status(obj, &anc, rsn, msg, v);
+        let st = policy_status(obj, &anc, self.opt.effective_controller_name(), rsn, msg, v);
         self.upd.push(Update::new(SECURITY_POLICY_KIND, obj, st));
     }
     fn finish(&mut self, obj: &Arc<DynamicObject>, ok_msg: &str, r: Result<Validated>) -> Slot {
@@ -617,9 +618,14 @@ impl Policies {
             let parent = gateway.filter(|_| parent_alias == Some(alias));
             for failed in std::iter::once(v).chain(parent) {
                 let u = &mut updates[failed.update_index];
+                let controller_name = u.status["ancestors"][0]["controllerName"]
+                    .as_str()
+                    .unwrap_or(super::CONTROLLER)
+                    .to_owned();
                 u.status = policy_status(
                     &u.object,
                     &u.status["ancestors"][0]["ancestorRef"],
+                    &controller_name,
                     "Invalid",
                     &msg,
                     None,

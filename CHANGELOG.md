@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.6 — 2027-01-01 · Patch Release
+
+Unified library extension architecture (`rgnix::ext`), reusable CLI library (`rgnix::cli`), and full control-plane generalization with zero breaking changes and full backward compatibility with `v2.3.5`. Read the [v2.3.6 release notes](docs/releases/v2.3.6.md) before upgrading.
+
+- **Unified Library Facade (`rgnix::ext`) & Reusable CLI (`rgnix::cli`):**
+  - Add `rgnix::ext::RuntimeExtensions` and `serve_with_extensions(...)` in `src/ext.rs`, `src/runtime/serve.rs`, and `src/runtime/shared.rs` with hot-reload preservation on `Controls`, plus `AdminExtension` (`src/diagnostics.rs`, `src/diagnostics/ui.rs`), `AdmissionHook` + admission audit logging (`src/admission.rs`), `CertificateSource` / `FileCertificateSource` (`src/admission/tls.rs`), and supervised `BackgroundService` registration into `ControlGroup`.
+  - Extract the complete CLI parser and command dispatcher into public `rgnix::cli` (`run`, `run_with_extensions`), slimming `src/main.rs` to a thin binary wrapper.
+  - Upgrade core seams to three-state `AuthVerifier` (`AuthDecision`), structured `AuditRecord`, hardened `HistoryCipher` (`HistoryContext`, binary ciphertext detection, `migrate_with_cipher`, `purge_secrets_with_cipher`, bounded `rewrap_journal`), and async `McpGovernanceHook` (`McpCallContext`, `McpCallOutcome`, filter enforcement, `handle_mcp_message_async`); document all seams in bilingual `docs/library-extensions.md` / `.zh-CN.md`.
+- **Central `RuntimeTunables` Registry, Contract-Driven Fuzzer & Configurable Controller Identity:**
+  - Add `src/runtime/tunables.rs` central registry for all `RGNIX_*` env vars (`DataPlaneAllowed` vs `PlatformOnly`), enforce strict `GatewayProxyConfig` env allowlisting, and unify Operator/ProxyConfig data-plane flag definitions into a single source of truth (`src/gateway/proxy_config.rs`, `src/gateway/operator.rs`).
+  - Replace hardcoded observability/DQL fuzz fixtures in `src/script/agent.rs` (`run_fuzz_suite`, `run_declarative_fuzz_suite`) with contract-, rule-, and source-driven `FuzzCorpusHints` using positive rule seeds and independent `fuzz_mix` sampling.
+  - Make `--controller-name` (`RGNIX_CONTROLLER_NAME` / `RGNIX_INGRESS_CONTROLLER_NAME`) and `--field-manager` (`RGNIX_OPERATOR_FIELD_MANAGER`) configurable and validated across Gateway, Ingress, and Operator.
+- **Standalone Defense CLI Hardening & Hot-Path `OnceLock` Caching:**
+  - Add `flock` concurrency locking (`RGNIX_HISTORY_LOCK_TIMEOUT_MS`), optional `HistoryCipher` encryption with fail-closed downgrade rejection, and optional `AuditSink` recording to `src/defense/cli.rs` (`WriteGuard`).
+  - Cache remaining hot-path env lookups with `OnceLock` across `src/traffic/rls.rs`, `src/defense/{gossip,deception,taint}.rs`, and `src/security/mtls.rs`, removing duplicate `security::env_clamped`.
+- **OrbStack Linux verification:** `cargo fmt --package rgnix -- --check`, `cargo clippy --locked --all-targets -- -D warnings` (default & `http3,jemalloc,io-uring`), `cargo test --locked --features http3,jemalloc,io-uring` (`773 lib` passed, `0` failed), `scripts/release_version.py` (`2.3.6`), `helm lint charts/rgnix`, `scripts/helm_matrix_test.py`, `scripts/package-plugin.sh`, `scripts/gateway_conformance.py --offline-check`, and bilingual `mkdocs build --strict` + `scripts/check_docs.py` (`53` page pairs): all **PASS**.
+
 ## 2.3.5 — 2026-12-30 · Patch Release
 
 Pluggable library extension seams, security boundary hardening, and WAF/Operator refinements with zero breaking changes and full backward compatibility with `v2.3.4`. Read the [v2.3.5 release notes](docs/releases/v2.3.5.md) before upgrading.

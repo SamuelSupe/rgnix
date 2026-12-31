@@ -20,18 +20,52 @@ pub struct AuthIdentity {
     pub groups: Vec<String>,
 }
 
+/// Three-state authentication decision returned by [`AuthVerifier::verify`].
+#[derive(Clone, Debug)]
+pub enum AuthDecision {
+    /// Authenticated with full structured identity metadata.
+    Authenticated(AuthIdentity),
+    /// Verifier does not handle these credentials; caller may fall through to built-in static tokens.
+    Abstain,
+    /// Verifier explicitly rejected the presented credentials (e.g., expired, tampered, or revoked);
+    /// callers MUST fail closed and MUST NOT fall back to static bearer tokens.
+    Deny { reason: String },
+}
+
 /// Pluggable authentication verifier for Admin API and management surfaces.
 pub trait AuthVerifier: Send + Sync {
-    fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal>;
+    /// Legacy simple principal hook retained for backward compatibility.
+    fn authenticate(&self, _headers: &http::HeaderMap) -> Option<Principal> {
+        None
+    }
 
     fn authenticate_identity(&self, headers: &http::HeaderMap) -> Option<AuthIdentity> {
         self.authenticate(headers).map(|principal| AuthIdentity {
             principal,
             agent_id: None,
             human_sponsor: None,
-            auth_method: Some("static_bearer".into()),
+            auth_method: Some("custom".into()),
             groups: Vec::new(),
         })
+    }
+
+    /// Preferred three-state verification hook supporting explicit fail-closed denial.
+    ///
+    /// Defaults to mapping [`AuthVerifier::authenticate_identity`]: `Some(id)` yields
+    /// [`AuthDecision::Authenticated`] and `None` yields [`AuthDecision::Abstain`].
+    fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {
+        match self.authenticate_identity(headers) {
+            Some(identity) => AuthDecision::Authenticated(identity),
+            None => AuthDecision::Abstain,
+        }
+    }
+
+    /// Indicates whether [`AuthVerifier::verify`] may perform blocking I/O or heavy crypto.
+    ///
+    /// Defaults to `true` so the single-threaded Admin server isolates external verifiers onto
+    /// `spawn_blocking` workers. Pure in-memory verifiers may override this to return `false`.
+    fn may_block(&self) -> bool {
+        true
     }
 }
 
@@ -173,15 +207,7 @@ impl Credentials {
     pub fn is_disabled(&self) -> bool {
         self.disabled
     }
-    pub fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal> {
-        if self.disabled {
-            return None;
-        }
-        if let Some(custom) = &self.custom_verifier
-            && let Some(principal) = custom.authenticate(headers)
-        {
-            return Some(principal);
-        }
+    fn authenticate_static(&self, headers: &http::HeaderMap) -> Option<Principal> {
         let mut values = headers.get_all("authorization").iter();
         let token = values.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
         if token.len() > 4096 || values.next().is_some() {
@@ -200,6 +226,38 @@ impl Credentials {
             .find(|(expected, _)| openssl::memcmp::eq(expected, &hash))
             .map(|(_, user)| user.clone())
     }
+    pub fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {
+        if self.disabled {
+            return AuthDecision::Deny {
+                reason: "management authentication is administratively disabled".into(),
+            };
+        }
+        if let Some(custom) = &self.custom_verifier {
+            match custom.verify(headers) {
+                AuthDecision::Authenticated(identity) => {
+                    return AuthDecision::Authenticated(identity);
+                }
+                AuthDecision::Deny { reason } => return AuthDecision::Deny { reason },
+                AuthDecision::Abstain => {}
+            }
+        }
+        match self.authenticate_static(headers) {
+            Some(principal) => AuthDecision::Authenticated(AuthIdentity {
+                principal,
+                agent_id: None,
+                human_sponsor: None,
+                auth_method: Some("static_bearer".into()),
+                groups: Vec::new(),
+            }),
+            None => AuthDecision::Abstain,
+        }
+    }
+    pub fn authenticate(&self, headers: &http::HeaderMap) -> Option<Principal> {
+        match self.verify(headers) {
+            AuthDecision::Authenticated(identity) => Some(identity.principal),
+            AuthDecision::Abstain | AuthDecision::Deny { .. } => None,
+        }
+    }
 }
 
 impl AuthVerifier for Credentials {
@@ -208,21 +266,18 @@ impl AuthVerifier for Credentials {
     }
 
     fn authenticate_identity(&self, headers: &http::HeaderMap) -> Option<AuthIdentity> {
-        if self.disabled {
-            return None;
+        match Credentials::verify(self, headers) {
+            AuthDecision::Authenticated(identity) => Some(identity),
+            AuthDecision::Abstain | AuthDecision::Deny { .. } => None,
         }
-        if let Some(custom) = &self.custom_verifier
-            && let Some(identity) = custom.authenticate_identity(headers)
-        {
-            return Some(identity);
-        }
-        self.authenticate(headers).map(|principal| AuthIdentity {
-            principal,
-            agent_id: None,
-            human_sponsor: None,
-            auth_method: Some("static_bearer".into()),
-            groups: Vec::new(),
-        })
+    }
+
+    fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {
+        Credentials::verify(self, headers)
+    }
+
+    fn may_block(&self) -> bool {
+        self.custom_verifier.as_ref().is_some_and(|v| v.may_block())
     }
 }
 impl Principal {
@@ -275,5 +330,87 @@ impl Principal {
         });
         view.reindex();
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CustomOidcVerifier;
+    impl AuthVerifier for CustomOidcVerifier {
+        fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {
+            match headers.get("x-oidc-token").and_then(|v| v.to_str().ok()) {
+                Some("valid-agent") => AuthDecision::Authenticated(AuthIdentity {
+                    principal: Principal {
+                        name: "agent-oidc".into(),
+                        role: Role::Writer,
+                        namespaces: None,
+                    },
+                    agent_id: Some("agent-007".into()),
+                    human_sponsor: Some("sponsor@example.com".into()),
+                    auth_method: Some("oidc_jwt".into()),
+                    groups: vec!["platform".into()],
+                }),
+                Some("revoked") => AuthDecision::Deny {
+                    reason: "oidc token revoked".into(),
+                },
+                _ => AuthDecision::Abstain,
+            }
+        }
+
+        fn may_block(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn custom_verifier_deny_never_falls_back_to_static_bearer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tok_path = dir.path().join("admin.token");
+        let static_tok = "static-admin-token-0123456789abcdef0123456789";
+        std::fs::write(&tok_path, static_tok)?;
+        let opts = Options {
+            admin_token_file: Some(tok_path),
+            ..Default::default()
+        };
+        let creds = Credentials::load(&opts)?.with_custom_verifier(Arc::new(CustomOidcVerifier));
+
+        // 1. Authenticated via custom verifier returns full AuthIdentity.
+        let mut h_ok = http::HeaderMap::new();
+        h_ok.insert(
+            "x-oidc-token",
+            http::HeaderValue::from_static("valid-agent"),
+        );
+        let id = creds.authenticate_identity(&h_ok).expect("custom auth");
+        assert_eq!(id.principal.name, "agent-oidc");
+        assert_eq!(id.agent_id.as_deref(), Some("agent-007"));
+        assert_eq!(id.human_sponsor.as_deref(), Some("sponsor@example.com"));
+
+        // 2. Explicit Deny MUST NOT fall back even when a valid static Bearer token is also sent.
+        let mut h_deny = http::HeaderMap::new();
+        h_deny.insert("x-oidc-token", http::HeaderValue::from_static("revoked"));
+        h_deny.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {static_tok}")).unwrap(),
+        );
+        assert!(matches!(
+            creds.verify(&h_deny),
+            AuthDecision::Deny { ref reason } if reason.contains("revoked")
+        ));
+        assert!(creds.authenticate(&h_deny).is_none());
+
+        // 3. Abstain falls through cleanly to static Bearer token.
+        let mut h_static = http::HeaderMap::new();
+        h_static.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {static_tok}")).unwrap(),
+        );
+        let static_id = creds
+            .authenticate_identity(&h_static)
+            .expect("static fallback");
+        assert_eq!(static_id.principal.name, "writer");
+        assert_eq!(static_id.auth_method.as_deref(), Some("static_bearer"));
+        Ok(())
     }
 }

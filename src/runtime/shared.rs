@@ -212,6 +212,61 @@ impl Shared {
     }
 
     #[cfg(test)]
+    pub(crate) fn for_test_with_extensions(
+        mut snapshot: RuntimeSnapshot,
+        controls: Arc<crate::controls::Controls>,
+        audit: Arc<crate::audit::Audit>,
+    ) -> Arc<Self> {
+        let telemetry = Telemetry::with_workers(
+            crate::otlp::Options {
+                otlp_logs_endpoint: None,
+                otlp_traces_endpoint: None,
+                trace_sample_ratio: 0.0,
+            },
+            4,
+        )
+        .unwrap();
+        let limits = Limits::for_test();
+        snapshot.reindex();
+        snapshot.hyper = Some(Arc::new(
+            crate::proxy::hyper::Prepared::new(
+                &snapshot,
+                None,
+                16,
+                1,
+                hyper_util::client::legacy::IdlePoolBudget::new(16),
+                &telemetry,
+                #[cfg(feature = "http3")]
+                false,
+            )
+            .unwrap(),
+        ));
+        snapshot.content_hash = snapshot.fingerprint().unwrap();
+        let acme = snapshot.acme_state.clone();
+        Self::new_arc(SharedInit {
+            limits: &limits,
+            listener_count: snapshot.listeners.len().max(1),
+            snapshot,
+            compiler: Arc::new(crate::script::Compiler::for_runtime(8).unwrap()),
+            telemetry,
+            audit,
+            controls,
+            publication: Publication::default(),
+            file_mode: true,
+            config_dir: None,
+            ban_client: Arc::new(crate::xdp::handoff::BanClient::disabled()),
+            taint: Arc::new(crate::defense::taint::TaintTable::default()),
+            taint_gossip: crate::defense::gossip::TaintGossip::disabled(),
+            acme,
+            admin_ui: true,
+            io_uring: crate::io_uring::RuntimeConfig::disabled(),
+            max_plugins: 8,
+            max_mirrors: 4,
+            max_admission: 8,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test_with_telemetry(
         mut snapshot: RuntimeSnapshot,
         max_plugins: usize,
@@ -451,19 +506,34 @@ impl Shared {
         };
         // Do not undo an explicit rollback on the next file-watch tick.
         snapshot.defense_watch_baseline = snapshot.defense_file_digests();
-        self.publish_locked(snapshot, &mut publication)
+        let version = self.publish_locked(snapshot, &mut publication)?;
+        drop(publication);
+        self.record_publish_committed(version);
+        Ok(())
     }
 
     pub fn publish(&self, snapshot: RuntimeSnapshot) -> Result<()> {
         let mut publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
-        self.publish_locked(snapshot, &mut publication)
+        let version = self.publish_locked(snapshot, &mut publication)?;
+        drop(publication);
+        self.record_publish_committed(version);
+        Ok(())
+    }
+
+    pub(super) fn record_publish_committed(&self, version: u64) {
+        if let Err(e) = self
+            .audit
+            .record("control", "publish", version, "committed")
+        {
+            log::error!("publication audit: {e}");
+        }
     }
 
     pub(super) fn publish_locked(
         &self,
         mut snapshot: RuntimeSnapshot,
         publication: &mut Publication,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         crate::proxy::hyper::validate(&snapshot)?;
         let current = self.snapshot.load_full();
         ensure!(
@@ -550,16 +620,9 @@ impl Shared {
         self.telemetry
             .config_updated
             .set(k8s_openapi::chrono::Utc::now().timestamp() as f64);
-        if let Err(e) = self.audit.record(
-            "control",
-            "publish",
-            self.snapshot.load().version,
-            "committed",
-        ) {
-            log::error!("publication audit: {e}");
-        }
+        let committed_version = committed.version;
         self.finish_publication(ready);
-        Ok(())
+        Ok(committed_version)
     }
 
     pub(crate) fn refresh_acme_certificates(&self, state: &crate::acme::AcmeState) {
@@ -570,10 +633,20 @@ impl Shared {
         let current = self.snapshot.load_full();
         let mut updated = (*current).clone();
         updated.hyper = None;
-        if state.hydrate_hosts(&mut updated.certificates)
-            && let Err(e) = self.publish_locked(updated, &mut publication)
-        {
-            log::error!("ACME certificate snapshot refresh failed: {e:#}");
+        let published = if state.hydrate_hosts(&mut updated.certificates) {
+            match self.publish_locked(updated, &mut publication) {
+                Ok(version) => Some(version),
+                Err(e) => {
+                    log::error!("ACME certificate snapshot refresh failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        drop(publication);
+        if let Some(version) = published {
+            self.record_publish_committed(version);
         }
     }
 }

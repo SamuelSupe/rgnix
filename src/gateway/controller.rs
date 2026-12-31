@@ -36,6 +36,20 @@ pub struct Options {
     pub upload_temp_dir: Option<std::path::PathBuf>,
     pub artifact_policy: crate::script::artifact::ArtifactPolicy,
     pub secret_label_selector: Option<String>,
+    /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
+    pub controller_name: Option<String>,
+}
+
+pub fn validate_controller_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 253
+            && trimmed.contains('/')
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "controller-name must be a valid domain/path identifier (e.g. example.io/gateway-controller)"
+    );
+    Ok(())
 }
 
 pub fn validate_secret_label_selector(selector: &str) -> Result<()> {
@@ -64,7 +78,15 @@ impl Options {
             upload_temp_dir: None,
             artifact_policy: Default::default(),
             secret_label_selector: None,
+            controller_name: None,
         }
+    }
+
+    pub fn effective_controller_name(&self) -> &str {
+        self.controller_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(super::CONTROLLER)
     }
 
     /// Returns true if `namespace` is in this Gateway controller's effective watch scope

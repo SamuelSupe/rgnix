@@ -4,9 +4,38 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Context supplied to [`AdmissionHook::validate`] after built-in validation passes.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct AdmissionContext<'a> {
+    pub path: &'a str,
+    pub kind: &'a str,
+    pub group: &'a str,
+    pub operation: &'a str,
+    pub namespace: Option<&'a str>,
+    pub username: Option<&'a str>,
+    pub object: &'a Value,
+    pub old_object: &'a Value,
+}
+
+/// Decision returned by [`AdmissionHook::validate`].
+#[derive(Clone, Debug)]
+pub enum AdmissionDecision {
+    Allow { warnings: Vec<String> },
+    Deny { code: u16, message: String },
+}
+
+/// Pluggable validating admission hook invoked after `rgnix`'s built-in K8s validation passes.
+#[async_trait]
+pub trait AdmissionHook: Send + Sync {
+    async fn validate(&self, ctx: &AdmissionContext<'_>, shared: &Arc<Shared>)
+    -> AdmissionDecision;
+}
+
 pub struct Admission {
     pub shared: Arc<Shared>,
     pub controller_user: Option<String>,
+    pub hook: Option<Arc<dyn AdmissionHook>>,
 }
 #[async_trait]
 impl Handler for Admission {
@@ -31,6 +60,31 @@ impl Handler for Admission {
             Ok(value) => (true, 200, "accepted".to_owned(), value),
             Err((code, error)) => (false, code, error, vec![]),
         };
+        let audit = self.shared.audit.clone();
+        let version = self.shared.snapshot.load().version;
+        let actor = request["userInfo"]["username"]
+            .as_str()
+            .unwrap_or("admission")
+            .to_owned();
+        let op = format!(
+            "admission/{}/{}",
+            request["operation"].as_str().unwrap_or("unknown"),
+            request["kind"]["kind"].as_str().unwrap_or("unknown")
+        );
+        let outcome = if allowed { "allowed" } else { "denied" }.to_owned();
+        let detail = (!allowed).then(|| message.clone());
+        let sync = !allowed;
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            let rec = crate::audit::AuditRecord::new(&actor, &op, version, &outcome, sync)
+                .with_detail(detail.as_deref());
+            audit.record_event(&rec)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("admission audit task join error: {e}"))
+        .and_then(|r| r)
+        {
+            log::error!("admission audit: {e}");
+        }
         reply(
             200,
             json!({"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","response":{"uid":uid,"allowed":allowed,"status":{"code":code,"message":message},"warnings":warnings}}),
@@ -135,6 +189,7 @@ impl Admission {
             .admission_validations
             .try_acquire()
             .map_err(|_| (429, "validation capacity exhausted; retry".into()))?;
+        let object_for_hook = object.clone();
         let shared = self.shared.clone();
         let result = tokio::task::spawn_blocking(move || {
             if gateway {
@@ -149,12 +204,35 @@ impl Admission {
         if result["valid"] != true {
             return Err((422, result["errors"].to_string()));
         }
-        Ok(result["warnings"]
+        let mut warnings: Vec<String> = result["warnings"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|w| w.to_string())
-            .collect())
+            .collect();
+        if let Some(hook) = &self.hook {
+            let ctx = AdmissionContext {
+                path,
+                kind: request["kind"]["kind"].as_str().unwrap_or(""),
+                group: request["kind"]["group"].as_str().unwrap_or(""),
+                operation: request["operation"].as_str().unwrap_or(""),
+                namespace: object_for_hook["metadata"]["namespace"]
+                    .as_str()
+                    .or_else(|| request["namespace"].as_str()),
+                username: request["userInfo"]["username"].as_str(),
+                object: &object_for_hook,
+                old_object: old,
+            };
+            match hook.validate(&ctx, &self.shared).await {
+                AdmissionDecision::Allow {
+                    warnings: extra_warnings,
+                } => warnings.extend(extra_warnings),
+                AdmissionDecision::Deny { code, message } => {
+                    return Err((if code == 0 { 403 } else { code }, message));
+                }
+            }
+        }
+        Ok(warnings)
     }
 }
 fn reply(status: u16, body: Value) -> http::Response<Vec<u8>> {
@@ -220,6 +298,7 @@ mod tests {
         let admission = Admission {
             shared: setup_gateway_shared(),
             controller_user: None,
+            hook: None,
         };
         let valid_v1beta1 = json!({
             "uid": "u0",
@@ -468,6 +547,7 @@ mod tests {
         let admission = Admission {
             shared: shared.clone(),
             controller_user: None,
+            hook: None,
         };
         let cm_review = |uid: &str, obj: Value| json!({"uid": uid, "kind": {"group": "", "version": "v1", "kind": "ConfigMap"}, "operation": "UPDATE", "namespace": "app", "object": obj});
 
@@ -509,6 +589,7 @@ mod tests {
         let admission = Admission {
             shared: setup_gateway_shared(),
             controller_user: None,
+            hook: None,
         };
         // Valid Gateway-targeted SecurityPolicy in `edge` (even though watchNamespaces=["app"]).
         let valid_gw_sp = json!({

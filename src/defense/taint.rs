@@ -23,16 +23,22 @@ pub const MAX_TAINT_CAPACITY: usize = 1_048_576;
 const MAX_LIST_ENTRIES: usize = 500;
 
 fn xdp_ban_cooldown() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_DEFENSE_XDP_BAN_COOLDOWN_SECS",
-        30u64,
-        1,
-        3600,
-    ))
+    static COOLDOWN: OnceLock<Duration> = OnceLock::new();
+    *COOLDOWN.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_DEFENSE_XDP_BAN_COOLDOWN_SECS",
+            30u64,
+            1,
+            3600,
+        ))
+    })
 }
 
 pub fn taint_ipv6_prefix() -> u8 {
-    crate::runtime::env_parse_clamped("RGNIX_DEFENSE_TAINT_IPV6_PREFIX", 64u8, 48, 128)
+    static PREFIX: OnceLock<u8> = OnceLock::new();
+    *PREFIX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_DEFENSE_TAINT_IPV6_PREFIX", 64u8, 48, 128)
+    })
 }
 
 #[inline]
@@ -132,7 +138,10 @@ impl IpKey {
 
     #[inline]
     pub fn from_ip(ip: IpAddr) -> Self {
-        Self::from_ip_with_v6_prefix(ip, taint_ipv6_prefix())
+        match crate::identity::canonical_ip(ip) {
+            IpAddr::V4(v) => Self::V4(u32::from(v)),
+            IpAddr::V6(v) => Self::from_ip_with_v6_prefix(IpAddr::V6(v), taint_ipv6_prefix()),
+        }
     }
 
     #[inline]

@@ -44,6 +44,17 @@ pub struct Options {
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
     pub secret_label_selector: Option<String>,
+    /// Optional IngressClass `spec.controller` override (defaults to `rgnix.io/ingress-controller`).
+    pub controller_name: Option<String>,
+}
+
+impl Options {
+    pub fn effective_controller_name(&self) -> &str {
+        self.controller_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(CONTROLLER)
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +70,7 @@ impl Options {
             cache_zone: None,
             upload_temp_dir: None,
             secret_label_selector: None,
+            controller_name: None,
         }
     }
 }
@@ -535,9 +547,9 @@ fn build(
         let mut selected = vec![];
         let Some(class) = resources.classes.iter().find(|c| {
             c.name_any() == options.class
-                && c.spec
-                    .as_ref()
-                    .is_some_and(|s| s.controller.as_deref() == Some(CONTROLLER))
+                && c.spec.as_ref().is_some_and(|s| {
+                    s.controller.as_deref() == Some(options.effective_controller_name())
+                })
         }) else {
             history.scripts.clear();
             history.routes.clear();

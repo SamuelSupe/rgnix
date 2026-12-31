@@ -34,11 +34,15 @@ const MAX_GLOBAL_INVALID_PER_SEC: u32 = 2_000;
 const MAX_TRACKED_INVALID_SRCS: usize = 128;
 
 fn max_clock_skew_secs() -> u64 {
-    std::env::var("RGNIX_GOSSIP_MAX_CLOCK_SKEW_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|v| v.clamp(5, 3600))
-        .unwrap_or(MAX_CLOCK_SKEW_SECS)
+    static SKEW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SKEW.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_GOSSIP_MAX_CLOCK_SKEW_SECS",
+            MAX_CLOCK_SKEW_SECS,
+            5,
+            3600,
+        )
+    })
 }
 
 fn replay_window_secs() -> u64 {
@@ -46,19 +50,27 @@ fn replay_window_secs() -> u64 {
 }
 
 fn max_replay_origins() -> usize {
-    std::env::var("RGNIX_GOSSIP_MAX_REPLAY_ORIGINS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(64, 131_072))
-        .unwrap_or(MAX_REPLAY_ORIGINS)
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_GOSSIP_MAX_REPLAY_ORIGINS",
+            MAX_REPLAY_ORIGINS,
+            64,
+            131_072,
+        )
+    })
 }
 
 fn gossip_channel_cap() -> usize {
-    std::env::var("RGNIX_GOSSIP_CHANNEL_CAP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(64, 65_536))
-        .unwrap_or(GOSSIP_CHANNEL_CAP)
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_GOSSIP_CHANNEL_CAP",
+            GOSSIP_CHANNEL_CAP,
+            64,
+            65_536,
+        )
+    })
 }
 
 /// RFC 2104 HMAC-SHA256 built directly over `sha2::Sha256` (zero extra dependencies).

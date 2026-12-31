@@ -4,7 +4,6 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    str::FromStr,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -17,14 +16,6 @@ pub(crate) fn monotonic_ns() -> u64 {
         .elapsed()
         .as_nanos()
         .min(u64::MAX as u128) as u64
-}
-
-pub(crate) fn env_clamped<T: FromStr + Ord>(var: &str, default: T, min: T, max: T) -> T {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<T>().ok())
-        .map(|n| n.clamp(min, max))
-        .unwrap_or(default)
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -44,38 +35,58 @@ pub struct External {
     pub response_headers: Vec<String>,
 }
 fn auth_max_forward_header_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_AUTH_REQUEST_MAX_FORWARD_HEADER_BYTES",
-        16384usize,
-        4096,
-        262_144,
-    )
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_AUTH_REQUEST_MAX_FORWARD_HEADER_BYTES",
+            16384usize,
+            4096,
+            262_144,
+        )
+    })
 }
 
 fn auth_max_identity_header_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_AUTH_REQUEST_MAX_IDENTITY_HEADER_BYTES",
-        4096usize,
-        1024,
-        65_536,
-    )
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_AUTH_REQUEST_MAX_IDENTITY_HEADER_BYTES",
+            4096usize,
+            1024,
+            65_536,
+        )
+    })
 }
 
 fn auth_max_identity_headers() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_AUTH_REQUEST_MAX_IDENTITY_HEADERS", 16usize, 1, 128)
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_AUTH_REQUEST_MAX_IDENTITY_HEADERS",
+            16usize,
+            1,
+            128,
+        )
+    })
 }
 
 fn auth_max_fails() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_AUTH_REQUEST_MAX_FAILS", 1usize, 0, 100)
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_AUTH_REQUEST_MAX_FAILS", 1usize, 0, 100)
+    })
 }
 
 fn auth_fail_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_AUTH_REQUEST_FAIL_TIMEOUT_SECS",
-        2u64,
-        1,
-        300,
-    ))
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_AUTH_REQUEST_FAIL_TIMEOUT_SECS",
+            2u64,
+            1,
+            300,
+        ))
+    })
 }
 
 impl External {

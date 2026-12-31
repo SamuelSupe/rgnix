@@ -703,6 +703,7 @@ fn r2_c6_gateway_script_configref_failure_installs_fail_closed_unavailable() {
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        controller_name: None,
     };
     let obj =
         |val: serde_json::Value| Arc::new(serde_json::from_value::<DynamicObject>(val).unwrap());

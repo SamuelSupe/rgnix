@@ -1,4 +1,4 @@
-use crate::diagnostics::auth::{Credentials, Principal};
+use crate::diagnostics::auth::{AuthDecision, AuthIdentity, AuthVerifier, Credentials, Principal};
 use crate::runtime::{BackgroundService, ShutdownWatch};
 use anyhow::{Result, ensure};
 use arc_swap::ArcSwap;
@@ -85,10 +85,24 @@ pub struct State {
 
 #[derive(Clone, Debug)]
 pub enum AuthOutcome {
-    Authenticated(Principal),
+    Authenticated(AuthIdentity),
+    Denied(String),
     Unauthorized,
     Disabled,
     StaleUnavailable,
+}
+
+impl AuthOutcome {
+    pub fn identity(&self) -> Option<&AuthIdentity> {
+        match self {
+            Self::Authenticated(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn principal(&self) -> Option<&Principal> {
+        self.identity().map(|id| &id.principal)
+    }
 }
 
 #[derive(Clone)]
@@ -175,6 +189,7 @@ pub struct Controls {
     refresh_lock: Mutex<()>,
     options: crate::diagnostics::Options,
     limits: crate::runtime::Limits,
+    custom_verifier: Option<Arc<dyn AuthVerifier>>,
 }
 
 fn hash_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<String> {
@@ -321,6 +336,14 @@ impl Controls {
         options: crate::diagnostics::Options,
         limits: crate::runtime::Limits,
     ) -> Result<Self> {
+        Self::new_with_verifier(options, limits, None)
+    }
+
+    pub fn new_with_verifier(
+        options: crate::diagnostics::Options,
+        limits: crate::runtime::Limits,
+        custom_verifier: Option<Arc<dyn AuthVerifier>>,
+    ) -> Result<Self> {
         let now = now_unix_secs();
         let (a_dig, credentials) = load_auth_domain(&options)?;
         let (t_dig, tenant_policy) = load_tenancy_domain(&limits)?;
@@ -372,11 +395,16 @@ impl Controls {
             refresh_lock: Mutex::new(()),
             options,
             limits,
+            custom_verifier,
         })
     }
 
     pub fn options(&self) -> &crate::diagnostics::Options {
         &self.options
+    }
+
+    pub fn has_blocking_verifier(&self) -> bool {
+        self.custom_verifier.as_ref().is_some_and(|v| v.may_block())
     }
 
     pub fn authenticate(&self, headers: &http::HeaderMap) -> AuthOutcome {
@@ -392,9 +420,19 @@ impl Controls {
         if active.credentials.is_disabled() {
             return AuthOutcome::Disabled;
         }
-        match active.credentials.authenticate(headers) {
-            Some(principal) => AuthOutcome::Authenticated(principal),
-            None => AuthOutcome::Unauthorized,
+        if let Some(custom) = &self.custom_verifier {
+            match custom.verify(headers) {
+                AuthDecision::Authenticated(identity) => {
+                    return AuthOutcome::Authenticated(identity);
+                }
+                AuthDecision::Deny { reason } => return AuthOutcome::Denied(reason),
+                AuthDecision::Abstain => {}
+            }
+        }
+        match active.credentials.verify(headers) {
+            AuthDecision::Authenticated(identity) => AuthOutcome::Authenticated(identity),
+            AuthDecision::Deny { reason } => AuthOutcome::Denied(reason),
+            AuthDecision::Abstain => AuthOutcome::Unauthorized,
         }
     }
 
@@ -911,15 +949,15 @@ mod tests {
         // Initial auth works for static writer, alice, and bob.
         assert!(matches!(
             controls.authenticate(&bearer_headers(tok_static)),
-            AuthOutcome::Authenticated(p) if p.name == "writer"
+            AuthOutcome::Authenticated(id) if id.principal.name == "writer"
         ));
         assert!(matches!(
             controls.authenticate(&bearer_headers(tok_alice)),
-            AuthOutcome::Authenticated(p) if p.name == "alice"
+            AuthOutcome::Authenticated(id) if id.principal.name == "alice"
         ));
         assert!(matches!(
             controls.authenticate(&bearer_headers(tok_bob)),
-            AuthOutcome::Authenticated(p) if p.name == "bob"
+            AuthOutcome::Authenticated(id) if id.principal.name == "bob"
         ));
 
         // Corrupt BOTH unrelated control files (metrics + tenancy) AND revoke alice + static token!
@@ -954,7 +992,7 @@ mod tests {
         ));
         assert!(matches!(
             controls.authenticate(&bearer_headers(tok_bob)),
-            AuthOutcome::Authenticated(p) if p.name == "bob"
+            AuthOutcome::Authenticated(id) if id.principal.name == "bob"
         ));
         // Unrelated last-known-good tenancy & metrics remain intact while reporting domain errors.
         assert!(controls.active.load().tenant_policy.is_some());
@@ -1005,7 +1043,7 @@ mod tests {
         // Within max_stale_seconds (29s): still serves last-known-good.
         assert!(matches!(
             controls.authenticate_at(&bearer_headers(tok_alice), failing_since + Duration::from_secs(29)),
-            AuthOutcome::Authenticated(p) if p.name == "alice"
+            AuthOutcome::Authenticated(id) if id.principal.name == "alice"
         ));
         // At/beyond max_stale_seconds (30s): MUST fail closed with StaleUnavailable.
         assert!(matches!(
@@ -1049,7 +1087,112 @@ mod tests {
         assert!(summary_recover.auth_changed && summary_recover.auth_error.is_none());
         assert!(matches!(
             controls.authenticate(&bearer_headers(tok_alice)),
-            AuthOutcome::Authenticated(p) if p.name == "alice"
+            AuthOutcome::Authenticated(id) if id.principal.name == "alice"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_verifier_survives_auth_domain_hot_reload_and_honors_kill_switches() -> Result<()> {
+        struct HeaderVerifier;
+        impl AuthVerifier for HeaderVerifier {
+            fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {
+                match headers.get("x-ext-auth").and_then(|v| v.to_str().ok()) {
+                    Some("ok") => AuthDecision::Authenticated(AuthIdentity {
+                        principal: Principal {
+                            name: "ext-writer".into(),
+                            role: crate::diagnostics::auth::Role::Writer,
+                            namespaces: None,
+                        },
+                        agent_id: Some("agt-1".into()),
+                        human_sponsor: Some("bob@example.com".into()),
+                        auth_method: Some("mtls_oidc".into()),
+                        groups: vec!["secops".into()],
+                    }),
+                    Some("bad") => AuthDecision::Deny {
+                        reason: "certificate revoked".into(),
+                    },
+                    _ => AuthDecision::Abstain,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let users_path = dir.path().join("users.json");
+        let audit_path = dir.path().join("audit.log");
+        let tok_static = "static-admin-token-0123456789abcdef0123456789";
+        std::fs::write(
+            &users_path,
+            json!({
+                "users": [
+                    { "name": "alice", "role": "reader", "token_sha256": sha256_hex(tok_static) }
+                ]
+            })
+            .to_string(),
+        )?;
+
+        let diag_opts = crate::diagnostics::Options {
+            admin_users_file: Some(users_path.clone()),
+            admin_auth_max_stale_seconds: 15,
+            ..Default::default()
+        };
+        let controls = Controls::new_with_verifier(
+            diag_opts,
+            crate::runtime::Limits::for_test(),
+            Some(Arc::new(HeaderVerifier)),
+        )?;
+        let audit = crate::audit::Audit::open(&audit_path)?;
+        assert!(controls.has_blocking_verifier());
+
+        let mut ext_ok = http::HeaderMap::new();
+        ext_ok.insert("x-ext-auth", http::HeaderValue::from_static("ok"));
+        assert!(matches!(
+            controls.authenticate(&ext_ok),
+            AuthOutcome::Authenticated(ref id)
+                if id.principal.name == "ext-writer" && id.agent_id.as_deref() == Some("agt-1")
+        ));
+
+        // Explicit Deny must block static bearer fallback.
+        let mut ext_bad = bearer_headers(tok_static);
+        ext_bad.insert("x-ext-auth", http::HeaderValue::from_static("bad"));
+        assert!(matches!(
+            controls.authenticate(&ext_bad),
+            AuthOutcome::Denied(ref r) if r.contains("revoked")
+        ));
+
+        // Hot-reload admin_users_file: custom verifier MUST survive reload intact.
+        std::fs::write(&users_path, json!({ "users": [] }).to_string())?;
+        let summary = controls.refresh_domains(&audit, 2);
+        assert!(summary.auth_changed && summary.auth_error.is_none());
+        assert!(matches!(
+            controls.authenticate(&ext_ok),
+            AuthOutcome::Authenticated(ref id) if id.principal.name == "ext-writer"
+        ));
+
+        // Emergency disable in admin_users_file MUST fail closed even with custom verifier.
+        std::fs::write(
+            &users_path,
+            json!({ "disabled": true, "users": [] }).to_string(),
+        )?;
+        let summary_dis = controls.refresh_domains(&audit, 3);
+        assert!(summary_dis.auth_changed);
+        assert!(matches!(
+            controls.authenticate(&ext_ok),
+            AuthOutcome::Disabled
+        ));
+
+        // Re-enable, then corrupt file past max_stale_seconds -> StaleUnavailable overrides verifier.
+        std::fs::write(
+            &users_path,
+            json!({ "disabled": false, "users": [] }).to_string(),
+        )?;
+        controls.refresh_domains(&audit, 4);
+        std::fs::write(&users_path, "{corrupt")?;
+        controls.refresh_domains(&audit, 5);
+        let since = controls.auth.load().failing_since.unwrap();
+        assert!(matches!(
+            controls.authenticate_at(&ext_ok, since + Duration::from_secs(15)),
+            AuthOutcome::StaleUnavailable
         ));
         Ok(())
     }

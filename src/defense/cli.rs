@@ -26,6 +26,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -50,7 +51,7 @@ pub const ANN_CHANGE_REASON: &str = "rgnix.io/last-change-reason";
 pub const ANN_LAST_SHA256: &str = "rgnix.io/last-defense-sha256";
 pub const ANN_PREV_SPEC: &str = "rgnix.io/previous-defense-spec";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct WriteGuard {
     pub enabled: bool,
     pub enforce_namespace_allowlist: bool,
@@ -60,6 +61,28 @@ pub struct WriteGuard {
     pub enforce_file_allowlist: bool,
     pub allowed_files: Vec<PathBuf>,
     pub history_dir: Option<PathBuf>,
+    pub history_cipher: Option<Arc<dyn crate::history::HistoryCipher>>,
+    pub audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
+}
+
+impl std::fmt::Debug for WriteGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteGuard")
+            .field("enabled", &self.enabled)
+            .field(
+                "enforce_namespace_allowlist",
+                &self.enforce_namespace_allowlist,
+            )
+            .field("allowed_namespaces", &self.allowed_namespaces)
+            .field("allow_gateway_policy", &self.allow_gateway_policy)
+            .field("allow_downgrade", &self.allow_downgrade)
+            .field("enforce_file_allowlist", &self.enforce_file_allowlist)
+            .field("allowed_files", &self.allowed_files)
+            .field("history_dir", &self.history_dir)
+            .field("history_cipher", &self.history_cipher.is_some())
+            .field("audit_sink", &self.audit_sink.is_some())
+            .finish()
+    }
 }
 
 fn parent_dir_or_dot(p: &Path) -> Option<&Path> {
@@ -89,6 +112,19 @@ impl WriteGuard {
             history_dir,
             ..Default::default()
         }
+    }
+
+    pub fn with_history_cipher(
+        mut self,
+        cipher: Option<Arc<dyn crate::history::HistoryCipher>>,
+    ) -> Self {
+        self.history_cipher = cipher;
+        self
+    }
+
+    pub fn with_audit_sink(mut self, sink: Option<Arc<dyn crate::audit::AuditSink>>) -> Self {
+        self.audit_sink = sink;
+        self
     }
     pub fn check_k8s_target(&self, ns: &str, kind: &str) -> Result<()> {
         ensure!(
@@ -1156,14 +1192,90 @@ fn read_history_index(dir: &Path) -> Result<Vec<String>> {
     )?)?)
 }
 
-/// Deterministic ordered history backed by `index.json` + symlink checks (BUG-8).
-fn save_history_revision(dir: &Path, sha: &str, bytes: &[u8]) -> Result<()> {
+fn acquire_defense_history_lock(dir: &Path) -> Result<fs::File> {
     reject_symlink(dir)?;
     fs::create_dir_all(dir)?;
+    let lock_path = dir.join("lock");
+    reject_symlink(&lock_path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?
+    };
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let timeout_ms =
+            crate::runtime::env_parse_clamped("RGNIX_HISTORY_LOCK_TIMEOUT_MS", 250u64, 25, 30_000);
+        let fd = file.as_raw_fd();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            bail!("defense history directory already in use");
+        }
+    }
+    Ok(file)
+}
+
+fn record_defense_audit(
+    guard: &WriteGuard,
+    op: &str,
+    target: &str,
+    result: &str,
+    detail: Option<&str>,
+) -> Result<()> {
+    let Some(sink) = &guard.audit_sink else {
+        return Ok(());
+    };
+    let operation = format!("{op}:{target}");
+    let rec = crate::audit::AuditRecord::new("defense-cli", &operation, 0, result, true)
+        .with_detail(detail);
+    sink.record_event(&rec)
+}
+
+/// Deterministic ordered history backed by `index.json` + exclusive `flock` + optional
+/// [`crate::history::HistoryCipher`] encryption + symlink checks.
+fn save_history_revision(
+    dir: &Path,
+    sha: &str,
+    bytes: &[u8],
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+) -> Result<()> {
+    let _lock = acquire_defense_history_lock(dir)?;
     let rev = dir.join(format!("{sha}.json"));
     reject_symlink(&rev)?;
     if !rev.exists() {
-        atomic_write_file(&rev, bytes)?;
+        let payload = match cipher {
+            Some(c) => {
+                let ctx = crate::history::HistoryContext::new(dir);
+                c.encrypt_with_context(bytes, &ctx)?
+            }
+            None => bytes.to_vec(),
+        };
+        atomic_write_file(&rev, &payload)?;
     }
     let mut idx = read_history_index(dir)?;
     idx.retain(|s| s != sha);
@@ -1176,6 +1288,37 @@ fn save_history_revision(dir: &Path, sha: &str, bytes: &[u8]) -> Result<()> {
         }
     }
     atomic_write_file(&dir.join(HISTORY_INDEX_FILE), &serde_json::to_vec(&idx)?)
+}
+
+fn load_history_revision(
+    hist_dir: &Path,
+    sha: &str,
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+) -> Result<DefensePolicy> {
+    let path = hist_dir.join(format!("{sha}.json"));
+    reject_symlink(&path)?;
+    let raw = crate::controls::read_bounded(&path, MAX_POLICY_FILE_BYTES.saturating_mul(2))?;
+    let plaintext = match cipher {
+        Some(c) => {
+            let ctx = crate::history::HistoryContext::new(hist_dir);
+            if !c.is_encrypted(&raw)
+                && std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| parse_policy_document(s).ok())
+                    .is_some()
+            {
+                bail!(
+                    "defense history revision {sha} is unencrypted plaintext; refusing to bypass configured HistoryCipher"
+                );
+            }
+            c.decrypt_with_context(&raw, &ctx)?
+        }
+        None => raw,
+    };
+    let text = std::str::from_utf8(&plaintext).context(
+        "defense history revision is not readable UTF-8 (it may be encrypted with a HistoryCipher)",
+    )?;
+    Ok(parse_policy_document(text)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1213,8 +1356,16 @@ pub fn apply_to_file(
         );
     }
     if !dry_run {
+        let target_label = resolved.display().to_string();
+        record_defense_audit(
+            guard,
+            "defense/apply-file",
+            &target_label,
+            "attempt",
+            Some(&new_sha256),
+        )?;
         if let (Some(hd), Some(sha), Some(b)) = (&guard.history_dir, &prev_sha, &prev_bytes) {
-            save_history_revision(hd, sha, b)?;
+            save_history_revision(hd, sha, b, guard.history_cipher.as_deref())?;
         }
         let mut payload = serde_json::to_vec_pretty(cand)?;
         payload.push(b'\n');
@@ -1227,6 +1378,15 @@ pub fn apply_to_file(
         }
         #[cfg(not(unix))]
         let _ = reload_pid;
+        if let Err(e) = record_defense_audit(
+            guard,
+            "defense/apply-file",
+            &target_label,
+            "committed",
+            Some(&new_sha256),
+        ) {
+            log::error!("defense apply-file audit: {e}");
+        }
     }
     Ok(WriteResult {
         applied: !dry_run,
@@ -1266,23 +1426,26 @@ pub fn rollback_file(
     reload_pid: Option<u32>,
 ) -> Result<WriteResult> {
     let resolved = guard.check_file_target(target)?;
-    reject_symlink(hist_dir)?;
-    let sha = match rev {
-        Some(r) => r.to_owned(),
-        None => read_history_index(hist_dir)?
-            .pop()
-            .context("no saved revisions in history_dir")?,
+    let restored = {
+        let _lock = acquire_defense_history_lock(hist_dir)?;
+        let sha = match rev {
+            Some(r) => r.to_owned(),
+            None => read_history_index(hist_dir)?
+                .pop()
+                .context("no saved revisions in history_dir")?,
+        };
+        ensure!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid revision {sha:?}"
+        );
+        let restored = load_history_revision(hist_dir, &sha, guard.history_cipher.as_deref())?;
+        let actual_sha = restored.digest()?;
+        ensure!(
+            actual_sha == sha,
+            "DEFENSE_HISTORY_TAMPERED: revision {sha} digest mismatch (found {actual_sha})"
+        );
+        restored
     };
-    ensure!(
-        sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid revision {sha:?}"
-    );
-    let (restored, _) = load_policy_file(&hist_dir.join(format!("{sha}.json")))?;
-    let actual_sha = restored.digest()?;
-    ensure!(
-        actual_sha == sha,
-        "DEFENSE_HISTORY_TAMPERED: revision {sha} digest mismatch (found {actual_sha})"
-    );
     let mut rb = guard.clone();
     rb.allow_downgrade = true;
     apply_to_file(&resolved, &restored, &rb, None, false, true, reload_pid)
@@ -1534,9 +1697,27 @@ pub fn apply_to_k8s(
             .await
             .context("K8s DryRun failed")?;
         if !dry_run {
+            let target_label = format!("{ns}/{name}");
+            let audit_detail = format!("sha256={new_sha256} reason={reason}");
+            record_defense_audit(
+                guard,
+                "defense/apply-k8s",
+                &target_label,
+                "attempt",
+                Some(&audit_detail),
+            )?;
             api.patch(name, &pp, &Patch::Apply(&body))
                 .await
                 .context("K8s Apply failed")?;
+            if let Err(e) = record_defense_audit(
+                guard,
+                "defense/apply-k8s",
+                &target_label,
+                "committed",
+                Some(&audit_detail),
+            ) {
+                log::error!("defense apply-k8s audit: {e}");
+            }
         }
         Ok(WriteResult {
             applied: !dry_run,

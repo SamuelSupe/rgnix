@@ -25,10 +25,9 @@ fn check_managed(input: &PreviewInput, candidate: &Ingress, namespace: Option<&s
         .find(|c| c.name_any() == input.options.class)
         .context("IngressClass is unavailable")?;
     ensure!(
-        class
-            .spec
-            .as_ref()
-            .is_some_and(|s| s.controller.as_deref() == Some(CONTROLLER)),
+        class.spec.as_ref().is_some_and(|s| {
+            s.controller.as_deref() == Some(input.options.effective_controller_name())
+        }),
         "IngressClass belongs to a different controller"
     );
     ensure!(

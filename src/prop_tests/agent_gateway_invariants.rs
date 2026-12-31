@@ -244,6 +244,7 @@ pub(crate) fn k8s_options(namespace: &str, name: &str, http_port: u16) -> Option
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        controller_name: None,
     }
 }
 
@@ -666,6 +667,7 @@ async fn prop_b05_multi_route_configmap_admission_strict_completeness() {
     let admission = Admission {
         shared,
         controller_user: None,
+        hook: None,
     };
     // Update ConfigMap to proxy to v2:8080 -> valid for r1, INVALID for r2! MUST return 422!
     let bad_update = json!({

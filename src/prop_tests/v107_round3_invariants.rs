@@ -560,6 +560,7 @@ fn base_gw_resources(addr: SocketAddr, namespaces: &[&str]) -> (GwResources, gat
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        controller_name: None,
     };
     (resources, opts)
 }
@@ -1094,6 +1095,7 @@ fn r3_d4_d8_rls_ssrf_and_ingress_namespace_isolation_without_tenant_policy() {
         cache_zone: None,
         upload_temp_dir: None,
         secret_label_selector: None,
+        controller_name: None,
     };
     let (snap, diagnostics) = ingress::preview_build_for_test(&shared, &opts, res).unwrap();
     assert!(

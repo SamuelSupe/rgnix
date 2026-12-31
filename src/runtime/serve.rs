@@ -18,7 +18,7 @@ use std::{
 /// `current_thread` Tokio runtime instead of spawning 6-9 separate OS threads,
 /// Tokio reactors, epoll fds, and jemalloc tcaches.
 struct ControlGroup {
-    tasks: Mutex<Vec<(&'static str, Box<dyn BackgroundService>)>>,
+    tasks: Mutex<Vec<(String, Arc<dyn BackgroundService>)>>,
 }
 
 impl ControlGroup {
@@ -28,11 +28,15 @@ impl ControlGroup {
         }
     }
 
-    fn push(&self, name: &'static str, task: impl BackgroundService + 'static) {
+    fn push(&self, name: impl Into<String>, task: impl BackgroundService + 'static) {
+        self.push_arc(name, Arc::new(task));
+    }
+
+    fn push_arc(&self, name: impl Into<String>, task: Arc<dyn BackgroundService>) {
         self.tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((name, Box::new(task)));
+            .push((name.into(), task));
     }
 }
 
@@ -96,7 +100,9 @@ pub(super) async fn reload_bundle(
         {
             return Ok(false);
         }
-        st.publish_locked(candidate, &mut publication)?;
+        let committed_version = st.publish_locked(candidate, &mut publication)?;
+        drop(publication);
+        st.record_publish_committed(committed_version);
         Ok(true)
     })
     .await
@@ -198,7 +204,7 @@ pub fn check(snapshot: &RuntimeSnapshot, options: &EngineOptions) -> Result<Engi
 }
 
 pub fn serve(
-    mut snapshot: RuntimeSnapshot,
+    snapshot: RuntimeSnapshot,
     compiler: Arc<Compiler>,
     source: Source,
     admin: SocketAddr,
@@ -206,6 +212,30 @@ pub fn serve(
     otlp: crate::otlp::Options,
     diagnostics: crate::diagnostics::Options,
 ) -> Result<()> {
+    serve_with_extensions(
+        snapshot,
+        compiler,
+        source,
+        admin,
+        limits,
+        otlp,
+        diagnostics,
+        crate::ext::RuntimeExtensions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_extensions(
+    mut snapshot: RuntimeSnapshot,
+    compiler: Arc<Compiler>,
+    source: Source,
+    admin: SocketAddr,
+    limits: Limits,
+    otlp: crate::otlp::Options,
+    diagnostics: crate::diagnostics::Options,
+    extensions: crate::ext::RuntimeExtensions,
+) -> Result<()> {
+    crate::runtime::tunables::audit_process_env();
     let engine = check(&snapshot, &limits.engine)?;
     let caps = crate::tls_policy::CryptoCapabilities::detect();
     if limits.require_pqc {
@@ -259,9 +289,19 @@ pub fn serve(
         "admin-tls-cert and admin-tls-key must be provided together"
     );
     ensure!(
-        diagnostics.admission_listen.is_some() == diagnostics.admission_tls_cert.is_some()
-            && diagnostics.admission_listen.is_some() == diagnostics.admission_tls_key.is_some(),
-        "admission-listen requires admission-tls-cert and admission-tls-key"
+        diagnostics.admission_listen.is_none()
+            || extensions.admission_tls_source.is_some()
+            || (diagnostics.admission_tls_cert.is_some()
+                && diagnostics.admission_tls_key.is_some()),
+        "admission-listen requires admission-tls-cert and admission-tls-key (or admission_tls_source)"
+    );
+    ensure!(
+        diagnostics.admission_tls_cert.is_some() == diagnostics.admission_tls_key.is_some(),
+        "admission-tls-cert and admission-tls-key must be provided together"
+    );
+    ensure!(
+        diagnostics.admission_listen.is_some() || diagnostics.admission_tls_cert.is_none(),
+        "admission-tls-cert and admission-tls-key require admission-listen"
     );
     ensure!(
         diagnostics.admission_client_ca.is_none() || diagnostics.admission_listen.is_some(),
@@ -271,9 +311,10 @@ pub fn serve(
         diagnostics.admission_listen.is_none() || !matches!(source, Source::File(_)),
         "admission requires Ingress or Gateway mode"
     );
-    let controls = Arc::new(crate::controls::Controls::new(
+    let controls = Arc::new(crate::controls::Controls::new_with_verifier(
         diagnostics.clone(),
         limits.clone(),
+        extensions.auth_verifier.clone(),
     )?);
     ensure!(
         diagnostics.history_migrate_from.is_none() || diagnostics.history_dir.is_some(),
@@ -283,12 +324,15 @@ pub fn serve(
         diagnostics.history_dir.is_none() || matches!(source, Source::File(_)),
         "history-dir is only supported in standalone mode"
     );
-    let audit = Arc::new(crate::audit::Audit::open(
-        diagnostics
-            .admin_audit_file
-            .as_deref()
-            .unwrap_or(std::path::Path::new("/dev/stderr")),
-    )?);
+    let audit = match extensions.audit_sink {
+        Some(sink) => Arc::new(crate::audit::Audit::from_sink(sink)),
+        None => Arc::new(crate::audit::Audit::open(
+            diagnostics
+                .admin_audit_file
+                .as_deref()
+                .unwrap_or(std::path::Path::new("/dev/stderr")),
+        )?),
+    };
     let threads = limits.threads;
     ensure!(
         limits.upstream_max_fails <= 1000
@@ -444,7 +488,7 @@ pub fn serve(
             secret_mode: diagnostics.history_secret_mode,
             key_file: diagnostics.history_key_file.clone(),
             max_secret_revisions: diagnostics.history_max_secret_revisions,
-            cipher: None,
+            cipher: extensions.history_cipher.clone(),
         };
         let mut durable = crate::history::History::open_with_options(directory, path, &hist_opts)?;
         durable.record(&snapshot)?;
@@ -551,14 +595,22 @@ pub fn serve(
             server.add_service(l4_service);
         }
     }
-    let admin_cert = match (&diagnostics.admin_tls_cert, &diagnostics.admin_tls_key) {
-        (Some(cert), Some(key)) => Some(crate::admission::tls::ReloadingCertificate::new_for(
-            cert.clone(),
-            key.clone(),
+    let admin_cert = if let Some(source) = extensions.admin_tls_source {
+        Some(crate::admission::tls::ReloadingCertificate::from_source(
+            source,
             &shared.telemetry.registry,
             "admin",
-        )?),
-        _ => None,
+        )?)
+    } else {
+        match (&diagnostics.admin_tls_cert, &diagnostics.admin_tls_key) {
+            (Some(cert), Some(key)) => Some(crate::admission::tls::ReloadingCertificate::new_for(
+                cert.clone(),
+                key.clone(),
+                &shared.telemetry.registry,
+                "admin",
+            )?),
+            _ => None,
+        }
     };
     let mut admin_service = background_service(
         "admin",
@@ -567,6 +619,7 @@ pub fn serve(
             crate::diagnostics::Admin {
                 shared: shared.clone(),
                 audit,
+                extension: extensions.admin_extension,
             },
             admin_cert.clone().map(|cert| ("admin", cert)),
             admin_cert.as_ref().map(|_| shared.telemetry.clone()),
@@ -578,11 +631,19 @@ pub fn serve(
     }
     server.add_service(admin_service);
     if let Some(address) = diagnostics.admission_listen {
-        let certificate = crate::admission::tls::ReloadingCertificate::new(
-            diagnostics.admission_tls_cert.clone().unwrap(),
-            diagnostics.admission_tls_key.clone().unwrap(),
-            &shared.telemetry.registry,
-        )?;
+        let certificate = if let Some(source) = extensions.admission_tls_source {
+            crate::admission::tls::ReloadingCertificate::from_source(
+                source,
+                &shared.telemetry.registry,
+                "admission",
+            )?
+        } else {
+            crate::admission::tls::ReloadingCertificate::new(
+                diagnostics.admission_tls_cert.clone().unwrap(),
+                diagnostics.admission_tls_key.clone().unwrap(),
+                &shared.telemetry.registry,
+            )?
+        };
         let mut admission = background_service(
             "admission",
             http::Listener::bind_with_client_ca(
@@ -590,6 +651,7 @@ pub fn serve(
                 crate::admission::Admission {
                     shared: shared.clone(),
                     controller_user: diagnostics.admission_controller_user.clone(),
+                    hook: extensions.admission_hook,
                 },
                 Some(("admission", certificate.clone())),
                 diagnostics.admission_client_ca.as_deref(),
@@ -643,6 +705,9 @@ pub fn serve(
         );
     }
     control_group.push("control", Control { shared, source });
+    for (name, svc) in extensions.background_services {
+        control_group.push_arc(name, svc);
+    }
     if let (Some(rx), Some(path)) = (ban_rx, ban_sock_path) {
         control_group.push(
             "ebpf-bans",

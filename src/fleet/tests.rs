@@ -403,6 +403,7 @@ async fn fleet_summary_and_wait_succeed_when_full_fleet_exceeds_1_mib() {
     let admin = Arc::new(crate::diagnostics::Admin {
         shared: shared.clone(),
         audit: shared.audit.clone(),
+        extension: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

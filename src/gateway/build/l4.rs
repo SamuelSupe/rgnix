@@ -1,7 +1,6 @@
 //! Gateway API `TLSRoute` (SNI passthrough) and `TCPRoute` control-plane reconciliation.
 use super::{backends::resolve_service_ref_cached as res_svc, listeners::PreparedGateway as Pg, *};
 use crate::gateway::{
-    CONTROLLER,
     controller::*,
     references::*,
     routes,
@@ -192,7 +191,8 @@ pub(super) fn process_l4_routes(c: &L4Ctx<'_>, prev: &RtE, st: &mut L4Steady, o:
         let parents: Vec<_> = ps.iter().filter(|p| parent_targets(p, ns, c.opt)).collect();
         if parents.is_empty() {
             let own = |p: &Val| {
-                p["controllerName"] == CONTROLLER && owns_parent(&p["parentRef"], obj, c.opt)
+                p["controllerName"] == c.opt.effective_controller_name()
+                    && owns_parent(&p["parentRef"], obj, c.opt)
             };
             let pa = obj.data["status"]["parents"].as_array();
             let has = pa.is_some_and(|a| a.iter().any(own));
@@ -318,7 +318,7 @@ pub(super) fn process_l4_routes(c: &L4Ctx<'_>, prev: &RtE, st: &mut L4Steady, o:
                 }
             }
             let cs = conditions_at(obj, acc, rs, &ms, r_st.0, r_st.1, c.ts);
-            sts.push(json!({"parentRef": p, "controllerName": CONTROLLER, "conditions": cs}));
+            sts.push(json!({"parentRef": p, "controllerName": c.opt.effective_controller_name(), "conditions": cs}));
         }
         if !prog.is_empty()
             && tenants.is_some()

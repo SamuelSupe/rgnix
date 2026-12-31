@@ -8,11 +8,39 @@ use prometheus::{IntCounter, IntGauge, Registry};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-#[derive(Clone)]
-pub(crate) struct ReloadingCertificate {
+/// PEM-encoded certificate chain and private key returned by a [`CertificateSource`].
+#[derive(Clone, Debug)]
+pub struct CertificatePemBundle {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+}
+
+/// Pluggable TLS certificate/key source for Admin and Admission listeners
+/// (e.g., Vault PKI, SPIFFE Workload API, or KMS-backed rotation without local PEM files).
+pub trait CertificateSource: Send + Sync {
+    fn load(&self) -> Result<CertificatePemBundle>;
+}
+
+struct FileCertificateSource {
     kind: &'static str,
     cert: PathBuf,
     key: PathBuf,
+}
+
+impl CertificateSource for FileCertificateSource {
+    fn load(&self) -> Result<CertificatePemBundle> {
+        let cert_pem = crate::controls::read_bounded(&self.cert, 1024 * 1024)
+            .map_err(|e| anyhow::anyhow!("{} TLS cert: {e}", self.kind))?;
+        let key_pem = crate::controls::read_bounded(&self.key, 1024 * 1024)
+            .map_err(|e| anyhow::anyhow!("{} TLS key: {e}", self.kind))?;
+        Ok(CertificatePemBundle { cert_pem, key_pem })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ReloadingCertificate {
+    kind: &'static str,
+    source: Arc<dyn CertificateSource>,
     initial_digest: [u8; 32],
     active: Arc<ArcSwap<Certificate>>,
     expiry: IntGauge,
@@ -29,7 +57,15 @@ impl ReloadingCertificate {
         registry: &Registry,
         kind: &'static str,
     ) -> Result<Self> {
-        let (digest, active) = Self::read(kind, &cert, &key)?;
+        let source = Arc::new(FileCertificateSource { kind, cert, key });
+        Self::from_source(source, registry, kind)
+    }
+    pub fn from_source(
+        source: Arc<dyn CertificateSource>,
+        registry: &Registry,
+        kind: &'static str,
+    ) -> Result<Self> {
+        let (digest, active) = Self::read(source.as_ref())?;
         let expiry = IntGauge::new(
             format!("rgnix_{kind}_certificate_expiry_timestamp_seconds"),
             format!("{kind} TLS certificate expiration"),
@@ -49,8 +85,7 @@ impl ReloadingCertificate {
         valid.set(i64::from(active.valid_time().is_ok()));
         Ok(Self {
             kind,
-            cert,
-            key,
+            source,
             initial_digest: digest,
             active: Arc::new(ArcSwap::from_pointee(active)),
             expiry,
@@ -58,19 +93,15 @@ impl ReloadingCertificate {
             failures,
         })
     }
-    fn read(
-        kind: &str,
-        cert: &std::path::Path,
-        key: &std::path::Path,
-    ) -> Result<([u8; 32], Certificate)> {
-        let cert = crate::controls::read_bounded(cert, 1024 * 1024)
-            .map_err(|e| anyhow::anyhow!("{kind} TLS cert: {e}"))?;
-        let key = crate::controls::read_bounded(key, 1024 * 1024)
-            .map_err(|e| anyhow::anyhow!("{kind} TLS key: {e}"))?;
+    fn read(source: &dyn CertificateSource) -> Result<([u8; 32], Certificate)> {
+        let bundle = source.load()?;
         let mut hash = Sha256::new();
-        hash.update(&cert);
-        hash.update(&key);
-        Ok((hash.finalize().into(), Certificate::parse(&cert, &key)?))
+        hash.update(&bundle.cert_pem);
+        hash.update(&bundle.key_pem);
+        Ok((
+            hash.finalize().into(),
+            Certificate::parse(&bundle.cert_pem, &bundle.key_pem)?,
+        ))
     }
 }
 impl ReloadingCertificate {
@@ -96,13 +127,10 @@ impl BackgroundService for ReloadingCertificate {
         let mut last_error = String::new();
         loop {
             tokio::select! { _ = shutdown.changed() => break, _ = tick.tick() => {} }
-            let kind = self.kind;
-            let cert_path = self.cert.clone();
-            let key_path = self.key.clone();
-            let read_res = tokio::task::spawn_blocking(move || {
-                ReloadingCertificate::read(kind, &cert_path, &key_path)
-            })
-            .await;
+            let source = self.source.clone();
+            let read_res =
+                tokio::task::spawn_blocking(move || ReloadingCertificate::read(source.as_ref()))
+                    .await;
             match read_res {
                 Ok(Ok((next, certificate))) => {
                     if digest != Some(next) {

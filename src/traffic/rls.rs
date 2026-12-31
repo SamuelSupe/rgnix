@@ -42,51 +42,75 @@ pub const GRPC_PATH: &str = "/envoy.service.ratelimit.v3.RateLimitService/Should
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_INFLIGHT_RPCS: usize = 128;
 fn rls_dns_cache_ttl() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_RLS_DNS_CACHE_TTL_SECS",
-        15u64,
-        1,
-        3600,
-    ))
+    static TTL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TTL.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_RLS_DNS_CACHE_TTL_SECS",
+            15u64,
+            1,
+            3600,
+        ))
+    })
 }
 
 fn rls_h2_keepalive_interval() -> Option<Duration> {
-    let secs =
-        crate::runtime::env_parse_clamped("RGNIX_RLS_H2_KEEPALIVE_INTERVAL_SECS", 30u64, 0, 600);
-    (secs > 0).then(|| Duration::from_secs(secs))
+    static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let secs = crate::runtime::env_parse_clamped(
+            "RGNIX_RLS_H2_KEEPALIVE_INTERVAL_SECS",
+            30u64,
+            0,
+            600,
+        );
+        (secs > 0).then(|| Duration::from_secs(secs))
+    })
 }
 
 fn rls_h2_keepalive_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_RLS_H2_KEEPALIVE_TIMEOUT_SECS",
-        10u64,
-        1,
-        300,
-    ))
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_RLS_H2_KEEPALIVE_TIMEOUT_SECS",
+            10u64,
+            1,
+            300,
+        ))
+    })
 }
 
 fn rls_pool_idle_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_RLS_POOL_IDLE_TIMEOUT_SECS",
-        60u64,
-        5,
-        3600,
-    ))
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_RLS_POOL_IDLE_TIMEOUT_SECS",
+            60u64,
+            5,
+            3600,
+        ))
+    })
 }
 
 fn rls_pool_max_idle_per_host() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_RLS_POOL_MAX_IDLE_PER_HOST", 16usize, 0, 1024)
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_RLS_POOL_MAX_IDLE_PER_HOST", 16usize, 0, 1024)
+    })
 }
 
-fn rls_allow_cidrs() -> Vec<ipnet::IpNet> {
-    std::env::var("RGNIX_RLS_ALLOW_CIDRS")
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
-                .collect()
+fn rls_allow_cidrs() -> &'static [ipnet::IpNet] {
+    static ALLOW: std::sync::OnceLock<Vec<ipnet::IpNet>> = std::sync::OnceLock::new();
+    ALLOW
+        .get_or_init(|| {
+            std::env::var("RGNIX_RLS_ALLOW_CIDRS")
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
         })
-        .unwrap_or_default()
+        .as_slice()
 }
 const MAX_CACHED_CLIENTS: usize = 64;
 const MAX_CACHED_DNS: usize = 128;
@@ -511,7 +535,7 @@ impl Client {
 }
 
 pub(crate) fn is_forbidden_dns_ip(ip: std::net::IpAddr) -> bool {
-    is_forbidden_dns_ip_with_allowlist(ip, &rls_allow_cidrs())
+    is_forbidden_dns_ip_with_allowlist(ip, rls_allow_cidrs())
 }
 
 pub(crate) fn is_forbidden_dns_ip_with_allowlist(

@@ -1,6 +1,5 @@
 use super::{backends::*, policies::*, scripts::resolve_script, *};
 use crate::gateway::{
-    CONTROLLER,
     controller::{Options, Resources},
     references::*,
     route_policy,
@@ -230,7 +229,7 @@ pub(super) fn process_routes(
             .collect();
         if parents.is_empty() {
             let own = |p: &Value| {
-                p["controllerName"] == CONTROLLER
+                p["controllerName"] == ctx.options.effective_controller_name()
                     && owns_parent(&p["parentRef"], object, ctx.options)
             };
             if object.data["status"]["parents"]
@@ -970,8 +969,11 @@ pub(super) fn process_routes(
                     "rate limit scope=gossip is degraded to local because gossip is not enabled on this replica",
                 ));
             }
-            p_sts
-                .push(json!({"parentRef": parent, "controllerName": CONTROLLER, "conditions": cs}));
+            p_sts.push(json!({
+                "parentRef": parent,
+                "controllerName": ctx.options.effective_controller_name(),
+                "conditions": cs
+            }));
         }
         if pol_prog
             && tenants.is_some()

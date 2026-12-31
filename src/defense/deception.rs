@@ -419,17 +419,22 @@ impl DeceptionPolicy {
     }
 }
 
-fn default_pack_canary_cookie() -> String {
-    std::env::var("RGNIX_DEFENSE_CANARY_COOKIE")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+fn default_pack_canary_cookie() -> &'static str {
+    static COOKIE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COOKIE
+        .get_or_init(|| {
+            std::env::var("RGNIX_DEFENSE_CANARY_COOKIE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+                .unwrap_or_else(|| "rgnix_canary".into())
         })
-        .unwrap_or_else(|| "rgnix_canary".into())
+        .as_str()
 }
 
 fn tarpit_drip_bytes() -> usize {
@@ -453,7 +458,7 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
                 ("Cache-Control".into(), "no-store".into()),
             ]),
             body: body.into(),
-            canary_cookie: Some(canary_cookie.clone()),
+            canary_cookie: Some(canary_cookie.to_owned()),
             capture_credentials,
             ..Default::default()
         }]

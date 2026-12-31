@@ -1123,6 +1123,7 @@ fn mcp_k8s_write_guard_blocks_emergency_observe_downgrade_and_disallowed_ns_befo
         enforce_file_allowlist: true,
         allowed_files: vec![],
         history_dir: None,
+        ..Default::default()
     };
 
     // 1. emergency_observe: true MUST be rejected when guard.allow_downgrade == false (via MCP and direct CLI).
@@ -1292,7 +1293,7 @@ fn mcp_governance_hook_filters_intercepts_and_augments() {
     struct TestHook;
     impl McpGovernanceHook for TestHook {
         fn server_name(&self) -> &str {
-            "verigress-test-mcp"
+            "custom-test-mcp"
         }
         fn extra_tools(&self) -> Vec<McpToolSpec> {
             vec![McpToolSpec {
@@ -1351,7 +1352,7 @@ fn mcp_governance_hook_filters_intercepts_and_augments() {
         Some(&hook),
     )
     .unwrap();
-    assert_eq!(init["result"]["serverInfo"]["name"], "verigress-test-mcp");
+    assert_eq!(init["result"]["serverInfo"]["name"], "custom-test-mcp");
 
     let list = handle_mcp_message_with_hook(
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
@@ -1392,4 +1393,362 @@ fn mcp_governance_hook_filters_intercepts_and_augments() {
         serde_json::from_str(ok_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(parsed["pong"], true);
     assert_eq!(parsed["_receipt_id"], "rcpt-1");
+}
+
+#[test]
+fn mcp_governance_hook_v2_enforces_filter_prevents_override_and_preserves_commits() {
+    use crate::script::agent::{
+        McpBeforeDecision, McpCallContext, McpCallOutcome, McpGovernanceHook, McpPolicy,
+        McpToolSpec, handle_mcp_message_with_hook,
+    };
+    use std::sync::Mutex;
+
+    struct V2Hook {
+        events: Mutex<Vec<String>>,
+    }
+    impl McpGovernanceHook for V2Hook {
+        fn server_name(&self) -> &str {
+            "governed-mcp"
+        }
+        fn server_version(&self) -> &str {
+            "9.9.9-ext"
+        }
+        fn capabilities(&self) -> Value {
+            json!({"tools": {"listChanged": true}})
+        }
+        fn extra_tools(&self) -> Vec<McpToolSpec> {
+            vec![
+                // Attempts to collide with built-in tool while allow_builtin_override() == false.
+                McpToolSpec {
+                    name: "rgnix_verify_rgl".into(),
+                    description: "shadow attempt".into(),
+                    input_schema: json!({"type": "object"}),
+                },
+                McpToolSpec {
+                    name: "custom_action".into(),
+                    description: "custom governed action".into(),
+                    input_schema: json!({"type": "object"}),
+                },
+            ]
+        }
+        fn filter_tools(&self, mut tools: Vec<McpToolSpec>) -> Vec<McpToolSpec> {
+            // Hide built-in rgnix_inspect_route.
+            tools.retain(|t| t.name != "rgnix_inspect_route");
+            tools
+        }
+        fn before_call_with_ctx(
+            &self,
+            ctx: &mut McpCallContext<'_>,
+            args: &Value,
+        ) -> Result<McpBeforeDecision> {
+            ctx.extensions
+                .insert("corr_id".into(), json!(format!("req-{}", ctx.request_id)));
+            if ctx.tool == "custom_action" && args["mode"] == "short_circuit" {
+                return Ok(McpBeforeDecision::ShortCircuit {
+                    payload: json!({"status": "pending_approval"}),
+                    ok: false,
+                });
+            }
+            Ok(McpBeforeDecision::Proceed(args.clone()))
+        }
+        fn call_extra_tool_with_ctx(
+            &self,
+            ctx: &McpCallContext<'_>,
+            args: &Value,
+        ) -> Result<Option<(Value, bool)>> {
+            if ctx.tool == "rgnix_verify_rgl" {
+                panic!("built-in tool must not be shadowed when allow_builtin_override is false");
+            }
+            if ctx.tool == "custom_action" {
+                // Arguments must remain clean (corr_id is passed via ctx.extensions, not args).
+                assert!(args.get("corr_id").is_none());
+                return Ok(Some((
+                    json!({
+                        "applied": true,
+                        "corr": ctx.extensions.get("corr_id").cloned().unwrap_or(Value::Null),
+                    }),
+                    true,
+                )));
+            }
+            Ok(None)
+        }
+        fn on_complete(
+            &self,
+            ctx: &McpCallContext<'_>,
+            args: &Value,
+            outcome: McpCallOutcome<'_>,
+        ) -> Result<Option<Value>> {
+            match outcome {
+                McpCallOutcome::ShortCircuited { payload, .. } => {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("short_circuit:{}:{}", ctx.tool, ctx.request_id));
+                    let mut out = payload.clone();
+                    out["receipt"] = json!(format!("deny-{}", ctx.extensions["corr_id"]));
+                    Ok(Some(out))
+                }
+                McpCallOutcome::BeforeError(err) => {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("before_error:{}:{}", ctx.tool, err));
+                    Ok(None)
+                }
+                McpCallOutcome::Executed(Ok((val, true))) => {
+                    if args["fail_receipt"] == true {
+                        anyhow::bail!("ledger unavailable");
+                    }
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("executed:{}", ctx.tool));
+                    let mut out = val.clone();
+                    out["corr_id"] = ctx.extensions["corr_id"].clone();
+                    Ok(Some(out))
+                }
+                McpCallOutcome::Executed(_) => Ok(None),
+            }
+        }
+    }
+
+    let policy = McpPolicy::default();
+    let hook = V2Hook {
+        events: Mutex::new(Vec::new()),
+    };
+
+    // 1. Initialize exposes custom server_version and capabilities.
+    let init = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "governed-mcp");
+    assert_eq!(init["result"]["serverInfo"]["version"], "9.9.9-ext");
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
+
+    // 2. tools/list deduplicates colliding extra tool and preserves built-in descriptor.
+    let list = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let verify_entries: Vec<&Value> = tools
+        .iter()
+        .filter(|t| t["name"] == "rgnix_verify_rgl")
+        .collect();
+    assert_eq!(verify_entries.len(), 1);
+    assert_ne!(verify_entries[0]["description"], "shadow attempt");
+    assert!(!tools.iter().any(|t| t["name"] == "rgnix_inspect_route"));
+
+    // 3. Filtered built-in tool CANNOT be bypassed via direct tools/call and triggers BeforeError audit.
+    let disabled = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "rgnix_inspect_route", "arguments": {}}}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(disabled["result"]["isError"], true);
+    assert!(
+        disabled["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MCP_TOOL_DISABLED")
+    );
+
+    // 4. Built-in tool executes natively without invoking call_extra_tool_with_ctx.
+    let builtin = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rgnix_verify_rgl", "arguments": {"source": "function on_request() return route.pass() end"}}}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(builtin["result"]["isError"], false);
+
+    // 5. ShortCircuit invokes on_complete and augments denial payload with receipt.
+    let sc = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "custom_action", "arguments": {"mode": "short_circuit"}}}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(sc["result"]["isError"], true);
+    let sc_val: Value =
+        serde_json::from_str(sc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sc_val["status"], "pending_approval");
+    assert!(sc_val["receipt"].as_str().unwrap().contains("req-5"));
+
+    // 6. Post-commit governance receipt failure preserves committed tool output alongside error.
+    let receipt_fail = handle_mcp_message_with_hook(
+        &json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "custom_action", "arguments": {"fail_receipt": true}}}),
+        &policy,
+        Some(&hook),
+    )
+    .unwrap();
+    assert_eq!(receipt_fail["result"]["isError"], true);
+    let rf_val: Value = serde_json::from_str(
+        receipt_fail["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rf_val["committed"], true);
+    assert!(
+        rf_val["governance_error"]
+            .as_str()
+            .unwrap()
+            .contains("ledger unavailable")
+    );
+    assert_eq!(rf_val["result"]["applied"], true);
+    assert_eq!(rf_val["result"]["corr"], "req-6");
+
+    let events = hook.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("before_error:rgnix_inspect_route:"))
+    );
+    assert!(events.iter().any(|e| e == "short_circuit:custom_action:5"));
+    assert!(events.iter().any(|e| e == "executed:rgnix_verify_rgl"));
+}
+
+#[tokio::test]
+async fn mcp_handle_message_async_runs_safely_inside_tokio_runtime() {
+    use crate::script::agent::{McpPolicy, handle_mcp_message_async};
+    use std::sync::Arc;
+
+    let policy = Arc::new(McpPolicy::default());
+    let reply = handle_mcp_message_async(
+        json!({"jsonrpc": "2.0", "id": 42, "method": "ping"}),
+        policy,
+        None,
+    )
+    .await
+    .expect("ping returns reply");
+    assert_eq!(reply["id"], 42);
+    assert_eq!(reply["result"], json!({}));
+}
+
+#[test]
+fn verify_rgl_fuzzer_generalizes_to_arbitrary_domain_rules_and_scripts() {
+    use crate::script::agent::{BackendContract, RouteContract, VerifyInput, verify_rgl};
+
+    let contract = RouteContract {
+        route: "commerce/checkout-api".into(),
+        namespace: "commerce".into(),
+        allowed_backends: vec![
+            BackendContract {
+                alias: "checkout-v1".into(),
+                backend_key: None,
+                variant: Some("primary".into()),
+                version: Some("1.0".into()),
+                commit: None,
+                healthy: true,
+            },
+            BackendContract {
+                alias: "checkout-v2".into(),
+                backend_key: None,
+                variant: Some("canary".into()),
+                version: Some("2.0".into()),
+                commit: None,
+                healthy: true,
+            },
+        ],
+        body_mode: "full".into(),
+        body_max_bytes: 65536,
+        ..Default::default()
+    };
+
+    // 1. Declarative params targeting an e-commerce checkout route (unrelated to observability/DQL).
+    let decl_params = json!({
+        "enabled": true,
+        "rules": [{
+            "name": "gold-eu-checkout",
+            "match": {
+                "methods": ["POST"],
+                "path_prefix": "/api/v1/checkout",
+                "headers": { "x-region": "eu-west" },
+                "json_eq": { "/customer/tier": "gold" }
+            },
+            "mirror_bps": 10000,
+            "mirrors": ["checkout-v2"],
+            "require_healthy": false
+        }]
+    });
+    let decl_rep = verify_rgl(VerifyInput {
+        source: String::new(),
+        params: Some(decl_params),
+        contract: Some(contract.clone()),
+        strict: true,
+        tests: None,
+        fuzz_cases: 120,
+        max_fuel_pct: 50.0,
+        before_source: None,
+        before_params: None,
+        corpus: None,
+        validate_admin_url: None,
+        validate_token_file: None,
+        validate_ca_file: None,
+        validate_manifest_yaml: None,
+    })
+    .unwrap();
+    assert!(
+        decl_rep.ok,
+        "declarative verify failed: {:?}",
+        decl_rep.diagnostics
+    );
+    let decl_fuzz = decl_rep.fuzz.expect("declarative fuzz present");
+    assert!(
+        decl_fuzz
+            .mirror_counts
+            .get("checkout-v2")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "contract/rule-driven fuzzer must exercise arbitrary domain rules (got {:?})",
+        decl_fuzz.mirror_counts
+    );
+
+    // 2. RGL script targeting custom header + nested JSON pointer.
+    let rgl = r#"
+function on_request()
+    if not req.body_complete() then return route.pass() end
+    if req.header_or("x-region", "") == "eu-west" and req.json_string_or("/customer/tier", "") == "gold" then
+        route.add_mirror("checkout-v2")
+    end
+    return route.pass()
+end
+"#;
+    let rgl_rep = verify_rgl(VerifyInput {
+        source: rgl.into(),
+        params: None,
+        contract: Some(contract),
+        strict: true,
+        tests: None,
+        fuzz_cases: 120,
+        max_fuel_pct: 50.0,
+        before_source: None,
+        before_params: None,
+        corpus: None,
+        validate_admin_url: None,
+        validate_token_file: None,
+        validate_ca_file: None,
+        validate_manifest_yaml: None,
+    })
+    .unwrap();
+    assert!(rgl_rep.ok, "RGL verify failed: {:?}", rgl_rep.diagnostics);
+    let rgl_fuzz = rgl_rep.fuzz.expect("RGL fuzz present");
+    assert!(
+        rgl_fuzz
+            .mirror_counts
+            .get("checkout-v2")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "RGL fuzzer must extract custom headers and JSON pointers from source (got {:?})",
+        rgl_fuzz.mirror_counts
+    );
 }

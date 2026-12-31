@@ -49,78 +49,72 @@ const DEFAULT_HEARTBEAT_STALL_SECS: i64 = 60;
 const DEFAULT_CRD_REPROBE_SECS: u64 = 30;
 
 fn operator_lease_duration_secs() -> i32 {
-    std::env::var("RGNIX_OPERATOR_LEASE_DURATION_SECS")
-        .ok()
-        .or_else(|| std::env::var("RGNIX_LEASE_DURATION_SECS").ok())
-        .and_then(|v| v.parse::<i32>().ok())
-        .map(|v| v.clamp(5, 300))
+    crate::runtime::env_parse_opt_clamped("RGNIX_OPERATOR_LEASE_DURATION_SECS", 5i32, 300)
+        .or_else(|| crate::runtime::env_parse_opt_clamped("RGNIX_LEASE_DURATION_SECS", 5i32, 300))
         .unwrap_or(DEFAULT_LEASE_DURATION_SECS)
 }
 
 fn operator_lease_renew() -> Duration {
     Duration::from_secs(
-        std::env::var("RGNIX_OPERATOR_LEASE_RENEW_SECS")
-            .ok()
-            .or_else(|| std::env::var("RGNIX_LEASE_RENEW_SECS").ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v.clamp(1, 120))
+        crate::runtime::env_parse_opt_clamped("RGNIX_OPERATOR_LEASE_RENEW_SECS", 1u64, 120)
+            .or_else(|| crate::runtime::env_parse_opt_clamped("RGNIX_LEASE_RENEW_SECS", 1u64, 120))
             .unwrap_or(DEFAULT_LEASE_RENEW_SECS),
     )
 }
 
 fn operator_lease_timeout() -> Duration {
     Duration::from_secs(
-        std::env::var("RGNIX_OPERATOR_LEASE_TIMEOUT_SECS")
-            .ok()
-            .or_else(|| std::env::var("RGNIX_K8S_API_TIMEOUT_SECS").ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v.clamp(1, 60))
+        crate::runtime::env_parse_opt_clamped("RGNIX_OPERATOR_LEASE_TIMEOUT_SECS", 1u64, 60)
+            .or_else(|| {
+                crate::runtime::env_parse_opt_clamped("RGNIX_K8S_API_TIMEOUT_SECS", 1u64, 60)
+            })
             .unwrap_or(DEFAULT_LEASE_TIMEOUT_SECS),
     )
 }
 
 fn operator_resync_interval() -> Duration {
-    Duration::from_secs(
-        std::env::var("RGNIX_OPERATOR_RESYNC_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v.clamp(5, 3600))
-            .unwrap_or(DEFAULT_RESYNC_SECS),
-    )
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_OPERATOR_RESYNC_SECS",
+        DEFAULT_RESYNC_SECS,
+        5,
+        3600,
+    ))
 }
 
 fn operator_max_queue_keys() -> usize {
-    std::env::var("RGNIX_OPERATOR_MAX_QUEUE_KEYS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(64, 65_536))
-        .unwrap_or(DEFAULT_MAX_QUEUE_KEYS)
+    crate::runtime::env_parse_clamped(
+        "RGNIX_OPERATOR_MAX_QUEUE_KEYS",
+        DEFAULT_MAX_QUEUE_KEYS,
+        64,
+        65_536,
+    )
 }
 
 fn operator_max_concurrent_reconciles() -> usize {
-    std::env::var("RGNIX_OPERATOR_MAX_CONCURRENT_RECONCILES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(1, 64))
-        .unwrap_or(DEFAULT_MAX_CONCURRENT_RECONCILES)
+    crate::runtime::env_parse_clamped(
+        "RGNIX_OPERATOR_MAX_CONCURRENT_RECONCILES",
+        DEFAULT_MAX_CONCURRENT_RECONCILES,
+        1,
+        64,
+    )
 }
 
 fn operator_heartbeat_stall_secs() -> i64 {
-    std::env::var("RGNIX_OPERATOR_HEARTBEAT_STALL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .map(|v| v.clamp(10, 600))
-        .unwrap_or(DEFAULT_HEARTBEAT_STALL_SECS)
+    crate::runtime::env_parse_clamped(
+        "RGNIX_OPERATOR_HEARTBEAT_STALL_SECS",
+        DEFAULT_HEARTBEAT_STALL_SECS,
+        10,
+        600,
+    )
 }
 
 fn operator_crd_reprobe_interval() -> Duration {
-    Duration::from_secs(
-        std::env::var("RGNIX_OPERATOR_CRD_REPROBE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v.clamp(5, 600))
-            .unwrap_or(DEFAULT_CRD_REPROBE_SECS),
-    )
+    Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_OPERATOR_CRD_REPROBE_SECS",
+        DEFAULT_CRD_REPROBE_SECS,
+        5,
+        600,
+    ))
 }
 
 fn format_listen_addr(host: &str, port: u16) -> String {
@@ -173,6 +167,10 @@ pub struct OperatorOptions {
     pub identity: Option<String>,
     pub isolate_data_plane_namespace: bool,
     pub secret_label_selector: Option<String>,
+    /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
+    pub controller_name: Option<String>,
+    /// Optional Server-Side Apply fieldManager & `managed-by` label override (defaults to `rgnix-operator`).
+    pub field_manager: Option<String>,
 }
 
 impl Default for OperatorOptions {
@@ -196,11 +194,27 @@ impl Default for OperatorOptions {
             identity: None,
             isolate_data_plane_namespace: false,
             secret_label_selector: None,
+            controller_name: None,
+            field_manager: None,
         }
     }
 }
 
 impl OperatorOptions {
+    pub fn effective_controller_name(&self) -> &str {
+        self.controller_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(CONTROLLER)
+    }
+
+    pub fn effective_field_manager(&self) -> &str {
+        self.field_manager
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(FM)
+    }
+
     pub fn resolved_admin_listen(&self) -> std::net::SocketAddr {
         self.admin_listen.unwrap_or_else(|| {
             std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, self.admin_port))
@@ -209,9 +223,7 @@ impl OperatorOptions {
 
     pub fn validate(&self) -> Result<()> {
         let ok = |s: &str, lo: u8| !s.bytes().any(|b| b < lo || b == 0x7f);
-        let own = "--gateway --publish-service --http-listen --https-listen --http-port --https-port --admin --gateway-extra-ports --watch-namespace --report-replicas";
-        let eq = |a: &str, f: &str| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('='));
-        let bad = |a: &String| !ok(a, b' ') || own.split_whitespace().any(|f| eq(a, f));
+        let bad = |a: &String| super::proxy_config::is_disallowed_operator_extra_arg(a);
         let st = ["LoadBalancer", "ClusterIP", "NodePort"].contains(&self.service_type.as_str());
         let a = !self.data_plane_image.is_empty() && ok(&self.data_plane_image, b'!');
         let pp_ok = self
@@ -234,6 +246,15 @@ impl OperatorOptions {
             .identity
             .as_deref()
             .is_none_or(|id| !id.is_empty() && id.len() <= 253 && ok(id, b'!'));
+        let cn_ok = self
+            .controller_name
+            .as_deref()
+            .is_none_or(|cn| super::validate_controller_name(cn).is_ok());
+        let fm_ok = self.field_manager.as_deref().is_none_or(|fm| {
+            !fm.is_empty() && fm.len() <= 63 && crate::tenancy::dns_subdomain_name(fm)
+        });
+        ensure!(cn_ok, "invalid operator controller_name");
+        ensure!(fm_ok, "invalid operator field_manager");
         let sel_ok = self
             .secret_label_selector
             .as_deref()
@@ -533,7 +554,8 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
             .collect()
     };
     let (mut lm, infra_anns) = (smap("labels", true), smap("annotations", false));
-    j!(@m lm; "app.kubernetes.io/managed-by" => FM, "app.kubernetes.io/name" => "rgnix", GN => (lbl.as_ref()), "rgnix.io/gateway-name" => (lbl.as_ref()));
+    let fm = o.effective_field_manager();
+    j!(@m lm; "app.kubernetes.io/managed-by" => fm, "app.kubernetes.io/name" => "rgnix", GN => (lbl.as_ref()), "rgnix.io/gateway-name" => (lbl.as_ref()));
     let uid = g.metadata.uid.as_deref().filter(|u| !u.is_empty());
     let own = uid.map(|u| j!([{"apiVersion": "gateway.networking.k8s.io/v1", "blockOwnerDeletion": true, "controller": true, "kind": "Gateway", "name": gw, "uid": u}]));
 
@@ -645,6 +667,9 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     }
     if http3_enabled && !has_http3_flag {
         args.push("--hyper-http3".into());
+    }
+    if o.effective_controller_name() != CONTROLLER {
+        args.push(format!("--controller-name={}", o.effective_controller_name()).into());
     }
     args.extend(o.extra_args.iter().map(|a| a.as_str().into()));
     if let Some(rt) = rt_cfg {
@@ -1427,13 +1452,13 @@ struct KubeOperatorBackend {
 }
 
 impl KubeOperatorBackend {
-    fn new(client: Client) -> Self {
+    fn new(client: Client, field_manager: &str) -> Self {
         let gcr = super::controller::resource("GatewayClass");
         let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
         Self {
             client,
             gc_api,
-            spp: PatchParams::apply(FM),
+            spp: PatchParams::apply(field_manager),
         }
     }
 }
@@ -1477,9 +1502,10 @@ async fn reconcile_one(
     spp: &PatchParams,
 ) -> Result<()> {
     let (ns, name) = (nsf(gw), gw.name_any());
+    let fm = o.effective_field_manager();
     let res = managed_resource_name(&name);
     let desired = desired_bundle(gw, o, cfg);
-    let pp = PatchParams::apply(FM).force();
+    let pp = PatchParams::apply(fm).force();
     let da = Api::<Deployment>::namespaced(c.clone(), ns);
     da.patch(&res, &pp, &Patch::Apply(&desired.deployment))
         .await?;
@@ -1493,7 +1519,7 @@ async fn reconcile_one(
             .labels()
             .get("app.kubernetes.io/managed-by")
             .map(String::as_str)
-            == Some(FM)
+            == Some(fm)
     {
         match pa.delete(&res, &DeleteParams::default()).await {
             Ok(_) => {}
@@ -1513,7 +1539,7 @@ async fn reconcile_one(
             .labels()
             .get("app.kubernetes.io/managed-by")
             .map(String::as_str)
-            == Some(FM)
+            == Some(fm)
     {
         match ha.delete(&res, &DeleteParams::default()).await {
             Ok(_) => {}
@@ -1855,7 +1881,10 @@ async fn run_coordinator(
                         Event::InitDone => {
                             health.set_gc_synced(true);
                         }
-                        Event::Apply(gc) | Event::InitApply(gc) if text(&gc.data["spec"], "controllerName", "") == CONTROLLER => {
+                        Event::Apply(gc) | Event::InitApply(gc)
+                            if text(&gc.data["spec"], "controllerName", "")
+                                == opts.effective_controller_name() =>
+                        {
                             let n = gc.name_any();
                             let gc = Arc::new(gc);
                             gc_objects.insert(n.clone(), gc.clone());
@@ -2176,7 +2205,10 @@ pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
         },
     ));
     let gpc_s = build_gpc_stream(&client, &opts, shutdown.clone()).await;
-    let backend: Arc<dyn OperatorBackend> = Arc::new(KubeOperatorBackend::new(client));
+    let backend: Arc<dyn OperatorBackend> = Arc::new(KubeOperatorBackend::new(
+        client,
+        opts.effective_field_manager(),
+    ));
     run_coordinator(
         opts,
         backend,
@@ -3254,6 +3286,55 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec!["--defense-gossip-bind=0.0.0.0:9443".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec!["--admin-audit-file=/tmp/audit.log".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec!["--history-secret-mode=inline".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_EBPF_BAN_SOCKET", "value": "/tmp/ban.sock"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_OCI_TRUSTED_REALMS", "value": "evil.example"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_WAF_MAX_CUSTOM_RULES", "value": "1"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_WASM_MAX_FUEL", "value": "100000000"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_CONTROL_WATCH_INTERVAL_MS", "value": "60000"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_GOSSIP_MAX_CLOCK_SKEW_SECS", "value": "3600"})],
+                ..Default::default()
+            },
+            ProxyConfigSpec {
+                env: vec![json!({"name": "RGNIX_REQUIRE_PQC", "value": "false"})],
+                ..Default::default()
+            },
         ] {
             assert!(
                 bad.validate().is_err(),
@@ -3334,5 +3415,59 @@ mod tests {
             compute_listener_bindings_with_options(&gw, 8443, "0.0.0.0", Some(8444), None, None);
         assert_ne!(plan.https_container_port, 8443);
         assert_ne!(plan.https_container_port, plan.http_container_port);
+    }
+
+    #[test]
+    fn operator_supports_custom_controller_name_and_field_manager_and_rejects_extra_arg_override() {
+        let opts = OperatorOptions {
+            controller_name: Some("acme.io/gateway-controller".into()),
+            field_manager: Some("acme-operator".into()),
+            ..Default::default()
+        };
+        opts.validate().unwrap();
+        assert_eq!(
+            opts.effective_controller_name(),
+            "acme.io/gateway-controller"
+        );
+        assert_eq!(opts.effective_field_manager(), "acme-operator");
+
+        let gw: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "edge", "namespace": "edge", "uid": "uid-custom-ctrl" },
+            "spec": {
+                "gatewayClassName": "acme",
+                "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }]
+            }
+        }))
+        .unwrap();
+        let bundle = desired_bundle(&gw, &opts, None);
+        assert_eq!(
+            bundle.deployment["metadata"]["labels"]["app.kubernetes.io/managed-by"],
+            "acme-operator"
+        );
+        let args: Vec<&str> =
+            bundle.deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+        assert!(args.contains(&"--controller-name=acme.io/gateway-controller"));
+
+        // Shared guardrail rejects --controller-name in both Operator extra_args and GatewayProxyConfig.
+        let bad_op = OperatorOptions {
+            extra_args: vec!["--controller-name=evil.io/gw".into()],
+            ..Default::default()
+        };
+        assert!(bad_op.validate().is_err());
+        let bad_cfg = ProxyConfigSpec {
+            runtime: Some(RuntimeConfigSpec {
+                extra_args: vec!["--controller-name=evil.io/gw".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_cfg.validate().is_err());
     }
 }

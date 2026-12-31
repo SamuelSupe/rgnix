@@ -1,5 +1,5 @@
 use super::{cond_at, conditions_at, l4::ActiveL4Listener as L4L};
-use crate::gateway::{CONTROLLER, GROUP, controller::*, references::*, routes::*, status::*};
+use crate::gateway::{GROUP, controller::*, references::*, routes::*, status::*};
 use crate::{ingress::policy as ip, model::*, proxy::l4::L4Mode};
 use kube::{ResourceExt, core::DynamicObject as Dyn};
 use serde_json::{Value as Val, json};
@@ -13,9 +13,15 @@ type Snap = RuntimeSnapshot;
 type PVecs = (Vec<Val>, Vec<Act>, Vec<L4L>);
 const UV: &str = "UnsupportedValue";
 pub(super) struct PreparedGateway<'a>(pub &'a Obj, pub [bool; 4], pub &'a [Val], pub PVecs);
-pub(super) fn emit_gateway_class_statuses(res: &Resources, ts: &str, up: &mut Vec<Update>) {
+pub(super) fn emit_gateway_class_statuses(
+    res: &Resources,
+    opt: &Options,
+    ts: &str,
+    up: &mut Vec<Update>,
+) {
+    let controller = opt.effective_controller_name();
     for c in objects(res, "GatewayClass") {
-        if text(&c.data["spec"], "controllerName", "") == CONTROLLER {
+        if text(&c.data["spec"], "controllerName", "") == controller {
             let ok = crate::gateway::proxy_config::parse_gateway_class_parameters_ref(c).is_ok();
             let (r, m) = sel(ok, ("Accepted", "Ok"), ("InvalidParameters", "Bad"));
             let st = json!({"conditions": [cond_at(c, "Accepted", ok, r, m, ts)]});
@@ -59,7 +65,8 @@ pub(super) fn prepare_gateway<'a>(i: In<'a>, s: &mut Snap, c: &mut Tc<'_>) -> Op
     let gw = find(r, "Gateway", &o.namespace, &o.name)?;
     let cn = text(&gw.data["spec"], "gatewayClassName", "");
     let cls = find(r, "GatewayClass", "", cn)?;
-    (text(&cls.data["spec"], "controllerName", "") == CONTROLLER).then_some(())?;
+    (text(&cls.data["spec"], "controllerName", "") == o.effective_controller_name())
+        .then_some(())?;
     let (spec, an) = (&gw.data["spec"], gw.annotations());
     let cok = crate::gateway::proxy_config::parse_gateway_class_parameters_ref(cls).is_ok();
     let ev = an.get("rgnix.io/experiments-disabled");

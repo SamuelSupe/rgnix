@@ -1137,6 +1137,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
         let fuzz = (input.fuzz_cases > 0).then(|| {
             run_declarative_fuzz_suite(
                 &decl,
+                input.contract.as_ref(),
                 allowed_set.as_ref(),
                 capabilities.as_ref(),
                 fuel_budget,
@@ -1272,6 +1273,8 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
     let fuzz = (input.fuzz_cases > 0).then(|| {
         run_fuzz_suite(
             compiled.as_deref().expect("compiled for fuzz"),
+            &input.source,
+            input.contract.as_ref(),
             plugin_config.clone(),
             allowed_set.as_ref(),
             capabilities.as_ref(),
@@ -1374,31 +1377,168 @@ fn decision_signature(outcome: &super::RequestOutcome) -> String {
     }
 }
 
-fn run_fuzz_suite(
-    script: &CompiledScript,
-    config: Option<Arc<PluginConfig>>,
-    allowed_backends: Option<&BTreeSet<String>>,
-    capabilities: Option<&ScriptCapabilities>,
-    fuel_budget: u64,
-    cases: usize,
-) -> FuzzReport {
-    let long_path = format!("/api/v1/query/{}", "a".repeat(1024));
-    let long_q = format!("q={}", "x".repeat(512));
-    let methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"];
-    let paths = [
-        "/",
-        "/api/v1/query",
-        "/api/v1/write",
-        "/healthz",
-        long_path.as_str(),
+#[derive(Default)]
+struct FuzzCorpusHints {
+    host: String,
+    paths: Vec<String>,
+    header_pairs: Vec<(String, String)>,
+    bodies: Vec<Option<crate::body::BodyView>>,
+}
+
+#[inline]
+fn fuzz_mix(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn insert_json_pointer(root: &mut Value, pointer: &str, val: Value) {
+    let segs: Vec<String> = pointer
+        .strip_prefix('/')
+        .unwrap_or(pointer)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    if segs.is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for seg in &segs[..segs.len() - 1] {
+        if !cur.is_object() {
+            *cur = Value::Object(serde_json::Map::new());
+        }
+        let obj = cur.as_object_mut().unwrap();
+        cur = obj
+            .entry(seg.clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
+    if !cur.is_object() {
+        *cur = Value::Object(serde_json::Map::new());
+    }
+    if let Some(obj) = cur.as_object_mut() {
+        obj.insert(segs.last().unwrap().clone(), val);
+    }
+}
+
+fn extract_rgl_call_first_str_args(source: &str, fn_prefix: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut rest = source;
+    while let Some(pos) = rest.find(fn_prefix) {
+        let after = &rest[pos + fn_prefix.len()..];
+        let trimmed = after.trim_start();
+        if let Some(inner) = trimmed.strip_prefix('(') {
+            let inner = inner.trim_start();
+            if let Some(quote) = inner.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let tail = &inner[1..];
+                if let Some(end) = tail.find(quote) {
+                    let arg = tail[..end].to_owned();
+                    let post = &tail[end + 1..];
+                    // Optionally extract an immediately compared string literal (`== "v"` / `~= "v"`).
+                    let cmp_val = post
+                        .find("==")
+                        .or_else(|| post.find("~="))
+                        .filter(|&p| p < 48)
+                        .and_then(|p| {
+                            let rhs = post[p + 2..].trim_start();
+                            let q = rhs.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                            let t = &rhs[1..];
+                            let e = t.find(q)?;
+                            Some(t[..e].to_owned())
+                        });
+                    out.push((arg, cmp_val));
+                }
+            }
+        }
+        rest = &rest[pos + fn_prefix.len()..];
+    }
+    out
+}
+
+fn derive_fuzz_host(contract: Option<&RouteContract>) -> String {
+    if let Some(c) = contract {
+        let ns = c.namespace.trim();
+        let route = c
+            .route
+            .split('/')
+            .next_back()
+            .unwrap_or(c.route.as_str())
+            .trim();
+        if !route.is_empty() && !ns.is_empty() {
+            return format!("{route}.{ns}.svc");
+        }
+        if !route.is_empty() {
+            return format!("{route}.default.svc");
+        }
+    }
+    "app.default.svc".into()
+}
+
+fn build_rgl_fuzz_hints(source: &str, contract: Option<&RouteContract>) -> FuzzCorpusHints {
+    let mut paths = vec![
+        "/".to_owned(),
+        "/api/v1/items".to_owned(),
+        "/api/v1/items/123".to_owned(),
+        "/healthz".to_owned(),
+        format!("/api/v1/items/{}", "a".repeat(1024)),
     ];
-    let queries = [
-        "",
-        "limit=10&tenant=vip",
-        "empty=&x=1+2&dup=a&dup=b",
-        long_q.as_str(),
+    let mut header_pairs = vec![
+        ("x-request-id".to_owned(), "req-1".to_owned()),
+        ("x-tenant-id".to_owned(), "tenant-1".to_owned()),
+        ("x-canary".to_owned(), "1".to_owned()),
     ];
-    let bodies: [Option<crate::body::BodyView>; 8] = [
+    let mut json_obj = serde_json::Map::new();
+    let mut json_alt = serde_json::Map::new();
+    for fn_name in ["req.header", "req.header_or"] {
+        for (h, cmp) in extract_rgl_call_first_str_args(source, fn_name) {
+            let key = h.to_ascii_lowercase();
+            if !key.is_empty() && !header_pairs.iter().any(|(k, _)| k == &key) {
+                header_pairs.push((key, cmp.unwrap_or_else(|| "sample-val".into())));
+            }
+        }
+    }
+    for (prefix, val) in extract_rgl_call_first_str_args(source, "req.path") {
+        if prefix.starts_with('/') && !paths.contains(&prefix) {
+            paths.push(prefix);
+        }
+        if let Some(v) = val
+            && v.starts_with('/')
+            && !paths.contains(&v)
+        {
+            paths.push(v);
+        }
+    }
+    for fn_name in [
+        "req.json_string",
+        "req.json_string_or",
+        "req.json_bool",
+        "req.json_int",
+        "req.json_has",
+    ] {
+        for (ptr, cmp) in extract_rgl_call_first_str_args(source, fn_name) {
+            if ptr.starts_with('/') {
+                let mut root = Value::Object(json_obj.clone());
+                let matched = if fn_name == "req.json_bool" {
+                    Value::Bool(true)
+                } else if fn_name == "req.json_int" {
+                    Value::from(100)
+                } else {
+                    Value::String(cmp.unwrap_or_else(|| "sample".into()))
+                };
+                insert_json_pointer(&mut root, &ptr, matched);
+                if let Value::Object(m) = root {
+                    json_obj = m;
+                }
+                let mut alt = Value::Object(json_alt.clone());
+                insert_json_pointer(&mut alt, &ptr, Value::String("other".into()));
+                if let Value::Object(m) = alt {
+                    json_alt = m;
+                }
+            }
+        }
+    }
+    let mut bodies = vec![
         None,
         Some(crate::body::BodyView {
             bytes: bytes::Bytes::from_static(b""),
@@ -1409,16 +1549,12 @@ fn run_fuzz_suite(
             complete: true,
         }),
         Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(br#"{"query_type":"dql_readonly","limit":100}"#),
+            bytes: bytes::Bytes::from_static(br#"{"action":"read","limit":100}"#),
             complete: true,
         }),
         Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(br#"{"query_type":"write","rows":5}"#),
+            bytes: bytes::Bytes::from_static(br#"{"action":"write","count":5}"#),
             complete: true,
-        }),
-        Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(br#"{"query_type":"dql_readonly""#),
-            complete: false,
         }),
         Some(crate::body::BodyView {
             bytes: bytes::Bytes::from_static(b"{not-valid-json"),
@@ -1429,6 +1565,127 @@ fn run_fuzz_suite(
             complete: true,
         }),
     ];
+    if !json_obj.is_empty() {
+        let matched_bytes = serde_json::to_vec(&Value::Object(json_obj)).unwrap_or_default();
+        let truncated = matched_bytes[..matched_bytes.len().saturating_sub(2)].to_vec();
+        bodies.push(Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from(matched_bytes),
+            complete: true,
+        }));
+        bodies.push(Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from(truncated),
+            complete: false,
+        }));
+        bodies.push(Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from(
+                serde_json::to_vec(&Value::Object(json_alt)).unwrap_or_default(),
+            ),
+            complete: true,
+        }));
+    }
+    FuzzCorpusHints {
+        host: derive_fuzz_host(contract),
+        paths,
+        header_pairs,
+        bodies,
+    }
+}
+
+fn build_declarative_fuzz_hints(
+    decl: &crate::model::DeclarativeExperiment,
+    contract: Option<&RouteContract>,
+) -> FuzzCorpusHints {
+    let mut paths = vec![
+        "/".to_owned(),
+        "/api/v1/items".to_owned(),
+        "/healthz".to_owned(),
+    ];
+    let mut header_pairs = vec![("x-tenant-id".to_owned(), "tenant-1".to_owned())];
+    let mut bodies = vec![
+        None,
+        Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from_static(b"{}"),
+            complete: true,
+        }),
+        Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from_static(br#"{"action":"read"}"#),
+            complete: true,
+        }),
+        Some(crate::body::BodyView {
+            bytes: bytes::Bytes::from_static(b"{invalid"),
+            complete: true,
+        }),
+    ];
+    for rule in &decl.rules {
+        if let Some(p) = &rule.matcher.path_prefix
+            && !paths.contains(p)
+        {
+            paths.push(p.clone());
+            paths.push(format!("{}/sub", p.trim_end_matches('/')));
+        }
+        if let Some(ch) = &rule.cohort_header {
+            let k = ch.to_ascii_lowercase();
+            if !header_pairs.iter().any(|(hk, _)| hk == &k) {
+                header_pairs.push((k, "cohort-1".into()));
+            }
+        }
+        for (hk, hv) in &rule.matcher.headers {
+            header_pairs.push((hk.to_ascii_lowercase(), hv.clone()));
+        }
+        if !rule.matcher.json_eq.is_empty() {
+            let mut matched = Value::Object(serde_json::Map::new());
+            let mut mismatched = Value::Object(serde_json::Map::new());
+            for (ptr, val) in &rule.matcher.json_eq {
+                insert_json_pointer(&mut matched, ptr, Value::String(val.clone()));
+                insert_json_pointer(&mut mismatched, ptr, Value::String(format!("not-{val}")));
+            }
+            if let Ok(raw) = serde_json::to_vec(&matched) {
+                let trunc = raw[..raw.len().saturating_sub(2)].to_vec();
+                bodies.push(Some(crate::body::BodyView {
+                    bytes: bytes::Bytes::from(raw),
+                    complete: true,
+                }));
+                bodies.push(Some(crate::body::BodyView {
+                    bytes: bytes::Bytes::from(trunc),
+                    complete: false,
+                }));
+            }
+            if let Ok(raw) = serde_json::to_vec(&mismatched) {
+                bodies.push(Some(crate::body::BodyView {
+                    bytes: bytes::Bytes::from(raw),
+                    complete: true,
+                }));
+            }
+        }
+    }
+    FuzzCorpusHints {
+        host: derive_fuzz_host(contract),
+        paths,
+        header_pairs,
+        bodies,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fuzz_suite(
+    script: &CompiledScript,
+    source: &str,
+    contract: Option<&RouteContract>,
+    config: Option<Arc<PluginConfig>>,
+    allowed_backends: Option<&BTreeSet<String>>,
+    capabilities: Option<&ScriptCapabilities>,
+    fuel_budget: u64,
+    cases: usize,
+) -> FuzzReport {
+    let hints = build_rgl_fuzz_hints(source, contract);
+    let long_q = format!("q={}", "x".repeat(512));
+    let methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"];
+    let queries = [
+        "",
+        "limit=10&tenant=vip",
+        "empty=&x=1+2&dup=a&dup=b",
+        long_q.as_str(),
+    ];
     let backend_names: Vec<String> = allowed_backends
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
@@ -1437,47 +1694,91 @@ fn run_fuzz_suite(
         (BTreeMap::new(), BTreeMap::new(), Vec::new());
 
     for i in 0..cases {
+        let mut rng = fuzz_mix((i as u64).wrapping_add(1));
+        let mut next = || {
+            rng = fuzz_mix(rng);
+            rng as usize
+        };
         let mut headers = BTreeMap::new();
-        if i % 3 != 0 {
-            headers.insert("x-workspace-uuid".into(), vec![format!("ws-{i}")]);
+        if i < 2 {
+            for (hk, hv) in &hints.header_pairs {
+                headers.insert(hk.clone(), vec![hv.clone()]);
+            }
+        } else {
+            for (hk, hv) in &hints.header_pairs {
+                if !next().is_multiple_of(3) {
+                    let val = if next().is_multiple_of(2) {
+                        hv.clone()
+                    } else {
+                        format!("{hv}-{i}")
+                    };
+                    headers.insert(hk.clone(), vec![val]);
+                }
+            }
         }
-        if i % 4 == 1 {
-            headers.insert("x-canary".into(), vec!["1".into()]);
-        }
-        if i % 5 == 2 {
+        if i >= 2 && next().is_multiple_of(5) {
             headers.insert("cookie".into(), vec![format!("sid=user-{i}; theme=dark")]);
         }
-        if i % 7 == 3 {
+        if i >= 2 && next().is_multiple_of(7) {
             headers.insert("authorization".into(), vec!["Bearer tok-123".into()]);
         }
         let backend_health = backend_names
             .iter()
             .enumerate()
             .map(|(bi, name)| {
-                let ok = match i % 4 {
-                    0 => true,
-                    1 => bi % 2 == 0,
-                    2 => false,
-                    _ => bi == 0,
+                let ok = if i < 2 {
+                    true
+                } else {
+                    match next() % 4 {
+                        0 => true,
+                        1 => bi % 2 == 0,
+                        2 => false,
+                        _ => bi == 0,
+                    }
                 };
                 (name.clone(), ok)
             })
             .collect();
+        let method = match i {
+            0 => "GET",
+            1 => "POST",
+            _ => methods[next() % methods.len()],
+        };
+        let path = if i < 2 {
+            hints
+                .paths
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "/".to_owned())
+        } else {
+            hints.paths[next() % hints.paths.len()].clone()
+        };
+        let body = if i < 2 && hints.bodies.len() > 7 {
+            // Index 7 is the first complete script-derived matched JSON body.
+            hints.bodies[7].clone()
+        } else {
+            hints.bodies[next() % hints.bodies.len()].clone()
+        };
         let req = Arc::new(RequestData {
-            claims: if i % 6 == 0 {
+            claims: if next().is_multiple_of(6) {
                 BTreeMap::from([("sub".into(), format!("u-{i}"))]).into()
             } else {
                 Default::default()
             },
-            method: methods[i % methods.len()].to_owned(),
-            path: paths[i % paths.len()].to_owned(),
-            query: queries[i % queries.len()].to_owned(),
-            host: "query.observability.svc".into(),
+            method: method.to_owned(),
+            path,
+            query: queries[next() % queries.len()].to_owned(),
+            host: hints.host.clone(),
             remote_addr: format!("10.0.{}.{}", (i / 255) % 255, (i % 254) + 1),
-            scheme: if i % 2 == 0 { "https" } else { "http" }.into(),
+            scheme: if next().is_multiple_of(2) {
+                "https"
+            } else {
+                "http"
+            }
+            .into(),
             now_ms: 1_766_000_000_000 + (i as u64) * 1000,
             headers: RequestHeaders::from_multi(headers),
-            body: bodies[i % bodies.len()].clone(),
+            body,
             backend_health,
             defense: Default::default(),
         });
@@ -1575,49 +1876,109 @@ fn run_fuzz_suite(
 
 fn run_declarative_fuzz_suite(
     decl: &crate::model::DeclarativeExperiment,
+    contract: Option<&RouteContract>,
     allowed_backends: Option<&BTreeSet<String>>,
     capabilities: Option<&ScriptCapabilities>,
     fuel_budget: u64,
     cases: usize,
 ) -> FuzzReport {
-    let methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"];
-    let paths = ["/", "/api/v1/query", "/api/v1/write", "/healthz"];
-    let bodies: [Option<crate::body::BodyView>; 5] = [
-        None,
-        Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(b"{}"),
-            complete: true,
-        }),
-        Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(br#"{"query_type":"dql_readonly"}"#),
-            complete: true,
-        }),
-        Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(br#"{"query_type":"write"}"#),
-            complete: true,
-        }),
-        Some(crate::body::BodyView {
-            bytes: bytes::Bytes::from_static(b"{invalid"),
-            complete: true,
-        }),
+    let hints = build_declarative_fuzz_hints(decl, contract);
+    let mut methods: Vec<String> = vec![
+        "GET".into(),
+        "POST".into(),
+        "PUT".into(),
+        "DELETE".into(),
+        "HEAD".into(),
+        "OPTIONS".into(),
     ];
+    for rule in &decl.rules {
+        for m in &rule.matcher.methods {
+            if !methods.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+                methods.push(m.to_ascii_uppercase());
+            }
+        }
+    }
     let mut decision_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut mirror_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cap_violations = 0usize;
     let mut failures = Vec::new();
     for i in 0..cases {
         let mut h = http::HeaderMap::new();
-        if i % 2 == 0 {
-            h.insert(
-                "x-workspace-uuid",
-                format!("ws-{}", i % 23).parse().unwrap(),
-            );
-        }
+        let (method, path, body) = if let Some(rule) = decl.rules.get(i) {
+            if let Some(ch) = &rule.cohort_header
+                && let (Ok(name), Ok(val)) = (
+                    http::header::HeaderName::from_bytes(ch.to_ascii_lowercase().as_bytes()),
+                    http::header::HeaderValue::from_str("cohort-1"),
+                )
+            {
+                h.insert(name, val);
+            }
+            for (hk, hv) in &rule.matcher.headers {
+                if let (Ok(name), Ok(val)) = (
+                    http::header::HeaderName::from_bytes(hk.to_ascii_lowercase().as_bytes()),
+                    http::header::HeaderValue::from_str(hv),
+                ) {
+                    h.insert(name, val);
+                }
+            }
+            let body = if rule.matcher.json_eq.is_empty() {
+                None
+            } else {
+                let mut matched = Value::Object(serde_json::Map::new());
+                for (ptr, val) in &rule.matcher.json_eq {
+                    insert_json_pointer(&mut matched, ptr, Value::String(val.clone()));
+                }
+                serde_json::to_vec(&matched)
+                    .ok()
+                    .map(|raw| crate::body::BodyView {
+                        bytes: bytes::Bytes::from(raw),
+                        complete: true,
+                    })
+            };
+            let method = rule
+                .matcher
+                .methods
+                .first()
+                .map(|m| m.to_ascii_uppercase())
+                .unwrap_or_else(|| "POST".into());
+            let path = rule
+                .matcher
+                .path_prefix
+                .clone()
+                .unwrap_or_else(|| "/".into());
+            (method, path, body)
+        } else {
+            let mut rng = fuzz_mix((i as u64).wrapping_add(101));
+            let mut next = || {
+                rng = fuzz_mix(rng);
+                rng as usize
+            };
+            for (hk, hv) in &hints.header_pairs {
+                if !next().is_multiple_of(3)
+                    && let (Ok(name), Ok(val)) = (
+                        http::header::HeaderName::from_bytes(hk.as_bytes()),
+                        http::header::HeaderValue::from_str(if next().is_multiple_of(2) {
+                            hv.as_str()
+                        } else {
+                            "other"
+                        }),
+                    )
+                {
+                    h.insert(name, val);
+                }
+            }
+            (
+                methods[next() % methods.len()].clone(),
+                hints.paths[next() % hints.paths.len()].clone(),
+                hints.bodies[next() % hints.bodies.len()].clone(),
+            )
+        };
         let req = RequestData {
-            method: methods[i % methods.len()].into(),
-            path: paths[(i / 3) % paths.len()].into(),
+            method,
+            path,
+            host: hints.host.clone(),
             headers: RequestHeaders::from_gateway(&h),
-            body: bodies[i % bodies.len()].clone(),
+            body,
             ..Default::default()
         };
         let mut roll_state = (i as u32).wrapping_mul(2654435761);
@@ -2207,7 +2568,46 @@ pub struct McpToolSpec {
     pub input_schema: Value,
 }
 
-/// Decision returned by [`McpGovernanceHook::before_call`].
+/// Per-call context passed across [`McpGovernanceHook`] lifecycle methods so governance
+/// hooks can correlate pre-call decisions, extra tool execution, and completion receipts
+/// without mutating tool arguments.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct McpCallContext<'a> {
+    pub request_id: &'a Value,
+    pub tool: &'a str,
+    pub policy: &'a McpPolicy,
+    pub is_builtin: bool,
+    pub extensions: BTreeMap<String, Value>,
+}
+
+impl<'a> McpCallContext<'a> {
+    pub fn new(
+        request_id: &'a Value,
+        tool: &'a str,
+        policy: &'a McpPolicy,
+        is_builtin: bool,
+    ) -> Self {
+        Self {
+            request_id,
+            tool,
+            policy,
+            is_builtin,
+            extensions: BTreeMap::new(),
+        }
+    }
+}
+
+/// Outcome observed by [`McpGovernanceHook::on_complete`] for every `tools/call` invocation,
+/// including short-circuited and rejected calls.
+#[derive(Debug)]
+pub enum McpCallOutcome<'a> {
+    Executed(&'a Result<(Value, bool)>),
+    ShortCircuited { payload: &'a Value, ok: bool },
+    BeforeError(&'a anyhow::Error),
+}
+
+/// Decision returned by [`McpGovernanceHook::before_call`] / [`McpGovernanceHook::before_call_with_ctx`].
 #[derive(Clone, Debug)]
 pub enum McpBeforeDecision {
     /// Proceed to tool execution using the supplied (possibly normalized) arguments.
@@ -2223,8 +2623,22 @@ pub trait McpGovernanceHook: Send + Sync {
         "rgnix-mcp"
     }
 
+    fn server_version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn protocol_version(&self) -> &str {
         "2024-11-05"
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({ "tools": {} })
+    }
+
+    /// Controls whether `extra_tools` / `call_extra_tool` may override built-in `rgnix_*` tools.
+    /// Defaults to `false` to prevent accidental shadowing of built-in safety tools.
+    fn allow_builtin_override(&self) -> bool {
+        false
     }
 
     fn extra_tools(&self) -> Vec<McpToolSpec> {
@@ -2239,6 +2653,14 @@ pub trait McpGovernanceHook: Send + Sync {
         Ok(McpBeforeDecision::Proceed(args.clone()))
     }
 
+    fn before_call_with_ctx(
+        &self,
+        ctx: &mut McpCallContext<'_>,
+        args: &Value,
+    ) -> Result<McpBeforeDecision> {
+        self.before_call(ctx.tool, args)
+    }
+
     fn call_extra_tool(
         &self,
         _tool: &str,
@@ -2248,6 +2670,14 @@ pub trait McpGovernanceHook: Send + Sync {
         Ok(None)
     }
 
+    fn call_extra_tool_with_ctx(
+        &self,
+        ctx: &McpCallContext<'_>,
+        args: &Value,
+    ) -> Result<Option<(Value, bool)>> {
+        self.call_extra_tool(ctx.tool, args, ctx.policy)
+    }
+
     fn after_call(
         &self,
         _tool: &str,
@@ -2255,6 +2685,20 @@ pub trait McpGovernanceHook: Send + Sync {
         _result: &Result<(Value, bool)>,
     ) -> Result<Option<Value>> {
         Ok(None)
+    }
+
+    /// Unified completion hook invoked for executed, short-circuited, and pre-call-rejected calls.
+    /// Defaults to delegating [`McpCallOutcome::Executed`] to [`McpGovernanceHook::after_call`].
+    fn on_complete(
+        &self,
+        ctx: &McpCallContext<'_>,
+        args: &Value,
+        outcome: McpCallOutcome<'_>,
+    ) -> Result<Option<Value>> {
+        match outcome {
+            McpCallOutcome::Executed(res) => self.after_call(ctx.tool, args, res),
+            McpCallOutcome::ShortCircuited { .. } | McpCallOutcome::BeforeError(_) => Ok(None),
+        }
     }
 }
 
@@ -2422,6 +2866,80 @@ pub fn handle_mcp_message_with_policy(msg: &Value, policy: &McpPolicy) -> Option
     handle_mcp_message_with_hook(msg, policy, None)
 }
 
+fn merged_mcp_tools(
+    guard: &crate::defense::cli::WriteGuard,
+    hook: Option<&dyn McpGovernanceHook>,
+) -> (Vec<McpToolSpec>, Vec<McpToolSpec>) {
+    let mut pre_filter = builtin_mcp_tools(guard);
+    let builtin_names: BTreeSet<String> = pre_filter.iter().map(|t| t.name.clone()).collect();
+    if let Some(h) = hook {
+        let allow_override = h.allow_builtin_override();
+        for extra in h.extra_tools() {
+            if builtin_names.contains(&extra.name) {
+                if allow_override {
+                    if let Some(slot) = pre_filter.iter_mut().find(|t| t.name == extra.name) {
+                        *slot = extra;
+                    }
+                } else {
+                    log::warn!(
+                        "ignoring extra MCP tool {:?}: collides with built-in tool while allow_builtin_override is false",
+                        extra.name
+                    );
+                }
+            } else if !pre_filter.iter().any(|t| t.name == extra.name) {
+                pre_filter.push(extra);
+            }
+        }
+        let filtered = h.filter_tools(pre_filter.clone());
+        (pre_filter, filtered)
+    } else {
+        let filtered = pre_filter.clone();
+        (pre_filter, filtered)
+    }
+}
+
+fn mcp_tool_reply(id: Value, val: &Value, ok: bool) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(val).unwrap_or_default() }],
+            "isError": !ok
+        }
+    })
+}
+
+fn mcp_error_reply(id: Value, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+        }
+    })
+}
+
+/// Async-safe wrapper for Streamable HTTP / SSE MCP servers running inside a Tokio runtime.
+///
+/// Offloads synchronous tool execution and governance hooks to `spawn_blocking` so Tokio
+/// worker threads are never stalled.
+pub async fn handle_mcp_message_async(
+    msg: Value,
+    policy: Arc<McpPolicy>,
+    hook: Option<Arc<dyn McpGovernanceHook>>,
+) -> Option<Value> {
+    let id_for_err = msg.get("id").cloned();
+    match tokio::task::spawn_blocking(move || {
+        handle_mcp_message_with_hook(&msg, &policy, hook.as_deref())
+    })
+    .await
+    {
+        Ok(reply) => reply,
+        Err(err) => {
+            id_for_err.map(|id| mcp_error_reply(id, format!("MCP worker task failed: {err}")))
+        }
+    }
+}
+
 pub fn handle_mcp_message_with_hook(
     msg: &Value,
     policy: &McpPolicy,
@@ -2435,81 +2953,119 @@ pub fn handle_mcp_message_with_hook(
             "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null),
             "result": {
                 "protocolVersion": hook.map_or("2024-11-05", |h| h.protocol_version()),
-                "capabilities": { "tools": {} },
+                "capabilities": hook.map_or_else(|| json!({ "tools": {} }), |h| h.capabilities()),
                 "serverInfo": {
                     "name": hook.map_or("rgnix-mcp", |h| h.server_name()),
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": hook.map_or(env!("CARGO_PKG_VERSION"), |h| h.server_version())
                 }
             }
         })),
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {}})),
         "tools/list" => id.map(|id| {
-            let mut tools = builtin_mcp_tools(guard);
-            if let Some(h) = hook {
-                tools.extend(h.extra_tools());
-                tools = h.filter_tools(tools);
-            }
+            let (_, tools) = merged_mcp_tools(guard, hook);
             json!({"jsonrpc": "2.0", "id": id, "result": { "tools": tools }})
         }),
         "tools/call" => id.map(|id| {
             let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
             let raw_args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+            let builtin_names: BTreeSet<String> = builtin_mcp_tools(guard)
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            let is_builtin = builtin_names.contains(name);
+            let mut ctx = McpCallContext::new(&id, name, policy, is_builtin);
+            if let Some(h) = hook {
+                let (pre_filter, filtered) = merged_mcp_tools(guard, Some(h));
+                let was_known = pre_filter.iter().any(|t| t.name == name);
+                let is_allowed = filtered.iter().any(|t| t.name == name);
+                if was_known && !is_allowed {
+                    let err = anyhow::anyhow!(
+                        "MCP_TOOL_DISABLED: tool {name:?} is disabled by governance policy"
+                    );
+                    return match h.on_complete(&ctx, &raw_args, McpCallOutcome::BeforeError(&err)) {
+                        Ok(Some(augmented)) => mcp_tool_reply(id, &augmented, false),
+                        Ok(None) => mcp_error_reply(id, format!("{err:#}")),
+                        Err(after_err) => mcp_error_reply(
+                            id,
+                            format!("{err:#}; governance completion error: {after_err:#}"),
+                        ),
+                    };
+                }
+            }
             let effective_args = if let Some(h) = hook {
-                match h.before_call(name, &raw_args) {
+                match h.before_call_with_ctx(&mut ctx, &raw_args) {
                     Ok(McpBeforeDecision::Proceed(args)) => args,
                     Ok(McpBeforeDecision::ShortCircuit { payload, ok }) => {
-                        return json!({
-                            "jsonrpc": "2.0", "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
-                                "isError": !ok
-                            }
-                        });
+                        return match h.on_complete(
+                            &ctx,
+                            &raw_args,
+                            McpCallOutcome::ShortCircuited {
+                                payload: &payload,
+                                ok,
+                            },
+                        ) {
+                            Ok(Some(augmented)) => mcp_tool_reply(id, &augmented, ok),
+                            Ok(None) => mcp_tool_reply(id, &payload, ok),
+                            Err(after_err) => mcp_error_reply(id, format!("{after_err:#}")),
+                        };
                     }
                     Err(err) => {
-                        return json!({
-                            "jsonrpc": "2.0", "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": format!("{err:#}") }],
-                                "isError": true
-                            }
-                        });
+                        return match h.on_complete(
+                            &ctx,
+                            &raw_args,
+                            McpCallOutcome::BeforeError(&err),
+                        ) {
+                            Ok(Some(augmented)) => mcp_tool_reply(id, &augmented, false),
+                            Ok(None) => mcp_error_reply(id, format!("{err:#}")),
+                            Err(after_err) => mcp_error_reply(
+                                id,
+                                format!("{err:#}; governance completion error: {after_err:#}"),
+                            ),
+                        };
                     }
                 }
             } else {
                 raw_args
             };
             let exec_result = if let Some(h) = hook {
-                match h.call_extra_tool(name, &effective_args, policy) {
-                    Ok(Some(res)) => Ok(res),
-                    Ok(None) => dispatch_mcp_tool(name, &effective_args, policy),
-                    Err(err) => Err(err),
+                if is_builtin && !h.allow_builtin_override() {
+                    dispatch_mcp_tool(name, &effective_args, policy)
+                } else {
+                    match h.call_extra_tool_with_ctx(&ctx, &effective_args) {
+                        Ok(Some(res)) => Ok(res),
+                        Ok(None) => dispatch_mcp_tool(name, &effective_args, policy),
+                        Err(err) => Err(err),
+                    }
                 }
             } else {
                 dispatch_mcp_tool(name, &effective_args, policy)
             };
             let final_result = if let Some(h) = hook {
-                match h.after_call(name, &effective_args, &exec_result) {
+                match h.on_complete(&ctx, &effective_args, McpCallOutcome::Executed(&exec_result)) {
                     Ok(Some(augmented)) => match exec_result {
                         Ok((_, ok)) => Ok((augmented, ok)),
                         Err(_) => Ok((augmented, false)),
                     },
                     Ok(None) => exec_result,
-                    Err(err) => Err(err),
+                    Err(err) => match exec_result {
+                        Ok((val, true)) => Ok((
+                            json!({
+                                "committed": true,
+                                "governance_error": format!("{err:#}"),
+                                "result": val,
+                            }),
+                            false,
+                        )),
+                        _ => Err(err),
+                    },
                 }
             } else {
                 exec_result
             };
             match final_result {
-                Ok((val, ok)) => json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": { "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "isError": !ok }
-                }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": { "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true }
-                }),
+                Ok((val, ok)) => mcp_tool_reply(id, &val, ok),
+                Err(err) => mcp_error_reply(id, format!("{err:#}")),
             }
         }),
         _ => id.map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {method}")}})),

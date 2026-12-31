@@ -56,7 +56,7 @@ pub(super) fn parse_parent_refs(r: &Dyn) -> Vec<super::spec::Reference> {
     serde::Deserialize::deserialize(&r.data["spec"]["parentRefs"]).unwrap_or_default()
 }
 pub(super) fn ancestor_status(o: &super::Options, c: Val) -> Val {
-    json!({"ancestors": [{"ancestorRef": {"group": GROUP, "kind": "Gateway", "namespace": o.namespace, "name": o.name}, "controllerName": super::CONTROLLER, "conditions": c}]})
+    json!({"ancestors": [{"ancestorRef": {"group": GROUP, "kind": "Gateway", "namespace": o.namespace, "name": o.name}, "controllerName": o.effective_controller_name(), "conditions": c}]})
 }
 pub(super) fn target_group(g: Option<&str>) -> &str {
     match g {

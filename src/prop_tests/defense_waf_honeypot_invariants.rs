@@ -935,6 +935,7 @@ fn mcp_and_cli_defense_write_guardrails_cas_patch_and_rollback() {
         enforce_file_allowlist: true,
         allowed_files: vec![allowed_file.clone()],
         history_dir: Some(hist_dir.clone()),
+        ..Default::default()
     };
 
     let list_rw = agent::handle_mcp_message_with_guard(
@@ -3225,6 +3226,7 @@ async fn live_admin_api_taint_list_clear_xdp_unban_and_forensic_events() {
     let admin = Arc::new(crate::diagnostics::Admin {
         shared: shared.clone(),
         audit: shared.audit.clone(),
+        extension: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5435,6 +5437,7 @@ fn round3_locked_merge_mcp_rollback_pinning_kill_guard_and_k8s_status() {
         enforce_file_allowlist: true,
         allowed_files: vec![target.clone()],
         history_dir: Some(pinned_hist.clone()),
+        ..Default::default()
     };
     let p1 = full_owasp_policy(DefenseMode::Enforce);
     let r1 = cli::apply_to_file(&target, &p1, &guard, None, false, false, None).unwrap();

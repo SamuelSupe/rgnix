@@ -1,4 +1,6 @@
-use super::{CONTROLLER, History, Options, Resources};
+#[cfg(test)]
+use super::CONTROLLER;
+use super::{History, Options, Resources};
 use crate::certificates::{FastBuildHasher, FastMap};
 use k8s_openapi::api::{
     core::v1::{Secret, Service},
@@ -97,9 +99,9 @@ impl Resources {
         self.classes.retain(|c| c.name_any() == options.class);
         let class = self.classes.first();
         let enabled = class.is_some_and(|c| {
-            c.spec
-                .as_ref()
-                .is_some_and(|s| s.controller.as_deref() == Some(CONTROLLER))
+            c.spec.as_ref().is_some_and(|s| {
+                s.controller.as_deref() == Some(options.effective_controller_name())
+            })
         });
         let default = class.is_some_and(|c| {
             c.annotations()

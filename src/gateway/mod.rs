@@ -13,7 +13,7 @@ pub(crate) mod spec;
 pub(crate) mod status;
 pub(crate) mod timeouts;
 pub(crate) mod tls_policy;
-pub use controller::{Options, run, validate_secret_label_selector};
+pub use controller::{Options, run, validate_controller_name, validate_secret_label_selector};
 pub(crate) use preflight::{PreviewInput, managed, validate};
 pub use routes::{Policy, Routing};
 pub const CONTROLLER: &str = "rgnix.io/gateway-controller";

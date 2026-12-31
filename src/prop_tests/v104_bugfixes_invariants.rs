@@ -80,6 +80,7 @@ fn base_gw_options() -> controller::Options {
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        controller_name: None,
     }
 }
 
@@ -1114,6 +1115,7 @@ fn prop_a13_ingress_draft_non_preemption_and_quota_atomicity() {
         cache_zone: None,
         upload_temp_dir: None,
         secret_label_selector: None,
+        controller_name: None,
     };
 
     // Part 1: Untimestamped draft must not preempt established Ingress.

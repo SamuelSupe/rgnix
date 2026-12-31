@@ -402,27 +402,88 @@ impl RuntimeConfigSpec {
     }
 }
 
+/// CLI flags owned directly by the Operator when rendering data-plane Deployments.
+pub(crate) const OPERATOR_OWNED_DATA_PLANE_FLAGS: &[&str] = &[
+    "--gateway",
+    "--publish-service",
+    "--http-listen",
+    "--https-listen",
+    "--http-port",
+    "--https-port",
+    "--admin",
+    "--gateway-extra-ports",
+    "--watch-namespace",
+    "--report-replicas",
+    "--controller-name",
+];
+
+/// Additional workload/security CLI flags forbidden inside `GatewayProxyConfig.runtime.extraArgs`.
+pub(crate) const PROXY_CONFIG_FORBIDDEN_DATA_PLANE_FLAGS: &[&str] = &[
+    "--drain-file",
+    "--shutdown-grace-seconds",
+    "--shutdown-timeout-seconds",
+    "--threads",
+    "--max-inflight",
+    "--max-plugin-instances",
+    "--admin-token-file",
+    "--admin-read-token-file",
+    "--admin-users-file",
+    "--admin-audit-file",
+    "--admin-tls-cert",
+    "--admin-tls-key",
+    "--admin-auth-max-stale-seconds",
+    "--tenant-policy-file",
+    "--plugin-trust-policy-file",
+    "--rollout-metrics-file",
+    "--secret-label-selector",
+    "--allowed-artifact-registry",
+    "--allowed-artifact-host",
+    "--artifact-ca-file",
+    "--ebpf-ban-socket",
+    "--defense-gossip-secret-file",
+    "--defense-gossip-bind",
+    "--defense-gossip-port",
+    "--defense-gossip-peers",
+    "--defense-gossip-listen",
+    "--defense-gossip-allow-cidr",
+    "--history-dir",
+    "--history-key-file",
+    "--history-secret-mode",
+    "--history-max-secret-revisions",
+    "--history-migrate-from",
+    "--admission-listen",
+    "--admission-tls-cert",
+    "--admission-tls-key",
+    "--admission-client-ca",
+    "--admission-controller-user",
+    "--trusted-proxy",
+    "--real-ip-header",
+    "--real-ip-recursive",
+    "--proxy-protocol",
+    "--plugin-cache-dir",
+    "--cache-dir",
+    "--upload-temp-dir",
+];
+
+pub(crate) fn matches_flag(arg: &str, flag: &str) -> bool {
+    arg == flag || arg.strip_prefix(flag).is_some_and(|r| r.starts_with('='))
+}
+
+pub(crate) fn is_disallowed_operator_extra_arg(arg: &str) -> bool {
+    arg.bytes().any(|b| b < b' ' || b == 0x7f)
+        || OPERATOR_OWNED_DATA_PLANE_FLAGS
+            .iter()
+            .any(|f| matches_flag(arg, f))
+}
+
 pub(crate) fn validate_data_plane_extra_args(args: &[String]) -> Result<()> {
-    let ok = |s: &str| !s.bytes().any(|b| b < b' ' || b == 0x7f);
-    let own = concat!(
-        "--gateway --publish-service --http-listen --https-listen --http-port --https-port ",
-        "--admin --gateway-extra-ports --watch-namespace --report-replicas --drain-file ",
-        "--shutdown-grace-seconds --shutdown-timeout-seconds --threads --max-inflight ",
-        "--max-plugin-instances ",
-        "--admin-token-file --admin-read-token-file --admin-users-file --admin-tls-cert ",
-        "--admin-tls-key --admin-auth-max-stale-seconds --tenant-policy-file ",
-        "--plugin-trust-policy-file --rollout-metrics-file --secret-label-selector ",
-        "--allowed-artifact-registry --allowed-artifact-host --artifact-ca-file ",
-        "--ebpf-ban-socket --defense-gossip-secret-file --defense-gossip-listen ",
-        "--defense-gossip-peers --defense-gossip-allow-cidr --history-dir --history-key-file ",
-        "--admission-listen --admission-tls-cert --admission-tls-key --admission-client-ca ",
-        "--admission-controller-user --trusted-proxy --real-ip-header --real-ip-recursive ",
-        "--proxy-protocol --plugin-cache-dir --cache-dir --upload-temp-dir"
-    );
-    let eq = |a: &str, f: &str| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('='));
     for a in args {
+        let disallowed = is_disallowed_operator_extra_arg(a)
+            || PROXY_CONFIG_FORBIDDEN_DATA_PLANE_FLAGS
+                .iter()
+                .any(|f| matches_flag(a, f));
         ensure!(
-            ok(a) && !own.split_whitespace().any(|f| eq(a, f)),
+            !disallowed,
             "disallowed or invalid data-plane extraArg {a:?}"
         );
     }
@@ -471,6 +532,9 @@ fn validate_pod_security_context(psc: &Value) -> Result<()> {
 
 fn is_forbidden_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    if upper.starts_with("RGNIX_") {
+        return !crate::runtime::tunables::is_tenant_allowed_rgnix_env(&upper);
+    }
     matches!(
         upper.as_str(),
         "POD_NAME"
@@ -487,16 +551,9 @@ fn is_forbidden_env_name(name: &str) -> bool {
             | "KUBERNETES_CLUSTER_DOMAIN"
             | "KUBERNETES_SERVICE_HOST"
             | "KUBERNETES_SERVICE_PORT"
-            | "RGNIX_K8S_CLUSTER_DOMAIN"
-            | "RGNIX_RLS_ALLOW_CIDRS"
-            | "RGNIX_SECRET_LABEL_SELECTOR"
     ) || upper.starts_with("POD_")
         || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
-        || upper.starts_with("RGNIX_ADMIN_")
-        || upper.starts_with("RGNIX_HISTORY_")
-        || upper.starts_with("RGNIX_DEFENSE_GOSSIP_")
-        || upper.starts_with("RGNIX_PLUGIN_TRUST_")
 }
 
 fn validate_env_entry(entry: &Value) -> Result<()> {

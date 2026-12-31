@@ -112,6 +112,7 @@ fn base_options() -> controller::Options {
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        controller_name: None,
     }
 }
 

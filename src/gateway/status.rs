@@ -1,7 +1,6 @@
-use super::{
-    CONTROLLER,
-    controller::{Options, SharedVersions, resource_with_version, version_for},
-};
+#[cfg(test)]
+use super::CONTROLLER;
+use super::controller::{Options, SharedVersions, resource_with_version, version_for};
 use crate::runtime::Shared;
 use anyhow::Result;
 use futures::{StreamExt, stream};
@@ -228,7 +227,8 @@ pub(super) fn detach_policy(
         .as_array()
         .is_some_and(|ancestors| {
             ancestors.iter().any(|a| {
-                a["controllerName"] == CONTROLLER && owns_parent(&a["ancestorRef"], object, options)
+                a["controllerName"] == options.effective_controller_name()
+                    && owns_parent(&a["ancestorRef"], object, options)
             })
         })
     {
@@ -282,15 +282,18 @@ async fn publish(
         let desired = status[array].as_array_mut().unwrap();
         if let Some(parents) = current.data["status"][array].as_array() {
             merge_owned_entries(desired, parents, |p| {
-                p["controllerName"] == CONTROLLER && owns_parent(&p[reference], &current, options)
+                p["controllerName"] == options.effective_controller_name()
+                    && owns_parent(&p[reference], &current, options)
             });
         }
     }
     // On a transfer the new Gateway may already have published its digests.
     if !detaching
-        || !status["ancestors"]
-            .as_array()
-            .is_some_and(|ancestors| ancestors.iter().any(|a| a["controllerName"] == CONTROLLER))
+        || !status["ancestors"].as_array().is_some_and(|ancestors| {
+            ancestors
+                .iter()
+                .any(|a| a["controllerName"] == options.effective_controller_name())
+        })
     {
         clear_obsolete_fields(&update.kind, &mut status, &current.data["status"]);
     }

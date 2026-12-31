@@ -347,7 +347,7 @@ pub(crate) fn build(
     let ts = k8s_openapi::chrono::Utc::now()
         .to_rfc3339_opts(k8s_openapi::chrono::SecondsFormat::Secs, true);
     let mut updates = vec![];
-    emit_gateway_class_statuses(resources, &ts, &mut updates);
+    emit_gateway_class_statuses(resources, options, &ts, &mut updates);
     let prev_certs = std::mem::take(&mut history.typed.certs);
     let prev_mtls = std::mem::take(&mut history.typed.mtls);
     let mut next_certs =

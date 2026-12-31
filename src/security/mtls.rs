@@ -1,4 +1,4 @@
-use super::{env_clamped, monotonic_ns};
+use super::monotonic_ns;
 use anyhow::{Result, ensure};
 use openssl::{
     asn1::Asn1Time,
@@ -22,12 +22,15 @@ pub const DEFAULT_MAX_CA_CERTS: usize = 256;
 const MAX_CA_CERTS_CEILING: usize = 4096;
 
 fn max_ca_certs() -> usize {
-    env_clamped(
-        "RGNIX_MTLS_MAX_CA_CERTS",
-        DEFAULT_MAX_CA_CERTS,
-        1,
-        MAX_CA_CERTS_CEILING,
-    )
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_MTLS_MAX_CA_CERTS",
+            DEFAULT_MAX_CA_CERTS,
+            1,
+            MAX_CA_CERTS_CEILING,
+        )
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

@@ -18,15 +18,48 @@ use std::{
 };
 
 pub const ENCRYPTED_HISTORY_FORMAT: &str = "rgnix-history-enc-v1";
+pub const HISTORY_JOURNAL_AAD_PURPOSE: &str = "rgnix-history-journal-v1";
+
+/// Stable encryption context supplied to [`HistoryCipher::encrypt_with_context`] and
+/// [`HistoryCipher::decrypt_with_context`] so KMS/HSM implementations can bind AAD to the
+/// history directory and purpose without breaking config-path migration.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct HistoryContext<'a> {
+    pub directory: &'a Path,
+    pub purpose: &'static str,
+}
+
+impl<'a> HistoryContext<'a> {
+    pub fn new(directory: &'a Path) -> Self {
+        Self {
+            directory,
+            purpose: HISTORY_JOURNAL_AAD_PURPOSE,
+        }
+    }
+}
 
 /// Plug-in cipher for encrypting and decrypting standalone `history.json` journals.
 ///
 /// The built-in implementation is [`HistoryKeyRing`] (`rgnix-history-enc-v1`).
 /// External callers (e.g., KMS/Vault/HSM envelope ciphers) can attach a custom
-/// cipher via [`HistoryOptions::cipher`].
+/// cipher via [`HistoryOptions::cipher`] or [`crate::ext::RuntimeExtensions::with_history_cipher`].
 pub trait HistoryCipher: Send + Sync {
     fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>>;
     fn decrypt(&self, encoded: &[u8]) -> Result<Vec<u8>>;
+
+    /// Context-aware encryption hook allowing AAD binding to [`HistoryContext`].
+    /// Defaults to [`HistoryCipher::encrypt`].
+    fn encrypt_with_context(&self, plaintext: &[u8], _ctx: &HistoryContext<'_>) -> Result<Vec<u8>> {
+        self.encrypt(plaintext)
+    }
+
+    /// Context-aware decryption hook allowing AAD verification against [`HistoryContext`].
+    /// Defaults to [`HistoryCipher::decrypt`].
+    fn decrypt_with_context(&self, encoded: &[u8], _ctx: &HistoryContext<'_>) -> Result<Vec<u8>> {
+        self.decrypt(encoded)
+    }
+
     fn is_encrypted(&self, encoded: &[u8]) -> bool {
         looks_like_encrypted_envelope(encoded)
     }
@@ -44,6 +77,18 @@ fn looks_like_encrypted_envelope(encoded: &[u8]) -> bool {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|f| f.contains("-history-"))
                 && obj.get("ciphertext").is_some()
+        })
+}
+
+fn looks_like_plaintext_journal(encoded: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(encoded)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|obj| {
+            obj.get("source").is_some_and(serde_json::Value::is_string)
+                && obj
+                    .get("revisions")
+                    .is_some_and(serde_json::Value::is_array)
         })
 }
 
@@ -269,17 +314,24 @@ fn read(directory: &Path, cipher: Option<&dyn HistoryCipher>) -> Result<Option<J
     }
     let read_cap = max_history_bytes().saturating_mul(3) / 2;
     let bytes = crate::controls::read_bounded(&path, read_cap.max(96 * 1024 * 1024))?;
+    let ctx = HistoryContext::new(directory);
     let plaintext = if let Some(cipher) = cipher {
         if cipher.is_encrypted(&bytes) || looks_like_encrypted_envelope(&bytes) {
-            cipher.decrypt(&bytes)?
-        } else {
+            cipher.decrypt_with_context(&bytes, &ctx)?
+        } else if looks_like_plaintext_journal(&bytes) {
             bail!(
-                "history.json is unencrypted plaintext; refusing to bypass --history-key-file AEAD verification"
+                "history.json is unencrypted plaintext; refusing to bypass --history-key-file / HistoryCipher AEAD verification"
             );
+        } else {
+            cipher.decrypt_with_context(&bytes, &ctx)?
         }
     } else if looks_like_encrypted_envelope(&bytes) {
         bail!(
             "history.json is encrypted; provide --history-key-file or a configured history cipher to open it"
+        );
+    } else if !looks_like_plaintext_journal(&bytes) {
+        bail!(
+            "history.json is not a readable plaintext journal (it may be encrypted with a custom HistoryCipher; provide --history-key-file or a configured history cipher)"
         );
     } else {
         bytes
@@ -292,10 +344,15 @@ fn read(directory: &Path, cipher: Option<&dyn HistoryCipher>) -> Result<Option<J
     );
     Ok(Some(journal))
 }
-fn encode_journal(journal: &Journal, cipher: Option<&dyn HistoryCipher>) -> Result<Vec<u8>> {
+fn encode_journal(
+    directory: &Path,
+    journal: &Journal,
+    cipher: Option<&dyn HistoryCipher>,
+) -> Result<Vec<u8>> {
     let raw = serde_json::to_vec(journal)?;
+    let ctx = HistoryContext::new(directory);
     match cipher {
-        Some(c) => c.encrypt(&raw),
+        Some(c) => c.encrypt_with_context(&raw, &ctx),
         None => Ok(raw),
     }
 }
@@ -321,7 +378,12 @@ pub fn rewrap_journal(
     acquire_lock(&lock)?;
     let journal =
         read(directory, from)?.context("history directory does not contain history.json")?;
-    let encoded = encode_journal(&journal, to)?;
+    let encoded = encode_journal(directory, &journal, to)?;
+    let max_bytes = max_history_bytes();
+    ensure!(
+        encoded.len() <= max_bytes,
+        "rewrapped history journal exceeds {max_bytes} bytes"
+    );
     crate::controls::write_atomic(&directory.join("history.json"), &encoded, Some(0o600), true)?;
     let versions: Vec<u64> = journal.revisions.iter().map(|r| r.version).collect();
     Ok(serde_json::json!({
@@ -445,10 +507,19 @@ pub fn migrate_with_key(
     previous: Option<&Path>,
     key_file: Option<&Path>,
 ) -> Result<serde_json::Value> {
-    let logical = std::path::absolute(source)?;
-    let previous = previous.map(std::path::absolute).transpose()?;
     let keyring = key_file.map(HistoryKeyRing::load).transpose()?;
     let cipher_ref = keyring.as_ref().map(|kr| kr as &dyn HistoryCipher);
+    migrate_with_cipher(directory, source, previous, cipher_ref)
+}
+
+pub fn migrate_with_cipher(
+    directory: &Path,
+    source: &Path,
+    previous: Option<&Path>,
+    cipher: Option<&dyn HistoryCipher>,
+) -> Result<serde_json::Value> {
+    let logical = std::path::absolute(source)?;
+    let previous = previous.map(std::path::absolute).transpose()?;
     std::fs::metadata(&logical)
         .with_context(|| format!("configuration file not found: {}", logical.display()))?;
     ensure!(
@@ -464,7 +535,7 @@ pub fn migrate_with_key(
         .open(directory.join("lock"))?;
     acquire_lock(&lock)?;
     let mut journal =
-        read(directory, cipher_ref)?.context("history directory does not contain history.json")?;
+        read(directory, cipher)?.context("history directory does not contain history.json")?;
     ensure!(
         matches_source(&journal.source, &logical, previous.as_deref()),
         "{}",
@@ -474,7 +545,12 @@ pub fn migrate_with_key(
     let migrated = previous_source != logical;
     if migrated {
         journal.source = logical.clone();
-        let encoded = encode_journal(&journal, cipher_ref)?;
+        let encoded = encode_journal(directory, &journal, cipher)?;
+        let max_bytes = max_history_bytes();
+        ensure!(
+            encoded.len() <= max_bytes,
+            "migrated history journal exceeds {max_bytes} bytes"
+        );
         crate::controls::write_atomic(
             &directory.join("history.json"),
             &encoded,
@@ -490,7 +566,7 @@ pub fn migrate_with_key(
         "previous_source": previous_source,
         "source": logical,
         "migrated": migrated,
-        "encrypted": keyring.is_some(),
+        "encrypted": cipher.is_some(),
         "versions": versions,
     }))
 }
@@ -518,12 +594,20 @@ fn verify_existing_dir_chmod(
 /// revision in a standalone `--history-dir` journal, converting them to live disk path references
 /// while preserving configuration revision history for rollback.
 pub fn purge_secrets(directory: &Path, key_file: Option<&Path>) -> Result<serde_json::Value> {
+    let keyring = key_file.map(HistoryKeyRing::load).transpose()?;
+    let cipher_ref = keyring.as_ref().map(|kr| kr as &dyn HistoryCipher);
+    purge_secrets_with_cipher(directory, cipher_ref)
+}
+
+/// Like [`purge_secrets`], but accepts an arbitrary [`HistoryCipher`] (e.g., KMS/Vault envelope).
+pub fn purge_secrets_with_cipher(
+    directory: &Path,
+    cipher: Option<&dyn HistoryCipher>,
+) -> Result<serde_json::Value> {
     ensure!(
         directory.join("history.json").exists(),
         "history directory does not contain history.json"
     );
-    let keyring = key_file.map(HistoryKeyRing::load).transpose()?;
-    let cipher_ref = keyring.as_ref().map(|kr| kr as &dyn HistoryCipher);
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -533,7 +617,7 @@ pub fn purge_secrets(directory: &Path, key_file: Option<&Path>) -> Result<serde_
         .open(directory.join("lock"))?;
     acquire_lock(&lock)?;
     let mut journal =
-        read(directory, cipher_ref)?.context("history directory does not contain history.json")?;
+        read(directory, cipher)?.context("history directory does not contain history.json")?;
     let mut purged_assets = 0usize;
     let mut affected_revisions = 0usize;
     for rev in &mut journal.revisions {
@@ -545,12 +629,17 @@ pub fn purge_secrets(directory: &Path, key_file: Option<&Path>) -> Result<serde_
             rev.bundle = Arc::new(cloned);
         }
     }
-    let encoded = encode_journal(&journal, cipher_ref)?;
+    let encoded = encode_journal(directory, &journal, cipher)?;
+    let max_bytes = max_history_bytes();
+    ensure!(
+        encoded.len() <= max_bytes,
+        "purged history journal exceeds {max_bytes} bytes"
+    );
     crate::controls::write_atomic(&directory.join("history.json"), &encoded, Some(0o600), true)?;
     Ok(serde_json::json!({
         "kind": "history-purge-secrets",
         "history_dir": directory,
-        "encrypted": keyring.is_some(),
+        "encrypted": cipher.is_some(),
         "revisions_checked": journal.revisions.len(),
         "revisions_modified": affected_revisions,
         "purged_secret_assets": purged_assets,
@@ -613,7 +702,7 @@ impl History {
         if had_existing && journal.source != source {
             // Migrate legacy canonicalized paths to the stable logical symlink path.
             journal.source = source.into();
-            let encoded = encode_journal(&journal, cipher.as_deref())?;
+            let encoded = encode_journal(directory, &journal, cipher.as_deref())?;
             crate::controls::write_atomic(
                 &directory.join("history.json"),
                 &encoded,
@@ -694,10 +783,10 @@ impl History {
             source: self.journal.source.clone(),
             revisions,
         };
-        let mut encoded = encode_journal(&journal, self.cipher.as_deref())?;
+        let mut encoded = encode_journal(&self.directory, &journal, self.cipher.as_deref())?;
         while encoded.len() > max_bytes && journal.revisions.len() > 1 {
             journal.revisions.remove(0);
-            encoded = encode_journal(&journal, self.cipher.as_deref())?;
+            encoded = encode_journal(&self.directory, &journal, self.cipher.as_deref())?;
         }
         ensure!(
             encoded.len() <= max_bytes,
@@ -1186,6 +1275,174 @@ mod tests {
         assert!(
             format!("{err:#}").contains("unencrypted"),
             "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_binary_history_cipher_supports_aad_rewrap_migrate_and_purge() -> Result<()> {
+        /// Opaque binary cipher (non-JSON, does not contain "-history-") that binds AAD to
+        /// `ctx.directory` and `ctx.purpose` using AES-256-GCM.
+        struct BinaryKmsCipher {
+            key: [u8; 32],
+            magic: [u8; 4],
+            extra_padding: usize,
+        }
+        impl BinaryKmsCipher {
+            fn aad(ctx: &HistoryContext<'_>) -> Vec<u8> {
+                format!("{}::{}", ctx.purpose, ctx.directory.display()).into_bytes()
+            }
+        }
+        impl HistoryCipher for BinaryKmsCipher {
+            fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+                self.encrypt_with_context(plaintext, &HistoryContext::new(Path::new("")))
+            }
+            fn decrypt(&self, encoded: &[u8]) -> Result<Vec<u8>> {
+                self.decrypt_with_context(encoded, &HistoryContext::new(Path::new("")))
+            }
+            fn encrypt_with_context(
+                &self,
+                plaintext: &[u8],
+                ctx: &HistoryContext<'_>,
+            ) -> Result<Vec<u8>> {
+                let nonce: [u8; 12] = rand::random();
+                let mut tag = [0u8; 16];
+                let ct = encrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &self.key,
+                    Some(&nonce),
+                    &Self::aad(ctx),
+                    plaintext,
+                    &mut tag,
+                )?;
+                let mut out = Vec::with_capacity(4 + 12 + 16 + ct.len() + self.extra_padding);
+                out.extend_from_slice(&self.magic);
+                out.extend_from_slice(&nonce);
+                out.extend_from_slice(&tag);
+                out.extend_from_slice(&ct);
+                out.resize(out.len() + self.extra_padding, 0);
+                Ok(out)
+            }
+            fn decrypt_with_context(
+                &self,
+                encoded: &[u8],
+                ctx: &HistoryContext<'_>,
+            ) -> Result<Vec<u8>> {
+                ensure!(
+                    encoded.len() >= 32 + self.extra_padding && encoded[..4] == self.magic,
+                    "unexpected binary cipher magic"
+                );
+                let nonce = &encoded[4..16];
+                let tag = &encoded[16..32];
+                let ct = &encoded[32..encoded.len() - self.extra_padding];
+                decrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &self.key,
+                    Some(nonce),
+                    &Self::aad(ctx),
+                    ct,
+                    tag,
+                )
+                .context("binary KMS AAD/AEAD verification failed")
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let compiler = Compiler::new()?;
+        let (cert, key, _) =
+            crate::certificates::test_self_signed("kms.test", &["kms.test"], &[], 1);
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        std::fs::write(&cert_path, cert.to_pem()?)?;
+        std::fs::write(&key_path, key.private_key_to_pem_pkcs8()?)?;
+
+        let conf1 = dir.path().join("v1.conf");
+        let conf2 = dir.path().join("v2.conf");
+        for (p, body) in [(&conf1, "k1"), (&conf2, "k2")] {
+            std::fs::write(
+                p,
+                format!(
+                    "http {{ server {{ listen 127.0.0.1:18490 ssl; server_name kms.test; \
+                     ssl_certificate {}; ssl_certificate_key {}; \
+                     location / {{ return 200 \"{body}\"; }} }} }}\n",
+                    cert_path.display(),
+                    key_path.display()
+                ),
+            )?;
+        }
+
+        let hist_dir = dir.path().join("hist-bin");
+        let cipher_a = Arc::new(BinaryKmsCipher {
+            key: [0xAA; 32],
+            magic: *b"KMS1",
+            extra_padding: 0,
+        });
+        let cipher_b = Arc::new(BinaryKmsCipher {
+            key: [0xBB; 32],
+            magic: *b"KMS2",
+            extra_padding: 0,
+        });
+
+        let opts_a = HistoryOptions {
+            cipher: Some(cipher_a.clone()),
+            ..Default::default()
+        };
+        let snap1 = initial_with_options(&conf1, Some(&hist_dir), &opts_a, &compiler)?;
+        let mut h = History::open_with_options(&hist_dir, &conf1, &opts_a)?;
+        h.record(&snap1)?;
+        drop(h);
+
+        // Raw file is binary (starts with KMS1), NOT JSON.
+        let raw = std::fs::read(hist_dir.join("history.json"))?;
+        assert_eq!(&raw[..4], b"KMS1");
+
+        // Opening without cipher fails closed with clear custom-cipher guidance.
+        let no_cipher_err = History::open(&hist_dir, &conf1).err().expect("must fail");
+        assert!(format!("{no_cipher_err:#}").contains("HistoryCipher"));
+
+        // Copying encrypted history.json into a different directory fails AAD verification.
+        let stolen_dir = dir.path().join("hist-stolen");
+        std::fs::create_dir_all(&stolen_dir)?;
+        std::fs::write(stolen_dir.join("history.json"), &raw)?;
+        assert!(History::open_with_options(&stolen_dir, &conf1, &opts_a).is_err());
+
+        // Rewrap from cipher_a -> cipher_b under flock.
+        let rewrap = rewrap_journal(&hist_dir, Some(cipher_a.as_ref()), Some(cipher_b.as_ref()))?;
+        assert_eq!(rewrap["encrypted"], true);
+        assert_eq!(rewrap["versions"], serde_json::json!([1]));
+        let raw_b = std::fs::read(hist_dir.join("history.json"))?;
+        assert_eq!(&raw_b[..4], b"KMS2");
+
+        // migrate_with_cipher and purge_secrets_with_cipher work end-to-end with cipher_b.
+        let mig = migrate_with_cipher(&hist_dir, &conf2, Some(&conf1), Some(cipher_b.as_ref()))?;
+        assert_eq!(mig["migrated"], true);
+        assert_eq!(mig["encrypted"], true);
+
+        let purged = purge_secrets_with_cipher(&hist_dir, Some(cipher_b.as_ref()))?;
+        assert_eq!(purged["encrypted"], true);
+        assert!(purged["purged_secret_assets"].as_u64().unwrap_or(0) >= 2);
+
+        let opts_b = HistoryOptions {
+            cipher: Some(cipher_b.clone()),
+            ..Default::default()
+        };
+        let loaded = initial_with_options(&conf2, Some(&hist_dir), &opts_b, &compiler)?;
+        assert_eq!(loaded.version, 1);
+
+        // Oversized rewrapped envelope exceeding max_history_bytes() must be rejected before write.
+        let giant_cipher = BinaryKmsCipher {
+            key: [0xCC; 32],
+            magic: *b"KMS3",
+            extra_padding: max_history_bytes() + 1024,
+        };
+        assert!(
+            rewrap_journal(&hist_dir, Some(cipher_b.as_ref()), Some(&giant_cipher)).is_err(),
+            "oversized rewrap must fail closed"
+        );
+        // Existing journal remains intact and readable with cipher_b.
+        assert_eq!(
+            History::open_with_options(&hist_dir, &conf2, &opts_b)?.versions(),
+            vec![1]
         );
         Ok(())
     }
