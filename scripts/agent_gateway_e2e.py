@@ -932,8 +932,11 @@ end
             "rgnix_defense_wait",
             "rgnix_defense_taint_list",
             "rgnix_defense_events",
+            "rgnix_defense_scaffold",
+            "rgnix_defense_audit_coverage",
+            "rgnix_defense_export_intel",
         ]
-        check("mcp_tools_list_readonly_8", tool_names == expected_ro_tools, f"got {tool_names}")
+        check("mcp_tools_list_readonly_11", tool_names == expected_ro_tools, f"got {tool_names}")
 
         # Verify malformed JSON resilience (returns -32700 and stays alive).
         bad_res = mcp.send_raw("{not valid json")
