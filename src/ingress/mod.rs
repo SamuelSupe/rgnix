@@ -443,17 +443,12 @@ pub async fn run(
         shutdown.clone(),
     ));
     let (accepted_tx, accepted_rx) = watch::channel(BTreeMap::new());
-    let persist_options = options.clone();
-    let checkpoint_client = client.clone();
-    tokio::spawn(k8s::run_checkpoint_sync(
-        "Ingress",
+    tokio::spawn(checkpoint::run(
+        client.clone(),
+        options.clone(),
         accepted_rx,
         shared.clone(),
         shutdown.clone(),
-        move |accepted| {
-            let (client, options) = (checkpoint_client.clone(), persist_options.clone());
-            Box::pin(async move { checkpoint::persist(client, &options, &accepted).await })
-        },
     ));
     let mut bootstrapped = false;
     let mut checkpoint_state_sent = false;

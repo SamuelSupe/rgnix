@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{
     ingress::k8s::{
-        checkpoint_binary_data_matches, decode_checkpoint_from_configmap,
-        decode_checkpoint_from_dynamic, delete_configmap_guarded, encode_accepted_binary_data,
-        short_digest, sync_checkpoint_configmaps, upsert_checkpoint_configmap,
+        CheckpointConfigMapOps, CheckpointScope, checkpoint_binary_data_matches,
+        decode_checkpoint_from_configmap, decode_checkpoint_from_dynamic, delete_configmap_guarded,
+        encode_accepted_binary_data, run_checkpoint_configmap_sync, short_digest,
+        upsert_checkpoint_configmap,
     },
     runtime::Shared,
 };
@@ -289,29 +290,6 @@ async fn prune(
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     delete_configmap_guarded(&api, &map.name_any(), &map).await
 }
-async fn persist(
-    client: &Client,
-    options: &Options,
-    versions: &SharedVersions,
-    desired: &Desired,
-) -> Result<()> {
-    let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
-    let label = scope(options);
-    sync_checkpoint_configmaps(
-        &api,
-        &crate::ingress::k8s::CheckpointScope {
-            kind_label: "Gateway",
-            label_key: LABEL,
-            label_value: &label,
-            name_prefix: "rgnix-gw-",
-        },
-        desired,
-        |accepted| name(options, &accepted.uid),
-        |accepted, previous| write(client, options, versions, accepted, previous),
-        |map| prune(client, options, versions, map),
-    )
-    .await
-}
 pub(super) async fn run(
     client: Client,
     options: Options,
@@ -320,10 +298,42 @@ pub(super) async fn run(
     shared: Arc<Shared>,
     shutdown: crate::runtime::ShutdownWatch,
 ) {
-    crate::ingress::k8s::run_checkpoint_sync("Gateway", desired, shared, shutdown, move |d| {
-        let (client, options, versions) = (client.clone(), options.clone(), versions.clone());
-        Box::pin(async move { persist(&client, &options, &versions, &d).await })
-    })
+    let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
+    let label = scope(&options);
+    let key_options = options.clone();
+    let write_client = client.clone();
+    let write_options = options.clone();
+    let write_versions = versions.clone();
+    let prune_client = client;
+    let prune_options = options;
+    let prune_versions = versions;
+    run_checkpoint_configmap_sync(
+        api,
+        CheckpointScope {
+            kind_label: "Gateway",
+            label_key: LABEL,
+            label_value: label,
+            name_prefix: "rgnix-gw-",
+        },
+        desired,
+        shared,
+        shutdown,
+        CheckpointConfigMapOps {
+            key_for: move |accepted: &Arc<Accepted>| name(&key_options, &accepted.uid),
+            write_one: move |accepted: Arc<Accepted>, previous: Option<ConfigMap>| {
+                let client = write_client.clone();
+                let options = write_options.clone();
+                let versions = write_versions.clone();
+                async move { write(&client, &options, &versions, &accepted, previous).await }
+            },
+            prune_one: move |map: ConfigMap| {
+                let client = prune_client.clone();
+                let options = prune_options.clone();
+                let versions = prune_versions.clone();
+                async move { prune(&client, &options, &versions, map).await }
+            },
+        },
+    )
     .await;
 }
 

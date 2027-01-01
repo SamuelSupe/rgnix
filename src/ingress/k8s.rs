@@ -3,7 +3,6 @@
 
 use crate::{model::RuntimeSnapshot, runtime::Shared, telemetry::Telemetry};
 use anyhow::{Context, Result, ensure};
-use futures::{StreamExt, stream};
 use k8s_openapi::{
     ByteString,
     api::{
@@ -20,8 +19,8 @@ use kube::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -255,95 +254,361 @@ pub(crate) fn decode_checkpoint_from_dynamic<T: serde::de::DeserializeOwned>(
     )
 }
 
-pub(crate) struct CheckpointScope<'a> {
+#[derive(Clone)]
+pub(crate) struct CheckpointScope {
     pub kind_label: &'static str,
-    pub label_key: &'a str,
-    pub label_value: &'a str,
-    pub name_prefix: &'a str,
+    pub label_key: &'static str,
+    pub label_value: String,
+    pub name_prefix: &'static str,
 }
 
-pub(crate) async fn sync_checkpoint_configmaps<'a, A: 'a, KFn, WFn, WFut, PFn, PFut>(
-    api: &Api<ConfigMap>,
-    scope: &CheckpointScope<'_>,
-    desired: &'a BTreeMap<String, A>,
+pub(crate) struct CheckpointConfigMapOps<KFn, WFn, PFn> {
+    pub key_for: KFn,
+    pub write_one: WFn,
+    pub prune_one: PFn,
+}
+
+struct KeyedSyncTiming {
+    kind_label: &'static str,
+    concurrency: usize,
+    op_timeout: Duration,
+    period: Duration,
+}
+
+struct KeyedSyncOps<LFn, KFn, WFn, PFn> {
+    list_existing: LFn,
     key_for: KFn,
     write_one: WFn,
     prune_one: PFn,
-) -> Result<()>
+}
+
+enum InFlightOp<A> {
+    Write(A),
+    Prune,
+}
+
+struct KeyedSyncState<A, E> {
+    in_flight: HashMap<String, InFlightOp<A>>,
+    stale_after_flight: HashSet<String>,
+    pending_writes: BTreeMap<String, (A, Option<E>)>,
+    pending_prunes: BTreeMap<String, E>,
+    failed_keys: HashSet<String>,
+    list_healthy: bool,
+    tasks: tokio::task::JoinSet<(String, &'static str, Result<()>)>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl<A, E> KeyedSyncState<A, E>
 where
-    KFn: Fn(&A) -> String,
-    WFn: Fn(&'a A, Option<ConfigMap>) -> WFut,
-    WFut: std::future::Future<Output = Result<()>>,
-    PFn: Fn(ConfigMap) -> PFut,
-    PFut: std::future::Future<Output = Result<()>>,
+    A: Clone + PartialEq + Send + 'static,
+    E: Send + 'static,
 {
-    let CheckpointScope {
-        kind_label,
-        label_key,
-        label_value,
-        name_prefix,
-    } = *scope;
-    let timeout = k8s_api_timeout();
-    let concurrency = status_concurrency();
-    let existing = tokio::time::timeout(
-        timeout,
-        api.list(&ListParams::default().labels(&format!("{label_key}={label_value}"))),
-    )
-    .await
-    .with_context(|| format!("listing {kind_label} checkpoints timed out"))??;
-    let mut stale: BTreeMap<_, _> = existing
-        .into_iter()
-        .filter(|map| {
-            map.labels().get(label_key).map(String::as_str) == Some(label_value)
-                && map.name_any().starts_with(name_prefix)
-        })
-        .map(|map| (map.name_any(), map))
-        .collect();
-    let writes: Vec<_> = desired
-        .values()
-        .map(|accepted| {
-            let key = key_for(accepted);
-            let previous = stale.remove(&key);
-            let fut = write_one(accepted, previous);
-            async move {
-                let res = tokio::time::timeout(timeout, fut)
-                    .await
-                    .context("checkpoint write timed out")
-                    .and_then(|r| r);
-                (key, res)
+    fn new(concurrency: usize) -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            stale_after_flight: HashSet::new(),
+            pending_writes: BTreeMap::new(),
+            pending_prunes: BTreeMap::new(),
+            failed_keys: HashSet::new(),
+            list_healthy: true,
+            tasks: tokio::task::JoinSet::new(),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(concurrency.max(1))),
+        }
+    }
+
+    fn update_health(&self, shared: &Shared) {
+        shared
+            .telemetry
+            .checkpoint_healthy
+            .set(i64::from(self.list_healthy && self.failed_keys.is_empty()));
+    }
+
+    fn reconcile_snapshot<KFn>(
+        &mut self,
+        current: BTreeMap<String, A>,
+        mut existing: BTreeMap<String, E>,
+        key_for: &KFn,
+        shared: &Shared,
+    ) where
+        KFn: Fn(&A) -> String,
+    {
+        self.list_healthy = true;
+        self.pending_writes.clear();
+        self.pending_prunes.clear();
+        let mut desired_keys = HashSet::with_capacity(current.len());
+        for accepted in current.into_values() {
+            let key = key_for(&accepted);
+            desired_keys.insert(key.clone());
+            let previous = existing.remove(&key);
+            match self.in_flight.get(&key) {
+                Some(InFlightOp::Write(active)) if *active == accepted => {}
+                Some(_) => {
+                    self.stale_after_flight.insert(key);
+                }
+                None => {
+                    self.pending_writes.insert(key, (accepted, previous));
+                }
             }
-        })
-        .collect();
-    let mut failures = 0usize;
-    let mut writes = stream::iter(writes).buffer_unordered(concurrency);
-    while let Some((key, result)) = writes.next().await {
-        if let Err(error) = result {
-            failures += 1;
-            log::warn!("{kind_label} checkpoint write {key}: {error:#}");
+        }
+        for (key, map) in existing {
+            match self.in_flight.get(&key) {
+                Some(InFlightOp::Prune) => {}
+                Some(_) => {
+                    self.stale_after_flight.insert(key);
+                }
+                None => {
+                    self.pending_prunes.insert(key, map);
+                }
+            }
+        }
+        for (key, op) in &self.in_flight {
+            if matches!(op, InFlightOp::Write(_)) && !desired_keys.contains(key) {
+                self.stale_after_flight.insert(key.clone());
+            }
+        }
+        self.failed_keys.retain(|key| {
+            desired_keys.contains(key)
+                || self.pending_writes.contains_key(key)
+                || self.pending_prunes.contains_key(key)
+                || self.in_flight.contains_key(key)
+        });
+        self.update_health(shared);
+    }
+
+    fn drain_pending<WFn, WFut, PFn, PFut>(
+        &mut self,
+        op_timeout: Duration,
+        write_one: &WFn,
+        prune_one: &PFn,
+    ) where
+        WFn: Fn(A, Option<E>) -> WFut,
+        WFut: std::future::Future<Output = Result<()>> + Send + 'static,
+        PFn: Fn(E) -> PFut,
+        PFut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        loop {
+            if self.pending_writes.is_empty() && self.pending_prunes.is_empty() {
+                break;
+            }
+            let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+                break;
+            };
+            // Prioritize writes before prunes, and healthy/new keys before previously failed keys
+            // so stalled or persistently failing tenants cannot starve healthy publications.
+            if let Some(key) = self
+                .pending_writes
+                .keys()
+                .find(|k| !self.failed_keys.contains(*k))
+                .or_else(|| self.pending_writes.keys().next())
+                .cloned()
+            {
+                let (accepted, previous) = self.pending_writes.remove(&key).unwrap();
+                if self.in_flight.contains_key(&key) {
+                    drop(permit);
+                    continue;
+                }
+                self.in_flight
+                    .insert(key.clone(), InFlightOp::Write(accepted.clone()));
+                let fut = write_one(accepted, previous);
+                self.tasks.spawn(async move {
+                    let _permit = permit;
+                    let res = tokio::time::timeout(op_timeout, fut)
+                        .await
+                        .context("checkpoint write timed out")
+                        .and_then(|r| r);
+                    (key, "write", res)
+                });
+            } else if let Some(key) = self
+                .pending_prunes
+                .keys()
+                .find(|k| !self.failed_keys.contains(*k))
+                .or_else(|| self.pending_prunes.keys().next())
+                .cloned()
+            {
+                let map = self.pending_prunes.remove(&key).unwrap();
+                if self.in_flight.contains_key(&key) {
+                    drop(permit);
+                    continue;
+                }
+                self.in_flight.insert(key.clone(), InFlightOp::Prune);
+                let fut = prune_one(map);
+                self.tasks.spawn(async move {
+                    let _permit = permit;
+                    let res = tokio::time::timeout(op_timeout, fut)
+                        .await
+                        .context("checkpoint cleanup timed out")
+                        .and_then(|r| r);
+                    (key, "cleanup", res)
+                });
+            }
         }
     }
-    let mut deletes = stream::iter(stale.into_iter().map(|(key, map)| {
-        let fut = prune_one(map);
-        async move {
-            let res = tokio::time::timeout(timeout, fut)
-                .await
-                .context("checkpoint cleanup timed out")
-                .and_then(|r| r);
-            (key, res)
+}
+
+pub(crate) async fn run_checkpoint_configmap_sync<A, KFn, WFn, WFut, PFn, PFut>(
+    api: Api<ConfigMap>,
+    scope: CheckpointScope,
+    desired: tokio::sync::watch::Receiver<BTreeMap<String, A>>,
+    shared: Arc<Shared>,
+    shutdown: crate::runtime::ShutdownWatch,
+    ops: CheckpointConfigMapOps<KFn, WFn, PFn>,
+) where
+    A: Clone + PartialEq + Send + 'static,
+    KFn: Fn(&A) -> String,
+    WFn: Fn(A, Option<ConfigMap>) -> WFut,
+    WFut: std::future::Future<Output = Result<()>> + Send + 'static,
+    PFn: Fn(ConfigMap) -> PFut,
+    PFut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let timing = KeyedSyncTiming {
+        kind_label: scope.kind_label,
+        concurrency: status_concurrency(),
+        op_timeout: k8s_api_timeout(),
+        period: checkpoint_sync_period(),
+    };
+    let label_selector = format!("{}={}", scope.label_key, scope.label_value);
+    run_keyed_checkpoint_sync(
+        timing,
+        desired,
+        shared,
+        shutdown,
+        KeyedSyncOps {
+            list_existing: move || {
+                let api = api.clone();
+                let label_selector = label_selector.clone();
+                let label_key = scope.label_key;
+                let label_value = scope.label_value.clone();
+                let name_prefix = scope.name_prefix;
+                async move {
+                    let existing = api
+                        .list(&ListParams::default().labels(&label_selector))
+                        .await?;
+                    Ok(existing
+                        .into_iter()
+                        .filter(|map| {
+                            map.labels().get(label_key).map(String::as_str)
+                                == Some(label_value.as_str())
+                                && map.name_any().starts_with(name_prefix)
+                        })
+                        .map(|map| (map.name_any(), map))
+                        .collect())
+                }
+            },
+            key_for: ops.key_for,
+            write_one: ops.write_one,
+            prune_one: ops.prune_one,
+        },
+    )
+    .await;
+}
+
+async fn run_keyed_checkpoint_sync<A, E, LFn, LFut, KFn, WFn, WFut, PFn, PFut>(
+    timing: KeyedSyncTiming,
+    mut desired: tokio::sync::watch::Receiver<BTreeMap<String, A>>,
+    shared: Arc<Shared>,
+    mut shutdown: crate::runtime::ShutdownWatch,
+    ops: KeyedSyncOps<LFn, KFn, WFn, PFn>,
+) where
+    A: Clone + PartialEq + Send + 'static,
+    E: Send + 'static,
+    LFn: Fn() -> LFut,
+    LFut: std::future::Future<Output = Result<BTreeMap<String, E>>> + Send,
+    KFn: Fn(&A) -> String,
+    WFn: Fn(A, Option<E>) -> WFut,
+    WFut: std::future::Future<Output = Result<()>> + Send + 'static,
+    PFn: Fn(E) -> PFut,
+    PFut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    // Wait for a complete initial reconciliation before persisting or pruning checkpoints
+    // so an empty startup watch value can never prune valid recovery ConfigMaps.
+    tokio::select! {
+        _ = shutdown.changed() => return,
+        r = desired.changed() => if r.is_err() { return; },
+    }
+    let mut tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + timing.period, timing.period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut state = KeyedSyncState::<A, E>::new(timing.concurrency);
+    let mut sync_pending = true;
+    loop {
+        if sync_pending {
+            sync_pending = false;
+            let current = desired.borrow_and_update().clone();
+            let listed = tokio::select! {
+                _ = shutdown.changed() => break,
+                r = tokio::time::timeout(timing.op_timeout, (ops.list_existing)()) => r,
+            };
+            match listed {
+                Ok(Ok(existing)) => {
+                    state.reconcile_snapshot(current, existing, &ops.key_for, &shared);
+                    state.drain_pending(timing.op_timeout, &ops.write_one, &ops.prune_one);
+                }
+                Ok(Err(error)) => {
+                    state.list_healthy = false;
+                    shared.telemetry.checkpoint_healthy.set(0);
+                    shared.telemetry.checkpoint_errors.inc();
+                    log::warn!("{} checkpoint: {error:#}", timing.kind_label);
+                }
+                Err(_) => {
+                    state.list_healthy = false;
+                    shared.telemetry.checkpoint_healthy.set(0);
+                    shared.telemetry.checkpoint_errors.inc();
+                    log::warn!(
+                        "{} checkpoint: listing {} checkpoints timed out",
+                        timing.kind_label,
+                        timing.kind_label
+                    );
+                }
+            }
+            if desired.has_changed().unwrap_or(false) {
+                sync_pending = true;
+                continue;
+            }
         }
-    }))
-    .buffer_unordered(concurrency);
-    while let Some((key, result)) = deletes.next().await {
-        if let Err(error) = result {
-            failures += 1;
-            log::warn!("{kind_label} checkpoint cleanup {key}: {error:#}");
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            Some(joined) = state.tasks.join_next(), if !state.tasks.is_empty() => {
+                match joined {
+                    Ok((key, op_label, result)) => {
+                        state.in_flight.remove(&key);
+                        match result {
+                            Ok(()) => {
+                                state.failed_keys.remove(&key);
+                            }
+                            Err(error) => {
+                                state.failed_keys.insert(key.clone());
+                                shared.telemetry.checkpoint_errors.inc();
+                                log::warn!(
+                                    "{} checkpoint {op_label} {key}: {error:#}",
+                                    timing.kind_label
+                                );
+                            }
+                        }
+                        state.update_health(&shared);
+                        if state.stale_after_flight.remove(&key) {
+                            sync_pending = true;
+                        }
+                        state.drain_pending(timing.op_timeout, &ops.write_one, &ops.prune_one);
+                    }
+                    Err(join_err) => {
+                        shared.telemetry.checkpoint_healthy.set(0);
+                        shared.telemetry.checkpoint_errors.inc();
+                        log::warn!("{} checkpoint worker failed: {join_err}", timing.kind_label);
+                    }
+                }
+            }
+            r = desired.changed() => {
+                if r.is_err() {
+                    break;
+                }
+                sync_pending = true;
+            }
+            _ = tick.tick() => {
+                sync_pending = true;
+            }
         }
     }
-    ensure!(
-        failures == 0,
-        "{failures} {kind_label} checkpoint operations failed"
-    );
-    Ok(())
+    state.tasks.abort_all();
 }
 
 pub(crate) fn checkpoint_binary_data_matches(
@@ -520,49 +785,6 @@ pub(crate) fn configmap_has_plugin_key(
         } else {
             map.data.as_ref().is_some_and(|d| d.contains_key(key))
         }
-}
-
-pub(crate) async fn run_checkpoint_sync<A, F>(
-    kind_label: &'static str,
-    mut desired: tokio::sync::watch::Receiver<BTreeMap<String, A>>,
-    shared: std::sync::Arc<Shared>,
-    mut shutdown: crate::runtime::ShutdownWatch,
-    sync_fn: F,
-) where
-    A: Clone,
-    F: Fn(
-        BTreeMap<String, A>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>,
-{
-    // Wait for a complete initial reconciliation before persisting or pruning checkpoints
-    // so an empty startup watch value can never prune valid recovery ConfigMaps.
-    tokio::select! {
-        _ = shutdown.changed() => return,
-        r = desired.changed() => if r.is_err() { return; },
-    }
-    let period = checkpoint_sync_period();
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        let current = desired.borrow_and_update().clone();
-        let result = tokio::select! {
-            _ = shutdown.changed() => break,
-            r = sync_fn(current) => r,
-        };
-        shared
-            .telemetry
-            .checkpoint_healthy
-            .set(i64::from(result.is_ok()));
-        if let Err(error) = result {
-            shared.telemetry.checkpoint_errors.inc();
-            log::warn!("{kind_label} checkpoint: {error:#}");
-        }
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            r = desired.changed() => if r.is_err() { break; },
-            _ = tick.tick() => {},
-        }
-    }
 }
 
 pub(crate) fn short_digest(value: &str) -> String {
@@ -742,28 +964,40 @@ pub(crate) fn preflight_result(
 mod tests {
     use super::*;
     use std::sync::{
-        Arc,
+        Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn checkpoint_sync_waits_for_initial_reconciliation_before_running() {
         let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
-        let (desired_tx, desired_rx) = tokio::sync::watch::channel(BTreeMap::<String, u8>::new());
+        let (desired_tx, desired_rx) =
+            tokio::sync::watch::channel(BTreeMap::<String, (String, u8)>::new());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_cb = calls.clone();
-        let task = tokio::spawn(run_checkpoint_sync(
-            "Test",
+        let task = tokio::spawn(run_keyed_checkpoint_sync(
+            KeyedSyncTiming {
+                kind_label: "Test",
+                concurrency: 4,
+                op_timeout: Duration::from_secs(5),
+                period: Duration::from_secs(60),
+            },
             desired_rx,
             shared,
             shutdown_rx,
-            move |_desired| {
-                let calls_cb = calls_cb.clone();
-                Box::pin(async move {
-                    calls_cb.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
+            KeyedSyncOps {
+                list_existing: move || {
+                    let calls_cb = calls_cb.clone();
+                    async move {
+                        calls_cb.fetch_add(1, Ordering::SeqCst);
+                        Ok(BTreeMap::<String, u8>::new())
+                    }
+                },
+                key_for: |(key, _): &(String, u8)| key.clone(),
+                write_one: |_accepted: (String, u8), _prev: Option<u8>| async { Ok(()) },
+                prune_one: |_prev: u8| async { Ok(()) },
             },
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -775,6 +1009,300 @@ mod tests {
         desired_tx.send(BTreeMap::new()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_tenant_checkpoint_does_not_block_later_tenant_publication_or_cleanup() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
+        let (desired_tx, desired_rx) =
+            tokio::sync::watch::channel(BTreeMap::<String, (String, u8)>::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let store = Arc::new(Mutex::new(BTreeMap::<String, u8>::new()));
+        let bad_started = Arc::new(Notify::new());
+        let healthy_written = Arc::new(Notify::new());
+        let healthy_pruned = Arc::new(Notify::new());
+
+        let store_list = store.clone();
+        let store_write = store.clone();
+        let store_prune = store.clone();
+        let bad_started_cb = bad_started.clone();
+        let healthy_written_cb = healthy_written.clone();
+        let healthy_pruned_cb = healthy_pruned.clone();
+        let task = tokio::spawn(run_keyed_checkpoint_sync(
+            KeyedSyncTiming {
+                kind_label: "Test",
+                concurrency: 4,
+                op_timeout: Duration::from_secs(5),
+                period: Duration::from_secs(60),
+            },
+            desired_rx,
+            shared,
+            shutdown_rx,
+            KeyedSyncOps {
+                list_existing: move || {
+                    let store_list = store_list.clone();
+                    async move { Ok(store_list.lock().unwrap().clone()) }
+                },
+                key_for: |(key, _): &(String, u8)| key.clone(),
+                write_one: move |(key, ver): (String, u8), prev: Option<u8>| {
+                    let store_write = store_write.clone();
+                    let bad_started_cb = bad_started_cb.clone();
+                    let healthy_written_cb = healthy_written_cb.clone();
+                    async move {
+                        if prev == Some(ver) {
+                            return Ok(());
+                        }
+                        if key == "bad" {
+                            bad_started_cb.notify_one();
+                            // Stall longer than op_timeout (5s) to reproduce cross-batch HoL blocking.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        store_write.lock().unwrap().insert(key.clone(), ver);
+                        if key == "healthy" {
+                            healthy_written_cb.notify_one();
+                        }
+                        Ok(())
+                    }
+                },
+                prune_one: move |ver: u8| {
+                    let store_prune = store_prune.clone();
+                    let healthy_pruned_cb = healthy_pruned_cb.clone();
+                    async move {
+                        store_prune.lock().unwrap().retain(|_, v| *v != ver);
+                        if ver == 2 {
+                            healthy_pruned_cb.notify_one();
+                        }
+                        Ok(())
+                    }
+                },
+            },
+        ));
+
+        // Batch 1: publish only the stalling tenant so its write is already in flight.
+        desired_tx
+            .send(BTreeMap::from([("bad".into(), ("bad".into(), 1u8))]))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), bad_started.notified())
+            .await
+            .expect("stalling tenant write should start promptly");
+
+        // Batch 2 (simulating next 100ms debounce): add healthy tenant while bad is hung.
+        desired_tx
+            .send(BTreeMap::from([
+                ("bad".into(), ("bad".into(), 1u8)),
+                ("healthy".into(), ("healthy".into(), 2u8)),
+            ]))
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), healthy_written.notified())
+            .await
+            .expect("healthy tenant must persist immediately without waiting for bad's 5s timeout");
+        assert_eq!(store.lock().unwrap().get("healthy"), Some(&2));
+
+        // Batch 3: delete both while bad is still hung; healthy checkpoint must prune immediately.
+        desired_tx.send(BTreeMap::new()).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), healthy_pruned.notified())
+            .await
+            .expect("healthy tenant checkpoint must prune without waiting for bad's 5s timeout");
+        assert!(!store.lock().unwrap().contains_key("healthy"));
+
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inflight_update_and_delete_resync_immediately_after_completion() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
+        let (desired_tx, desired_rx) =
+            tokio::sync::watch::channel(BTreeMap::<String, (String, u8)>::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let store = Arc::new(Mutex::new(BTreeMap::<String, u8>::new()));
+        let v1_started = Arc::new(Notify::new());
+        let v1_release = Arc::new(Notify::new());
+        let v2_started = Arc::new(Notify::new());
+        let v2_release = Arc::new(Notify::new());
+        let pruned = Arc::new(Notify::new());
+
+        let store_list = store.clone();
+        let store_write = store.clone();
+        let store_prune = store.clone();
+        let v1_started_cb = v1_started.clone();
+        let v1_release_cb = v1_release.clone();
+        let v2_started_cb = v2_started.clone();
+        let v2_release_cb = v2_release.clone();
+        let pruned_cb = pruned.clone();
+        let task = tokio::spawn(run_keyed_checkpoint_sync(
+            KeyedSyncTiming {
+                kind_label: "Test",
+                concurrency: 4,
+                op_timeout: Duration::from_secs(5),
+                period: Duration::from_secs(60),
+            },
+            desired_rx,
+            shared,
+            shutdown_rx,
+            KeyedSyncOps {
+                list_existing: move || {
+                    let store_list = store_list.clone();
+                    async move { Ok(store_list.lock().unwrap().clone()) }
+                },
+                key_for: |(key, _): &(String, u8)| key.clone(),
+                write_one: move |(key, ver): (String, u8), prev: Option<u8>| {
+                    let store_write = store_write.clone();
+                    let v1_started_cb = v1_started_cb.clone();
+                    let v1_release_cb = v1_release_cb.clone();
+                    let v2_started_cb = v2_started_cb.clone();
+                    let v2_release_cb = v2_release_cb.clone();
+                    async move {
+                        if prev == Some(ver) {
+                            return Ok(());
+                        }
+                        if ver == 1 {
+                            v1_started_cb.notify_one();
+                            v1_release_cb.notified().await;
+                        } else if ver == 2 {
+                            v2_started_cb.notify_one();
+                            v2_release_cb.notified().await;
+                        }
+                        store_write.lock().unwrap().insert(key, ver);
+                        Ok(())
+                    }
+                },
+                prune_one: move |_ver: u8| {
+                    let store_prune = store_prune.clone();
+                    let pruned_cb = pruned_cb.clone();
+                    async move {
+                        store_prune.lock().unwrap().clear();
+                        pruned_cb.notify_one();
+                        Ok(())
+                    }
+                },
+            },
+        ));
+
+        desired_tx
+            .send(BTreeMap::from([("a".into(), ("a".into(), 1u8))]))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), v1_started.notified())
+            .await
+            .unwrap();
+
+        // Update key "a" to v2 while v1 is still in flight.
+        desired_tx
+            .send(BTreeMap::from([("a".into(), ("a".into(), 2u8))]))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        v1_release.notify_one();
+
+        tokio::time::timeout(Duration::from_millis(500), v2_started.notified())
+            .await
+            .expect("v2 write must start immediately once v1 completes");
+
+        // Delete key "a" while v2 is still in flight; once v2 commits, it must be pruned immediately.
+        desired_tx.send(BTreeMap::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        v2_release.notify_one();
+
+        tokio::time::timeout(Duration::from_millis(500), pruned.notified())
+            .await
+            .expect("deleted checkpoint written while in-flight must prune immediately");
+        assert!(store.lock().unwrap().is_empty());
+
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn healthy_tenant_prioritized_over_failing_keys_and_health_recovers() {
+        let shared = Shared::for_test(RuntimeSnapshot::empty(vec![]));
+        let (desired_tx, desired_rx) =
+            tokio::sync::watch::channel(BTreeMap::<String, (String, u8)>::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let store = Arc::new(Mutex::new(BTreeMap::<String, u8>::new()));
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let z_written = Arc::new(Notify::new());
+
+        let store_list = store.clone();
+        let store_write = store.clone();
+        let order_write = order.clone();
+        let z_written_cb = z_written.clone();
+        let task = tokio::spawn(run_keyed_checkpoint_sync(
+            KeyedSyncTiming {
+                kind_label: "Test",
+                concurrency: 1,
+                op_timeout: Duration::from_secs(5),
+                period: Duration::from_secs(60),
+            },
+            desired_rx,
+            shared.clone(),
+            shutdown_rx,
+            KeyedSyncOps {
+                list_existing: move || {
+                    let store_list = store_list.clone();
+                    async move { Ok(store_list.lock().unwrap().clone()) }
+                },
+                key_for: |(key, _): &(String, u8)| key.clone(),
+                write_one: move |(key, ver): (String, u8), prev: Option<u8>| {
+                    let store_write = store_write.clone();
+                    let order_write = order_write.clone();
+                    let z_written_cb = z_written_cb.clone();
+                    async move {
+                        if prev == Some(ver) {
+                            return Ok(());
+                        }
+                        order_write.lock().unwrap().push(key.clone());
+                        if key == "aaa-fail" {
+                            anyhow::bail!("injected failure");
+                        }
+                        store_write.lock().unwrap().insert(key.clone(), ver);
+                        if key == "zzz-healthy" {
+                            z_written_cb.notify_one();
+                        }
+                        Ok(())
+                    }
+                },
+                prune_one: |_prev: u8| async { Ok(()) },
+            },
+        ));
+
+        // First fail "aaa-fail" so it is recorded in failed_keys and checkpoint_healthy becomes 0.
+        desired_tx
+            .send(BTreeMap::from([(
+                "aaa-fail".into(),
+                ("aaa-fail".into(), 1u8),
+            )]))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.telemetry.checkpoint_healthy.get(), 0);
+        assert!(shared.telemetry.checkpoint_errors.get() >= 1);
+
+        // Add lexicographically later "zzz-healthy"; under concurrency=1 it must run BEFORE retrying "aaa-fail".
+        order.lock().unwrap().clear();
+        desired_tx
+            .send(BTreeMap::from([
+                ("aaa-fail".into(), ("aaa-fail".into(), 1u8)),
+                ("zzz-healthy".into(), ("zzz-healthy".into(), 2u8)),
+            ]))
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), z_written.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            order.lock().unwrap().first().map(String::as_str),
+            Some("zzz-healthy")
+        );
+
+        // Removing the failing tenant restores checkpoint_healthy to 1.
+        desired_tx
+            .send(BTreeMap::from([(
+                "zzz-healthy".into(),
+                ("zzz-healthy".into(), 2u8),
+            )]))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.telemetry.checkpoint_healthy.get(), 1);
+
         let _ = shutdown_tx.send(true);
         task.await.unwrap();
     }

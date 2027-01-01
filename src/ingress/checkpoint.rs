@@ -1,11 +1,13 @@
 use super::{
     Options,
     k8s::{
-        checkpoint_binary_data_matches, configmap_has_plugin_key, decode_checkpoint_from_configmap,
-        delete_configmap_guarded, encode_accepted_binary_data, short_digest as digest,
-        sync_checkpoint_configmaps, upsert_checkpoint_configmap,
+        CheckpointConfigMapOps, CheckpointScope, checkpoint_binary_data_matches,
+        configmap_has_plugin_key, decode_checkpoint_from_configmap, delete_configmap_guarded,
+        encode_accepted_binary_data, run_checkpoint_configmap_sync, short_digest as digest,
+        upsert_checkpoint_configmap,
     },
 };
+use crate::runtime::Shared;
 use anyhow::Result;
 use k8s_openapi::api::{
     core::v1::ConfigMap,
@@ -13,7 +15,7 @@ use k8s_openapi::api::{
 };
 use kube::{Api, Client, ResourceExt};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 const LABEL: &str = "rgnix.io/checkpoint-class";
 
@@ -116,31 +118,51 @@ pub(crate) fn restore(
     restore_indexed(&maps_by_key, options, uid, plugin_uid)
 }
 
-pub(super) async fn persist(
+pub(super) async fn run(
     client: Client,
-    options: &Options,
-    desired: &BTreeMap<String, Accepted>,
-) -> Result<()> {
+    options: Options,
+    desired: tokio::sync::watch::Receiver<BTreeMap<String, Accepted>>,
+    shared: Arc<Shared>,
+    shutdown: crate::runtime::ShutdownWatch,
+) {
     let api = Api::<ConfigMap>::namespaced(client.clone(), &options.publish_namespace);
     let label = digest(&options.class);
-    sync_checkpoint_configmaps(
-        &api,
-        &super::k8s::CheckpointScope {
+    let key_class = options.class.clone();
+    let write_client = client.clone();
+    let write_api = api.clone();
+    let write_options = options.clone();
+    let write_label = label.clone();
+    let prune_client = client;
+    let prune_api = api.clone();
+    run_checkpoint_configmap_sync(
+        api,
+        CheckpointScope {
             kind_label: "Ingress",
             label_key: LABEL,
-            label_value: &label,
+            label_value: label,
             name_prefix: "rgnix-state-",
         },
         desired,
-        |accepted| name(&options.class, &accepted.uid),
-        |accepted, previous| persist_one(&client, &api, options, &label, accepted, previous),
-        |map| {
-            let key = map.name_any();
-            let (client, api) = (&client, &api);
-            async move { prune_one(client, api, &key, map).await }
+        shared,
+        shutdown,
+        CheckpointConfigMapOps {
+            key_for: move |accepted: &Accepted| name(&key_class, &accepted.uid),
+            write_one: move |accepted: Accepted, previous: Option<ConfigMap>| {
+                let client = write_client.clone();
+                let api = write_api.clone();
+                let options = write_options.clone();
+                let label = write_label.clone();
+                async move { persist_one(&client, &api, &options, &label, &accepted, previous).await }
+            },
+            prune_one: move |map: ConfigMap| {
+                let key = map.name_any();
+                let client = prune_client.clone();
+                let api = prune_api.clone();
+                async move { prune_one(&client, &api, &key, map).await }
+            },
         },
     )
-    .await
+    .await;
 }
 
 async fn persist_one(
