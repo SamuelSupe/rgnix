@@ -129,10 +129,11 @@ impl AdminResponse {
 
 /// Pluggable extension mounted behind the authenticated, audited Admin API listener.
 ///
-/// Built-in `/v1/*` routes always take precedence over extensions.
+/// Built-in probe/UI/metrics routes (`/healthz`, `/readyz`, `/metrics`, `/ui`) and all built-in
+/// `/v1/*` routes always take precedence over extensions.
 #[async_trait]
 pub trait AdminExtension: Send + Sync {
-    /// Returns `true` when this extension handles the given `/v1/*` path.
+    /// Returns `true` when this extension handles the given authenticated path (under `/v1/*` or any non-built-in prefix).
     fn handles_path(&self, path: &str) -> bool;
 
     /// Optional custom audit operation name for `path` (defaults to `path`).
@@ -153,6 +154,10 @@ pub struct Admin {
     pub audit: Arc<crate::audit::Audit>,
     pub extension: Option<Arc<dyn AdminExtension>>,
 }
+fn is_builtin_public_path(path: &str) -> bool {
+    matches!(path, "/healthz" | "/readyz" | "/metrics" | "/ui" | "/ui/")
+}
+
 fn is_builtin_admin_path(path: &str) -> bool {
     path.starts_with("/v1/rollback/")
         || matches!(
@@ -187,7 +192,13 @@ impl Handler for Admin {
                 None => ui::ui_response(),
             };
         }
-        let (status, body, content_type) = if !path.starts_with("/v1/") {
+        let custom_non_v1_ext = !path.starts_with("/v1/")
+            && !is_builtin_public_path(path)
+            && self
+                .extension
+                .as_deref()
+                .is_some_and(|ext| ext.handles_path(path));
+        let (status, body, content_type) = if !path.starts_with("/v1/") && !custom_non_v1_ext {
             let (st, body, ct) = self.shared.telemetry.render(path);
             (st, body, ct.to_owned())
         } else {
@@ -267,10 +278,8 @@ impl Handler for Admin {
             let (st, body, ct) = match auth_outcome {
                 crate::controls::AuthOutcome::Unauthorized => (
                     401,
-                    serde_json::to_vec(
-                        &json!({"error":"diagnostics require a configured bearer token"}),
-                    )
-                    .unwrap_or_default(),
+                    serde_json::to_vec(&json!({"error":"diagnostics authentication required"}))
+                        .unwrap_or_default(),
                     "application/json".to_owned(),
                 ),
                 crate::controls::AuthOutcome::Denied(_) => (
@@ -934,39 +943,51 @@ pub fn explain(
 }
 
 fn admin_max_response_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
-        8 * 1024 * 1024usize,
-        256 * 1024,
-        128 * 1024 * 1024,
-    )
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
+            8 * 1024 * 1024usize,
+            256 * 1024,
+            128 * 1024 * 1024,
+        )
+    })
 }
 
 fn admin_max_request_bytes(path: &str) -> usize {
     if path.starts_with("/validate") || path.contains("admission") {
-        crate::runtime::env_parse_clamped(
-            "RGNIX_ADMISSION_MAX_BODY_BYTES",
-            4 * 1024 * 1024usize,
-            256 * 1024,
-            32 * 1024 * 1024,
-        )
+        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            crate::runtime::env_parse_clamped(
+                "RGNIX_ADMISSION_MAX_BODY_BYTES",
+                4 * 1024 * 1024usize,
+                256 * 1024,
+                32 * 1024 * 1024,
+            )
+        })
     } else {
-        crate::runtime::env_parse_clamped(
-            "RGNIX_ADMIN_MAX_REQUEST_BYTES",
-            1024 * 1024usize,
-            64 * 1024,
-            32 * 1024 * 1024,
-        )
+        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            crate::runtime::env_parse_clamped(
+                "RGNIX_ADMIN_MAX_REQUEST_BYTES",
+                1024 * 1024usize,
+                64 * 1024,
+                32 * 1024 * 1024,
+            )
+        })
     }
 }
 
 fn admin_body_read_timeout() -> std::time::Duration {
-    std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_ADMIN_BODY_READ_TIMEOUT_SECS",
-        5u64,
-        1,
-        300,
-    ))
+    static VAL: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_ADMIN_BODY_READ_TIMEOUT_SECS",
+            5u64,
+            1,
+            300,
+        ))
+    })
 }
 
 async fn read_bounded_body(

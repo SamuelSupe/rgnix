@@ -191,36 +191,57 @@ pub(super) fn certificate((r, g, l): GwL<'_>, s: &mut Snap, a: Sa, c: &mut Tc<'_
     let host = text(l, "hostname", "");
     let out = (|| -> Result<(Arc<Certificate>, MPol)> {
         let (t, gn) = (&l["tls"], g.metadata.namespace.as_deref().unwrap_or(""));
-        let ok = keys_only(t, "mode certificateRefs frontendValidation");
+        let ok = keys_only(t, "mode certificateRefs frontendValidation options");
         let m_ok = ok && opt_str(t, "mode", "Terminate")? == "Terminate";
         ensure!(m_ok, "bad TLS");
         let crs = t["certificateRefs"].as_array().context("certRefs")?;
-        ensure!(crs.len() == 1, "1 certRef");
-        let cr = &crs[0];
-        let sk = opt_str(cr, "group", "")?.is_empty() && opt_str(cr, "kind", "Secret")? == "Secret";
-        let (ns, nm) = (opt_str(cr, "namespace", gn)?, opt_str(cr, "name", "")?);
-        ensure!(sk, "Secret");
-        let perm = permitted(r, gn, "Gateway", ns, "Secret", nm);
-        ensure!(perm, "RefNotPermitted");
-        let sec = find(r, "Secret", ns, nm).context("InvalidCertificateRef: missing")?;
-        let key = Arc::as_ptr(sec) as usize;
-        let hit = c.0.get(&key).filter(|(co, _, _)| Arc::ptr_eq(co, sec));
-        let (cert, mut vh) = match hit {
-            Some((_, cc, vh)) => (cc.clone(), vh.clone()),
-            None => {
-                let is_tls = sec.data["type"].as_str() == Some("kubernetes.io/tls");
-                ensure!(is_tls, "not tls");
-                let dec = |f| b64(sec.data["data"][f].as_str().context(f)?);
-                let p = Arc::new(Certificate::parse(&dec("tls.crt")?, &dec("tls.key")?)?);
-                (p, None)
+        ensure!((1..=8).contains(&crs.len()), "1..=8 certRefs required");
+        let mut chosen: Option<Arc<Certificate>> = None;
+        let mut last_err: Option<anyhow::Error> = None;
+        for cr in crs {
+            let sk =
+                opt_str(cr, "group", "")?.is_empty() && opt_str(cr, "kind", "Secret")? == "Secret";
+            let (ns, nm) = (opt_str(cr, "namespace", gn)?, opt_str(cr, "name", "")?);
+            ensure!(sk, "Secret");
+            let perm = permitted(r, gn, "Gateway", ns, "Secret", nm);
+            ensure!(perm, "RefNotPermitted");
+            let sec = find(r, "Secret", ns, nm).context("InvalidCertificateRef: missing")?;
+            let key = Arc::as_ptr(sec) as usize;
+            let hit = c.0.get(&key).filter(|(co, _, _)| Arc::ptr_eq(co, sec));
+            let (cert, mut vh) = match hit {
+                Some((_, cc, vh)) => (cc.clone(), vh.clone()),
+                None => {
+                    let stype = sec.data["type"].as_str();
+                    let is_tls = stype.is_none()
+                        || matches!(stype, Some("kubernetes.io/tls" | "Opaque" | ""));
+                    ensure!(is_tls, "not tls");
+                    let dec = |f| b64(sec.data["data"][f].as_str().context(f)?);
+                    let p = Arc::new(Certificate::parse(&dec("tls.crt")?, &dec("tls.key")?)?);
+                    (p, None)
+                }
+            };
+            if let Err(e) = cert.valid_time() {
+                last_err = Some(e);
+                continue;
             }
-        };
-        cert.valid_time()?;
-        if !host.is_empty() && vh.as_deref() != Some(host) {
-            cert.validate_name(host)?;
-            vh = Some(host.into());
+            if !host.is_empty() && vh.as_deref() != Some(host) {
+                match cert.validate_name(host) {
+                    Ok(()) => vh = Some(host.into()),
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
+            c.1.insert(key, (sec.clone(), cert.clone(), vh));
+            if chosen.is_none() {
+                chosen = Some(cert);
+            }
         }
-        c.1.insert(key, (sec.clone(), cert.clone(), vh));
+        let cert = match chosen {
+            Some(cert) => cert,
+            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no valid certificate"))),
+        };
         Ok((cert, resolve_frontend_mtls(r, g, gn, l, c)?))
     })();
     let (certificate, client_auth, ret) = match out {

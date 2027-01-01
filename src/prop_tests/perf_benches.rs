@@ -1153,7 +1153,10 @@ fn bench_p19_gateway_typed_reconcile_cache() {
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        allowed_secret_names: vec![],
         controller_name: None,
+        field_manager: None,
+        manage_gateway_class_status: true,
     };
 
     let iters = 20usize;

@@ -19,6 +19,9 @@ pub(super) fn emit_gateway_class_statuses(
     ts: &str,
     up: &mut Vec<Update>,
 ) {
+    if !opt.manage_gateway_class_status {
+        return;
+    }
     let controller = opt.effective_controller_name();
     for c in objects(res, "GatewayClass") {
         if text(&c.data["spec"], "controllerName", "") == controller {
@@ -45,10 +48,25 @@ fn gw_spec_ok(s: &Val, ls: &[Val]) -> bool {
         let ok = keys_only(v, "labels annotations parametersRef") && pr_ok(&v["parametersRef"]);
         ok && is_null_or(v.get("labels"), sm) && is_null_or(v.get("annotations"), sm)
     };
-    let emp = |v: &Val| v.as_array().is_some_and(Vec::is_empty);
+    let addrs_ok = |v: &Val| {
+        v.as_array().is_some_and(|arr| {
+            arr.len() <= 16
+                && arr.iter().all(|entry| {
+                    keys_only(entry, "type value")
+                        && entry
+                            .get("type")
+                            .and_then(Val::as_str)
+                            .is_none_or(|t| t == "IPAddress")
+                        && entry
+                            .get("value")
+                            .and_then(Val::as_str)
+                            .is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+                })
+        })
+    };
     let k = keys_only(s, "gatewayClassName listeners infrastructure addresses tls");
     let t = is_null_or(s.get("tls"), |v| validate_gateway_tls_spec(v, ls));
-    k && t && is_null_or(s.get("addresses"), emp) && is_null_or(s.get("infrastructure"), inf)
+    k && t && is_null_or(s.get("addresses"), addrs_ok) && is_null_or(s.get("infrastructure"), inf)
 }
 fn resolve_addr(s: &Snap, o: &Options, pr: &str, l4: L4Mode, p: u64) -> Option<Sa> {
     let ext = u16::try_from(p).ok().filter(|&p| p > 0)?;

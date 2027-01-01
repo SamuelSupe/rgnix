@@ -70,6 +70,7 @@ fn hashed_selection_preserves_health_and_lease_limits() {
         interval: Duration::from_secs(1),
         timeout: Duration::from_millis(100),
         status: 200,
+        ..Default::default()
     });
     let backend = Arc::new(backend);
     assert!(backend.select("session").is_none());
@@ -491,6 +492,7 @@ async fn dns_replacement_is_probed_before_the_old_health_interval_elapses() -> R
         interval: Duration::from_secs(3600),
         timeout: Duration::from_secs(2),
         status: 200,
+        ..Default::default()
     });
     let backend = Arc::new(backend);
     octet.store(2, Ordering::Relaxed);
@@ -598,6 +600,7 @@ fn weighted_round_robin_preserves_sequence_across_health_changes() {
         interval: Duration::from_secs(1),
         timeout: Duration::from_millis(100),
         status: 200,
+        ..Default::default()
     });
     let backend = Arc::new(backend);
     assert!(backend.select("").is_none());
@@ -716,6 +719,7 @@ fn single_endpoint_preserves_health_cooldown_and_capacity() {
                 interval: Duration::from_secs(1),
                 timeout: Duration::from_millis(100),
                 status: 200,
+                ..Default::default()
             });
         }
         let backend = Arc::new(backend);
@@ -1109,6 +1113,7 @@ async fn active_health_probe_supports_cleartext_h2c_backends() -> Result<()> {
         interval: Duration::from_secs(60),
         timeout: Duration::from_secs(2),
         status: 200,
+        ..Default::default()
     });
     let backend = Arc::new(backend);
     assert!(backend.select("").is_none());
@@ -1167,4 +1172,65 @@ fn bench_sticky_hash_concurrent_8t() {
         elapsed.as_secs_f64() * 1e6 / ops,
         ops / elapsed.as_secs_f64() / 1e6
     );
+}
+
+#[test]
+fn health_check_rise_fall_hysteresis_and_sticky_cookie_options() {
+    let ep: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+    let mut backend = Backend::new(
+        vec![Endpoint {
+            address: ep,
+            weight: 1,
+        }],
+        false,
+        "svc".into(),
+        "svc".into(),
+    );
+    backend.options.health = Some(HealthCheck {
+        rise: 2,
+        fall: 2,
+        ..Default::default()
+    });
+    let backend = Arc::new(backend);
+    let set_probe = |ok: bool| {
+        let state = backend.pool.lock().unwrap().endpoints[0].1.clone();
+        state.set_active_health_with_thresholds(ok, 2, 2, &backend.counters.health_revision);
+    };
+    // Initially unready until rise=2 consecutive successes.
+    assert!(backend.select("").is_none());
+    set_probe(true);
+    assert!(backend.select("").is_none());
+    set_probe(true);
+    assert!(backend.select("").is_some());
+    // fall=2: a single failure does not mark unhealthy; 2 consecutive failures do.
+    set_probe(false);
+    assert!(backend.select("").is_some());
+    set_probe(false);
+    assert!(backend.select("").is_none());
+    // rise=2: a single success does not restore; 2 consecutive successes do.
+    set_probe(true);
+    assert!(backend.select("").is_none());
+    set_probe(true);
+    assert!(backend.select("").is_some());
+
+    // StickyCookieOptions formatting & validation.
+    let opts = StickyCookieOptions {
+        path: "/api".into(),
+        max_age_secs: Some(3600),
+        same_site: "Strict".into(),
+        domain: Some("example.com".into()),
+        http_only: true,
+        secure: Some(true),
+    };
+    opts.validate().unwrap();
+    assert_eq!(
+        opts.format_set_cookie("sid", "abc", false),
+        "sid=abc; Path=/api; Domain=example.com; Max-Age=3600; HttpOnly; SameSite=Strict; Secure"
+    );
+    let bad_samesite_none = StickyCookieOptions {
+        same_site: "None".into(),
+        secure: Some(false),
+        ..Default::default()
+    };
+    assert!(bad_samesite_none.validate().is_err());
 }

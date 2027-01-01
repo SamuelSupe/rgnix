@@ -1,6 +1,6 @@
 //! Standalone built-in ACME v2 (RFC 8555) certificate manager (HTTP-01, TLS-ALPN-01, DNS-01).
 use crate::{
-    certificates::normalize_sni as nsni, defense::gossip::now_unix_secs, model::Certificate,
+    certificates::normalize_sni as nsni, controls::now_unix_secs, model::Certificate,
     script::artifact::is_forbidden_redirect_ip as bad_ip,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +13,7 @@ use reqwest::Client as Http;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, RwLock, RwLockReadGuard, atomic::AtomicUsize, atomic::Ordering::*};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, atomic::AtomicUsize, atomic::Ordering::*};
 use std::{collections::*, net::IpAddr, path::*, process::Stdio, time::*};
 
 pub const LETS_ENCRYPT_PROD: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -101,6 +101,18 @@ pub struct AcmeConfig {
     pub dns_propagation_delay_secs: Option<u64>,
     #[serde(default)]
     pub dns_command_timeout_secs: Option<u64>,
+    /// RFC 8555 §7.3.4 External Account Binding Key Identifier (for enterprise/commercial ACME CAs).
+    #[serde(default)]
+    pub eab_kid: Option<String>,
+    /// RFC 8555 §7.3.4 External Account Binding base64url-encoded HMAC key.
+    #[serde(default)]
+    pub eab_hmac_key: Option<String>,
+    /// Optional HTTP header name used to authenticate DNS-01 webhook requests (default `Authorization`).
+    #[serde(default)]
+    pub dns_webhook_header: Option<String>,
+    /// Optional authentication token sent in `dns_webhook_header` for DNS-01 webhooks.
+    #[serde(default)]
+    pub dns_webhook_token: Option<String>,
 }
 impl Default for AcmeConfig {
     fns! {
@@ -114,6 +126,8 @@ impl Default for AcmeConfig {
             dns_command: None, dns_webhook: None, ca_pem: None, check_interval_secs: 3600,
             renew_before_secs: None, poll_timeout_secs: None,
             dns_propagation_delay_secs: None, dns_command_timeout_secs: None,
+            eab_kid: None, eab_hmac_key: None,
+            dns_webhook_header: None, dns_webhook_token: None,
         };
     }
 }
@@ -129,12 +143,208 @@ impl AcmeConfig {
                 self.dns_webhook.as_deref().map(http_url).transpose();
                 ok(!dns || self.dns_command.is_some() || self.dns_webhook.is_some(), "dns-01 hook");
             }
+            match (&self.eab_kid, &self.eab_hmac_key) {
+                (Some(kid), Some(hmac)) => {
+                    ensure!(
+                        !kid.is_empty()
+                            && kid.len() <= 256
+                            && kid.bytes().all(|b| b.is_ascii_graphic()),
+                        "invalid ACME EAB kid"
+                    );
+                    let decoded = decode_base64url_bytes(hmac)?;
+                    ensure!(
+                        (16..=512).contains(&decoded.len()),
+                        "ACME EAB HMAC key must decode to 16..=512 bytes"
+                    );
+                }
+                (None, None) => {}
+                _ => bail!("ACME EAB requires both eab_kid and eab_hmac_key"),
+            }
+            if let Some(hdr) = &self.dns_webhook_header {
+                http::header::HeaderName::from_bytes(hdr.as_bytes())
+                    .context("invalid ACME DNS webhook header name")?;
+            }
+            if let Some(tok) = &self.dns_webhook_token {
+                ensure!(
+                    !tok.is_empty()
+                        && tok.len() <= 4096
+                        && !tok.bytes().any(|b| b < 0x20 || b == 0x7f),
+                    "invalid ACME DNS webhook token"
+                );
+            }
             for d in &self.domains {
                 run! { validate_acme_domain(d); ok(!d.starts_with("*.") || dns, "wildcard needs dns-01"); }
             }
             Ok(())
         };
     }
+}
+
+/// Pluggable persistence backend for ACME account keys and issued leaf certificates.
+pub trait AcmeStorage: Send + Sync {
+    /// Loads the persisted EC P-256 account private key PEM, or creates and persists a new one.
+    fn load_or_create_account_key(&self) -> Result<Vec<u8>>;
+    /// Loads a cached `(fullchain_pem, privkey_pem)` pair for `domain`, if present.
+    fn load_certificate(&self, domain: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>>;
+    /// Atomically persists `(fullchain_pem, privkey_pem)` for `domain`.
+    fn save_certificate(
+        &self,
+        domain: &str,
+        fullchain_pem: &[u8],
+        privkey_pem: &[u8],
+    ) -> Result<()>;
+}
+
+/// Default filesystem-backed [`AcmeStorage`] storing `0o600` private keys under a directory.
+#[derive(Clone, Debug)]
+pub struct FileAcmeStorage(pub PathBuf);
+
+impl AcmeStorage for FileAcmeStorage {
+    fn load_or_create_account_key(&self) -> Result<Vec<u8>> {
+        let p = self.0.join("account.pem");
+        if p.exists() {
+            return crate::controls::read_bounded(&p, 64 * 1024);
+        }
+        let k = generate_p256_key()?;
+        let pem = k.private_key_to_pem_pkcs8()?;
+        write_priv(&p, &pem)?;
+        Ok(pem)
+    }
+
+    fn load_certificate(&self, domain: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let dp = self.0.join("certs").join(domain_dir_name(domain)?);
+        let fullchain = dp.join("fullchain.pem");
+        let privkey = dp.join("privkey.pem");
+        if !fullchain.exists() || !privkey.exists() {
+            return Ok(None);
+        }
+        let cp = crate::controls::read_bounded(&fullchain, MAX_BODY)?;
+        let kp = crate::controls::read_bounded(&privkey, 64 * 1024)?;
+        Ok(Some((cp, kp)))
+    }
+
+    fn save_certificate(
+        &self,
+        domain: &str,
+        fullchain_pem: &[u8],
+        privkey_pem: &[u8],
+    ) -> Result<()> {
+        let dp = self.0.join("certs").join(domain_dir_name(domain)?);
+        write_priv(&dp.join("fullchain.pem"), fullchain_pem)?;
+        write_priv(&dp.join("privkey.pem"), privkey_pem)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn decode_base64url_bytes(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    ensure!(!s.is_empty(), "empty base64url input");
+    let (mut out, mut buf, mut bits) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0u8);
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => continue,
+            _ => bail!("invalid base64url byte"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn build_eab_jws(
+    eab_kid: &str,
+    eab_hmac_key: &str,
+    new_account_url: &str,
+    account_key: &Key,
+) -> Result<Value> {
+    let raw_key = decode_base64url_bytes(eab_hmac_key)?;
+    let hmac_pkey = PKey::hmac(&raw_key)?;
+    let protected = json!({
+        "alg": "HS256",
+        "kid": eab_kid,
+        "url": new_account_url,
+    });
+    let payload_jwk = jwk_p256(account_key)?;
+    let pb = base64url(&serde_json::to_vec(&protected)?);
+    let db = base64url(payload_jwk.as_bytes());
+    let mut signer = Signer::new(MessageDigest::sha256(), &hmac_pkey)?;
+    signer.update(format!("{pb}.{db}").as_bytes())?;
+    let sig = base64url(&signer.sign_to_vec()?);
+    Ok(json!({
+        "protected": pb,
+        "payload": db,
+        "signature": sig,
+    }))
+}
+
+fn acme_allowed_hosts() -> &'static [String] {
+    static HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+    HOSTS.get_or_init(|| {
+        std::env::var("RGNIX_ACME_ALLOW_HOSTS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn acme_allowed_cidrs() -> &'static [ipnet::IpNet] {
+    static CIDRS: OnceLock<Vec<ipnet::IpNet>> = OnceLock::new();
+    CIDRS.get_or_init(|| {
+        std::env::var("RGNIX_ACME_ALLOW_CIDRS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn host_matches_acme_allowlist(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    acme_allowed_hosts().iter().any(|pat| {
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            h.ends_with(suffix)
+                && h.len() > suffix.len()
+                && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+        } else {
+            h == *pat
+        }
+    })
+}
+
+fn ip_allowed_by_acme_allowlist(ip: IpAddr) -> bool {
+    if is_imds_or_link_local(ip) {
+        return false;
+    }
+    let canon = crate::identity::canonical_ip(ip);
+    acme_allowed_cidrs().iter().any(|net| net.contains(&canon))
+}
+
+fn acme_renew_before_env() -> Option<u64> {
+    static SECS: OnceLock<Option<u64>> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        crate::runtime::env_parse_opt_clamped::<u64>(
+            "RGNIX_ACME_RENEW_BEFORE_SECS",
+            60,
+            180 * 86_400,
+        )
+    })
 }
 fns! {
     fn ok(c: bool, m: &'static str) -> Result<()> => c.then_some(()).context(m);
@@ -159,7 +369,7 @@ fns! {
     pub(crate) fn cert_needs_renewal_at_with_window(nb: i64, na: i64, now: i64, renew_before: Option<u64>) -> bool => {
         let l = na.saturating_sub(nb);
         let target = renew_before
-            .or_else(|| crate::runtime::env_parse_opt_clamped::<u64>("RGNIX_ACME_RENEW_BEFORE_SECS", 60, 180 * 86_400))
+            .or_else(acme_renew_before_env)
             .unwrap_or(30 * 86_400) as i64;
         l <= 0 || now < nb || now >= na || na.saturating_sub(now) < target.min(l / 3).max(60.min(l / 2))
     };
@@ -168,11 +378,21 @@ fns! {
         ok(dir.scheme() != "https" || u.scheme() == "https", "downgrade")?;
         let same = u.host_str().zip(dir.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) && u.port_or_known_default() == dir.port_or_known_default();
         let bad = !same && match u.host() {
-            Some(url::Host::Ipv4(v)) => bad_ip(v.into()),
-            Some(url::Host::Ipv6(v)) => bad_ip(v.into()),
+            Some(url::Host::Ipv4(v)) => bad_ip(v.into()) && !ip_allowed_by_acme_allowlist(v.into()),
+            Some(url::Host::Ipv6(v)) => bad_ip(v.into()) && !ip_allowed_by_acme_allowlist(v.into()),
             Some(url::Host::Domain(d)) => {
                 let l = d.trim_end_matches('.').to_ascii_lowercase();
-                ["localhost", "metadata", "metadata.goog", "instance-data"].contains(&l.as_str()) || l.ends_with(".localhost") || l.ends_with(".internal") || l.parse().is_ok_and(bad_ip)
+                let is_metadata = ["metadata", "metadata.goog", "metadata.google.internal", "instance-data"].contains(&l.as_str());
+                if is_metadata {
+                    true
+                } else if host_matches_acme_allowlist(&l) {
+                    false
+                } else {
+                    l == "localhost"
+                        || l.ends_with(".localhost")
+                        || l.ends_with(".internal")
+                        || l.parse::<IpAddr>().is_ok_and(|ip| bad_ip(ip) && !ip_allowed_by_acme_allowlist(ip))
+                }
             }
             None => true,
         };
@@ -195,7 +415,7 @@ fns! {
     };
     fn self_signed(d: &str, ttl: i64, dig: Option<[u8; 32]>, kt: CertKeyType) -> Result<Cert> => {
         validate_acme_domain(d)?;
-        let (k, mut b, nm, t, mut sr) = (generate_cert_key(kt)?, x509::X509Builder::new()?, cn(d)?, now_unix_secs() as i64, rand::random::<[u8; 16]>());
+        let (k, mut b, nm, t, mut sr) = (generate_cert_key(kt)?, x509::X509Builder::new()?, cn(d)?, now_unix_secs(), rand::random::<[u8; 16]>());
         (sr[0], sr[15]) = (sr[0] & 0x7f, sr[15] | 1);
         let (ser, nb, na) = (BigNum::from_slice(&sr)?.to_asn1_integer()?, Asn1Time::from_unix(t - 60)?, Asn1Time::from_unix(t + ttl)?);
         let san = San::new().dns(d).build(&b.x509v3_context(None, None))?;
@@ -274,7 +494,14 @@ impl AcmeState {
         };
     }
 }
-pub struct AcmeClient(AcmeConfig, url::Url, Http, Key, Arc<AcmeState>);
+pub struct AcmeClient(
+    AcmeConfig,
+    url::Url,
+    Http,
+    Key,
+    Arc<AcmeState>,
+    Arc<dyn AcmeStorage>,
+);
 afns! {
     async fn read_body(mut r: reqwest::Response) -> Result<Vec<u8>> => {
         ok(r.content_length().is_none_or(|n| n <= MAX_BODY as u64), "ACME body > max")?;
@@ -296,31 +523,85 @@ fn parse_retry_after_secs(raw: Option<&str>) -> Option<u64> {
 }
 
 fn acme_max_retry_after_secs() -> u64 {
-    crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_RETRY_AFTER_SECS", 60u64, 5, 3600)
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_RETRY_AFTER_SECS", 60u64, 5, 3600)
+    })
 }
 
 fn acme_http_connect_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_ACME_HTTP_CONNECT_TIMEOUT_SECS",
-        10u64,
-        1,
-        120,
-    ))
+    static VAL: OnceLock<Duration> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_ACME_HTTP_CONNECT_TIMEOUT_SECS",
+            10u64,
+            1,
+            120,
+        ))
+    })
 }
 
 fn acme_http_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_ACME_HTTP_TIMEOUT_SECS",
-        30u64,
-        2,
-        300,
-    ))
+    static VAL: OnceLock<Duration> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_ACME_HTTP_TIMEOUT_SECS",
+            30u64,
+            2,
+            300,
+        ))
+    })
 }
 
 fn acme_no_proxy() -> bool {
-    std::env::var("RGNIX_ACME_NO_PROXY")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    static VAL: OnceLock<bool> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("RGNIX_ACME_NO_PROXY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    })
+}
+
+fn acme_max_bad_nonce_retries() -> u32 {
+    static VAL: OnceLock<u32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_BAD_NONCE_RETRIES", 2u32, 1, 5)
+    })
+}
+
+fn acme_poll_timeout_env() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_POLL_TIMEOUT_SECS", 60u64, 5, 1800)
+    })
+}
+
+fn acme_dns_cmd_timeout_env() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_COMMAND_TIMEOUT_SECS", 30u64, 5, 600)
+    })
+}
+
+fn acme_dns_webhook_timeout_secs() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_TIMEOUT_SECS", 10u64, 1, 120)
+    })
+}
+
+fn acme_dns_webhook_retries() -> u32 {
+    static VAL: OnceLock<u32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_RETRIES", 2u32, 1, 5)
+    })
+}
+
+fn acme_dns_prop_delay_env() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_PROPAGATION_DELAY_SECS", 0u64, 0, 600)
+    })
 }
 
 fn is_imds_or_link_local(ip: IpAddr) -> bool {
@@ -379,10 +660,12 @@ impl AcmeClient {
             return Ok(self.2.clone());
         }
         let check_ip = |ip: IpAddr| {
-            if block_private {
-                bad_ip(ip)
+            if is_imds_or_link_local(ip) {
+                true
+            } else if block_private {
+                bad_ip(ip) && !ip_allowed_by_acme_allowlist(ip)
             } else {
-                is_imds_or_link_local(ip)
+                false
             }
         };
         let port = u.port_or_known_default().context("ACME URL missing port")?;
@@ -397,31 +680,35 @@ impl AcmeClient {
             }
             Some(url::Host::Domain(host)) => {
                 let l = host.trim_end_matches('.').to_ascii_lowercase();
-                if block_private {
+                let allowlisted_host = host_matches_acme_allowlist(&l);
+                ensure!(
+                    ![
+                        "metadata",
+                        "metadata.goog",
+                        "metadata.google.internal",
+                        "instance-data"
+                    ]
+                    .contains(&l.as_str()),
+                    "ACME SSRF blocked"
+                );
+                if block_private && !allowlisted_host {
                     ensure!(
-                        !["localhost", "metadata", "metadata.goog", "instance-data"]
-                            .contains(&l.as_str())
-                            && !l.ends_with(".localhost")
-                            && !l.ends_with(".internal"),
+                        l != "localhost" && !l.ends_with(".localhost") && !l.ends_with(".internal"),
                         "ACME SSRF blocked"
-                    );
-                } else {
-                    ensure!(
-                        ![
-                            "metadata",
-                            "metadata.goog",
-                            "metadata.google.internal",
-                            "instance-data"
-                        ]
-                        .contains(&l.as_str()),
-                        "ACME webhook SSRF blocked"
                     );
                 }
                 let addrs: Vec<std::net::SocketAddr> =
                     tokio::net::lookup_host((host, port)).await?.collect();
                 ensure!(!addrs.is_empty(), "ACME host resolved to no addresses");
                 ensure!(
-                    addrs.iter().all(|a| !check_ip(a.ip())),
+                    addrs.iter().all(|a| {
+                        let ip = a.ip();
+                        if allowlisted_host {
+                            !is_imds_or_link_local(ip)
+                        } else {
+                            !check_ip(ip)
+                        }
+                    }),
                     "ACME SSRF blocked: resolved to forbidden IP"
                 );
                 build_acme_http_client(self.0.ca_pem.as_deref(), Some((host, &addrs)))
@@ -438,7 +725,7 @@ impl Sess<'_> {
         async fn req(&mut self, u: &str, p: Option<&Value>) -> Result<Resp> => {
             let (hdr, safe) = (|r: &reqwest::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), self.0.url(u)?);
             let http = self.0.client_for_url(&safe, true).await?;
-            let max_nonce_retries = crate::runtime::env_parse_clamped("RGNIX_ACME_MAX_BAD_NONCE_RETRIES", 2u32, 1, 5);
+            let max_nonce_retries = acme_max_bad_nonce_retries();
             for i in 0..max_nonce_retries {
                 if self.3.is_empty() {
                     let nonce_http = self.0.client_for_url(&self.1, true).await?;
@@ -468,9 +755,7 @@ impl Sess<'_> {
         };
         async fn json(&mut self, u: &str, p: Option<&Value>) -> Result<(Option<String>, Value)> => { let (l, _, b) = self.req(u, p).await?; Ok((l, serde_json::from_slice(&b)?)) };
         async fn poll(&mut self, u: &str, pred: impl Fn(&Value) -> bool) -> Result<Value> => {
-            let poll_secs = self.0.0.poll_timeout_secs.unwrap_or_else(|| {
-                crate::runtime::env_parse_clamped("RGNIX_ACME_POLL_TIMEOUT_SECS", 60u64, 5, 1800)
-            });
+            let poll_secs = self.0.0.poll_timeout_secs.unwrap_or_else(acme_poll_timeout_env);
             let max_ra_ms = acme_max_retry_after_secs().saturating_mul(1000);
             let (dl, mut ms) = (Instant::now() + Duration::from_secs(poll_secs), 100u64);
             loop {
@@ -490,11 +775,21 @@ impl AcmeClient {
     fns! {
         fn url(&self, t: &str) -> Result<String> => Ok(validate_acme_url(&self.1, t)?.into());
         pub fn new(config: AcmeConfig, state: Arc<AcmeState>) -> Result<Self> => {
+            let storage = Arc::new(FileAcmeStorage(config.storage_dir.clone()));
+            Self::new_with_storage(config, state, storage)
+        };
+        pub fn new_with_storage(config: AcmeConfig, state: Arc<AcmeState>, storage: Arc<dyn AcmeStorage>) -> Result<Self> => {
             config.validate()?;
             let dir = url::Url::parse(&config.directory)?;
             let client = build_acme_http_client(config.ca_pem.as_deref(), None)?;
-            let key = load_or_create_account_key(&config.storage_dir)?;
-            Ok(Self(config, dir, client, key, state))
+            let key_pem = storage.load_or_create_account_key()?;
+            let key = PKey::private_key_from_pem(&key_pem)?;
+            jwk_p256(&key)?;
+            Ok(Self(config, dir, client, key, state, storage))
+        };
+        fn load_cached(&self, d: &str) -> Option<Cert> => {
+            let (cp, kp) = self.5.load_certificate(d).ok()??;
+            Certificate::parse(&cp, &kp).ok().filter(|c| c.matches_name(d)).map(Arc::new)
         };
     }
     afns! {
@@ -502,9 +797,7 @@ impl AcmeClient {
             run! { ok(matches!(action, "present" | "cleanup"), "bad action"); validate_acme_domain(d); validate_acme_token(txt); }
             let (rec, sec) = (format!("_acme-challenge.{}", d.trim_start_matches("*.")), Duration::from_secs);
             if let Some(cmd) = &self.0.dns_command {
-                let cmd_secs = self.0.dns_command_timeout_secs.unwrap_or_else(|| {
-                    crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_COMMAND_TIMEOUT_SECS", 30u64, 5, 600)
-                });
+                let cmd_secs = self.0.dns_command_timeout_secs.unwrap_or_else(acme_dns_cmd_timeout_env);
                 let (mut c, n) = (tokio::process::Command::new(cmd), Stdio::null);
                 // Strip internal rgnix control/secret env vars before invoking external DNS-01 hooks.
                 for (k, _) in std::env::vars_os() {
@@ -512,17 +805,39 @@ impl AcmeClient {
                         c.env_remove(k);
                     }
                 }
-                c.args([action, "--", d, txt]).kill_on_drop(true).stdin(n()).stdout(n()).stderr(n());
+                c.args([action, "--", d, txt]).kill_on_drop(true).stdin(n()).stdout(n()).stderr(Stdio::piped());
                 c.envs([("RGNIX_ACME_ACTION", action), ("RGNIX_ACME_DOMAIN", d), ("RGNIX_ACME_RECORD_NAME", &rec), ("RGNIX_ACME_VALUE", txt)]);
-                ok(tokio::time::timeout(sec(cmd_secs), c.status()).await??.success(), "DNS hook failed")?;
+                let out = tokio::time::timeout(sec(cmd_secs), c.output()).await??;
+                if !out.status.success() {
+                    let stderr_snip = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(512)]);
+                    let trimmed = stderr_snip.trim();
+                    if trimmed.is_empty() {
+                        bail!("DNS hook failed with status {}", out.status);
+                    }
+                    bail!("DNS hook failed ({}): {trimmed}", out.status);
+                }
             }
             if let Some(wh) = &self.0.dns_webhook {
-                let wh_secs = crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_TIMEOUT_SECS", 10u64, 1, 120);
-                let wh_retries = crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_WEBHOOK_RETRIES", 2u32, 1, 5);
+                let wh_secs = acme_dns_webhook_timeout_secs();
+                let wh_retries = acme_dns_webhook_retries();
                 let wh_client = self.client_for_url(wh, false).await?;
                 let body = serde_json::to_vec(&json!({"action": action, "domain": d, "record_name": rec, "value": txt}))?;
                 for i in 0..wh_retries {
-                    match wh_client.post(wh).timeout(sec(wh_secs)).header("content-type", "application/json").body(body.clone()).send().await {
+                    let mut req = wh_client
+                        .post(wh)
+                        .timeout(sec(wh_secs))
+                        .header("content-type", "application/json")
+                        .body(body.clone());
+                    if let Some(token) = &self.0.dns_webhook_token {
+                        let hdr = self.0.dns_webhook_header.as_deref().unwrap_or("authorization");
+                        let val = if hdr.eq_ignore_ascii_case("authorization") && !token.contains(' ') {
+                            format!("Bearer {token}")
+                        } else {
+                            token.clone()
+                        };
+                        req = req.header(hdr, val);
+                    }
+                    match req.send().await {
                         Ok(r) if r.status().is_success() => return Ok(()),
                         Ok(r) if i + 1 < wh_retries && r.status().is_server_error() => {}
                         Ok(r) => bail!("DNS webhook HTTP {}", r.status().as_u16()),
@@ -541,9 +856,13 @@ impl AcmeClient {
             ensure!(dr.status().is_success(), "ACME directory HTTP {}", dr.status().as_u16());
             let dir: Value = serde_json::from_slice(&read_body(dr).await?)?;
             let mut s = Sess(self, self.url(dir["newNonce"].as_str().context("newNonce")?)?, None, String::new());
+            let new_acct_url = s.u(&dir, "newAccount")?;
             let mut acct = json!({"termsOfServiceAgreed": true});
             if let Some(e) = &cfg.email { acct["contact"] = json!([format!("mailto:{e}")]); }
-            let (loc, _) = s.json(&s.u(&dir, "newAccount")?, Some(&acct)).await?;
+            if let (Some(kid), Some(hmac)) = (&cfg.eab_kid, &cfg.eab_hmac_key) {
+                acct["externalAccountBinding"] = build_eab_jws(kid, hmac, &new_acct_url, &self.3)?;
+            }
+            let (loc, _) = s.json(&new_acct_url, Some(&acct)).await?;
             s.2 = Some(self.url(&loc.context("Location")?)?);
             let (ou, ord) = s.json(&s.u(&dir, "newOrder")?, Some(&json!({"identifiers": [{"type": "dns", "value": d}]}))).await?;
             let (fin_u, kind, azs) = (s.u(&ord, "finalize")?, cfg.challenge, ord["authorizations"].as_array().context("authzs")?);
@@ -562,9 +881,7 @@ impl AcmeClient {
                     TlsAlpn01 => st.set_tls_alpn01(d, build_tls_alpn01_certificate(d, &ka)?),
                     Dns01 => {
                         self.dns_hook("present", d, t).await?;
-                        let delay_secs = cfg.dns_propagation_delay_secs.unwrap_or_else(|| {
-                            crate::runtime::env_parse_clamped("RGNIX_ACME_DNS_PROPAGATION_DELAY_SECS", 0u64, 0, 600)
-                        });
+                        let delay_secs = cfg.dns_propagation_delay_secs.unwrap_or_else(acme_dns_prop_delay_env);
                         if delay_secs > 0 {
                             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
                         }
@@ -584,15 +901,15 @@ impl AcmeClient {
             let (_, mut fin) = s.json(&fin_u, Some(&json!({"csr": base64url(&req.build().to_der()?)}))).await?;
             if let Some(u) = ou.filter(|_| fin["certificate"].as_str().is_none()) { fin = s.poll(&u, |v| v["certificate"].as_str().is_some()).await?; }
             let (cp, kp) = (s.req(&s.u(&fin, "certificate")?, None).await?.2, dk.private_key_to_pem_pkcs8()?);
-            let (cert, dp) = (Arc::new(Certificate::parse(&cp, &kp)?), cfg.storage_dir.join("certs").join(domain_dir_name(d)?));
-            run! { cert.valid_time(); cert.validate_name(d); write_priv(&dp.join("fullchain.pem"), &cp); write_priv(&dp.join("privkey.pem"), &kp); }
+            let cert = Arc::new(Certificate::parse(&cp, &kp)?);
+            run! { cert.valid_time(); cert.validate_name(d); self.5.save_certificate(d, &cp, &kp); }
             st.set_issued(d, cert.clone());
             Ok(cert)
         };
         pub async fn sync_domain(&self, d: &str) -> Result<bool> => {
             let ts = |t: &openssl::asn1::Asn1TimeRef| Asn1Time::from_unix(0).and_then(|e| e.diff(t)).ok().map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
-            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs() as i64, self.0.renew_before_secs));
-            match load_cached_certificate(&self.0.storage_dir, d).filter(fresh) {
+            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs(), self.0.renew_before_secs));
+            match self.load_cached(d).filter(fresh) {
                 Some(c) => {
                     self.4.set_issued(d, c);
                     Ok(false)
@@ -605,10 +922,10 @@ impl AcmeClient {
         };
         pub async fn sync_all(&self) -> Vec<(String, Result<Cert>)> => {
             let ts = |t: &openssl::asn1::Asn1TimeRef| Asn1Time::from_unix(0).and_then(|e| e.diff(t)).ok().map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
-            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs() as i64, self.0.renew_before_secs));
+            let fresh = |c: &Cert| c.valid_time().is_ok() && ts(c.leaf.not_before()).zip(ts(c.leaf.not_after())).is_some_and(|(a, b)| !cert_needs_renewal_at_with_window(a, b, now_unix_secs(), self.0.renew_before_secs));
             let mut out = Vec::new();
             for d in &self.0.domains {
-                match load_cached_certificate(&self.0.storage_dir, d).filter(fresh) {
+                match self.load_cached(d).filter(fresh) {
                     Some(c) => self.4.set_issued(d, c),
                     None => out.push((d.clone(), self.obtain_certificate(d).await)),
                 }
@@ -620,6 +937,7 @@ impl AcmeClient {
 pub(crate) struct AcmeService {
     pub shared: Arc<crate::runtime::Shared>,
     pub config: AcmeConfig,
+    pub storage: Option<Arc<dyn AcmeStorage>>,
 }
 #[cfg(test)]
 pub(crate) fn cert_needs_renewal_at(nb: i64, na: i64, now: i64) -> bool {
@@ -632,7 +950,13 @@ impl crate::runtime::BackgroundService for AcmeService {
         let Some(st) = self.shared.acme.clone() else {
             return;
         };
-        let cli = match AcmeClient::new(self.config.clone(), st.clone()) {
+        let cli = match &self.storage {
+            Some(storage) => {
+                AcmeClient::new_with_storage(self.config.clone(), st.clone(), storage.clone())
+            }
+            None => AcmeClient::new(self.config.clone(), st.clone()),
+        };
+        let cli = match cli {
             Ok(c) => c,
             Err(e) => return log::error!("ACME init: {e:#}"),
         };
@@ -699,7 +1023,7 @@ fn sign_csr_for_test(csr_der: &[u8]) -> Result<Vec<u8>> {
     b.set_subject_name(req.subject_name())?;
     b.set_issuer_name(req.subject_name())?;
     b.set_pubkey(&pubkey)?;
-    let now = now_unix_secs() as i64;
+    let now = now_unix_secs();
     let (nb, na) = (
         Asn1Time::from_unix(now - 60)?,
         Asn1Time::from_unix(now + 90 * 86_400)?,
@@ -1016,5 +1340,63 @@ http {{
         assert_eq!(acme.poll_timeout_secs, Some(180));
         assert_eq!(acme.dns_propagation_delay_secs, Some(20));
         assert_eq!(acme.dns_command_timeout_secs, Some(90));
+    }
+
+    #[test]
+    fn acme_eab_jws_validation_and_custom_storage_trait() {
+        let key = generate_p256_key().unwrap();
+        let raw_hmac = [0x42u8; 32];
+        let hmac_b64 = base64url(&raw_hmac);
+        let jws =
+            build_eab_jws("kid-corp-01", &hmac_b64, "https://acme.corp/new-acct", &key).unwrap();
+        let prot: Value =
+            serde_json::from_slice(&decode_base64url(jws["protected"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(prot["alg"], "HS256");
+        assert_eq!(prot["kid"], "kid-corp-01");
+        assert_eq!(prot["url"], "https://acme.corp/new-acct");
+        assert!(!jws["signature"].as_str().unwrap().is_empty());
+
+        let half_cfg = AcmeConfig {
+            eab_kid: Some("only-kid".into()),
+            ..Default::default()
+        };
+        assert!(half_cfg.validate().is_err());
+
+        let valid_cfg = AcmeConfig {
+            eab_kid: Some("kid-corp-01".into()),
+            eab_hmac_key: Some(hmac_b64),
+            dns_webhook_header: Some("X-Api-Key".into()),
+            dns_webhook_token: Some("secret-token".into()),
+            ..Default::default()
+        };
+        assert!(valid_cfg.validate().is_ok());
+
+        struct MemoryAcmeStorage(Mutex<Option<Vec<u8>>>);
+        impl AcmeStorage for MemoryAcmeStorage {
+            fn load_or_create_account_key(&self) -> Result<Vec<u8>> {
+                let mut g = self.0.lock().unwrap();
+                if let Some(pem) = g.as_ref() {
+                    return Ok(pem.clone());
+                }
+                let pem = generate_p256_key()?.private_key_to_pem_pkcs8()?;
+                *g = Some(pem.clone());
+                Ok(pem)
+            }
+            fn load_certificate(&self, _domain: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+                Ok(None)
+            }
+            fn save_certificate(
+                &self,
+                _domain: &str,
+                _fullchain_pem: &[u8],
+                _privkey_pem: &[u8],
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mem = Arc::new(MemoryAcmeStorage(Mutex::new(None)));
+        let _cli = AcmeClient::new_with_storage(valid_cfg, AcmeState::new(), mem.clone()).unwrap();
+        assert!(mem.0.lock().unwrap().is_some());
     }
 }

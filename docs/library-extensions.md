@@ -22,6 +22,10 @@ let extensions = RuntimeExtensions::new()
     .with_admin_extension(Arc::new(my_admin_routes))
     .with_admission_hook(Arc::new(my_admission_policy))
     .with_admin_tls_source(Arc::new(my_spiffe_cert_source))
+    .with_mcp_hook(Arc::new(my_mcp_governance))
+    .with_operator_mutator(Arc::new(my_gateway_manifest_mutator))
+    .with_acme_storage(Arc::new(my_shared_acme_storage))
+    .with_metric_provider(Arc::new(my_prometheus_provider))
     .with_background_service("kms-rotator", Arc::new(my_bg_task));
 
 serve_with_extensions(
@@ -40,9 +44,9 @@ Standard `rgnix::runtime::serve(...)` delegates to `serve_with_extensions(..., R
 
 ### Reusing the Built-in CLI (`rgnix::cli`)
 
-Downstream binaries do not need to copy `src/main.rs`. Parse `rgnix::ext::Cli` (or embed `rgnix::ext::Command`) and dispatch through `rgnix::ext::run_cli_with_extensions(cli, extensions, mcp_hook)`, which automatically threads `RuntimeExtensions` and `McpGovernanceHook` into `serve`, `gateway`, `ingress`, `mcp`, `defense`, and `history` subcommands.
+Downstream binaries do not need to copy `src/main.rs`. Parse `rgnix::ext::Cli` (or embed `rgnix::ext::Command`) and dispatch through `rgnix::ext::run_cli_with_runtime_extensions(cli, extensions)` (or `run_cli_with_extensions(cli, extensions, mcp_hook)`), which automatically threads `RuntimeExtensions` across **every** stateful subcommand: `serve`, `gateway`, `ingress`, `operator`, `xdp`, `migrate`, `mcp`, `defense`, and `history`.
 
-For multi-distribution Kubernetes coexistence, `rgnix operator`, `rgnix gateway`, and `rgnix ingress` accept `--controller-name` (`RGNIX_CONTROLLER_NAME` / `RGNIX_INGRESS_CONTROLLER_NAME`) and `--field-manager` (`RGNIX_OPERATOR_FIELD_MANAGER`).
+For multi-distribution Kubernetes coexistence and least-privilege RBAC, `rgnix operator`, `rgnix gateway`, `rgnix ingress`, `rgnix mcp`, `rgnix rgl wait`, and `rgnix defense` accept `--controller-name` (`RGNIX_CONTROLLER_NAME` / `RGNIX_INGRESS_CONTROLLER_NAME`), `--field-manager` (`RGNIX_FIELD_MANAGER` / `RGNIX_OPERATOR_FIELD_MANAGER` / `RGNIX_DEFENSE_FIELD_MANAGER`), `--allowed-secret-name` (`RGNIX_ALLOWED_SECRET_NAMES`, polling individual `Secret` objects via `GET` instead of collection `LIST`/`WATCH`), and `--no-gateway-class-status` (automatically injected by the Operator onto data-plane Pods).
 
 ## Extension Seams
 
@@ -82,14 +86,16 @@ Implement `McpGovernanceHook` to customize `initialize` metadata (`server_name`,
 
 ### 5. Admin Routes & Custom Console (`AdminExtension`)
 
-Attach an `AdminExtension` via `RuntimeExtensions::with_admin_extension(...)` to mount extra `/v1/*` routes (such as approval or audit-verification endpoints) behind `rgnix`'s existing authentication, bounded body/response limits, and `AuditSink` pipeline, or supply custom `/ui` HTML rendered with hash-pinned CSP headers. Built-in `/v1/*` routes always take precedence over extensions.
+Attach an `AdminExtension` via `RuntimeExtensions::with_admin_extension(...)` to mount extra authenticated routes (under `/v1/*` or any non-built-in prefix such as `/v2/*` or `/api/*`) behind `rgnix`'s existing authentication, bounded body/response limits, and `AuditSink` pipeline, or supply custom `/ui` HTML rendered with hash-pinned CSP headers (automatically hashing every inline `<script>` / `<script type="module">` block). Built-in `/healthz`, `/readyz`, `/metrics`, `/ui`, and `/v1/*` routes always take precedence over extensions.
 
-### 6. Validating Admission & Dynamic TLS (`AdmissionHook`, `CertificateSource`, `BackgroundService`)
+### 6. Validating Admission, Dynamic TLS & Control-Plane Services (`AdmissionHook`, `CertificateSource`, `BackgroundService`)
 
-- **`AdmissionHook`:** Runs after built-in Gateway/Ingress admission checks, merges extra warnings or denies with a custom status code, and records every allow/deny decision to `AuditSink`.
-- **`CertificateSource`:** Supplies PEM certificate chains and keys for Admin and Admission listeners (e.g., Vault PKI, SPIFFE Workload API, or KMS) without writing private keys to disk.
-- **`BackgroundService`:** Register custom async control-plane tasks via `with_background_service(name, svc)` so they share the `ControlGroup` reactor and `ShutdownWatch` graceful shutdown lifecycle.
-- **Standalone Defense History:** `defense::cli::WriteGuard` supports `with_history_cipher(...)` and `with_audit_sink(...)` with exclusive `flock` locking so standalone WAF policy backups and rollbacks share the same encryption and audit guarantees.
+- **`AdmissionHook`:** Runs on `CREATE`, `UPDATE`, and `DELETE` across Gateway/Ingress resources (`Gateway`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `BackendTLSPolicy`, `ReferenceGrant`, `RoutePolicy`, `SecurityPolicy`, `GatewayProxyConfig`, and `Ingress`), merges extra warnings or denies with a custom status code, and records every allow/deny decision to `AuditSink`.
+- **`CertificateSource`:** Supplies PEM certificate chains and keys for Admin, Admission, Operator, and XDP management listeners (e.g., Vault PKI, SPIFFE Workload API, or KMS) without writing private keys to disk.
+- **`BackgroundService` & `BackgroundContext`:** Register custom async control-plane tasks via `with_background_service(name, svc)` so they share the `ControlGroup` reactor and `ShutdownWatch` graceful shutdown lifecycle; override `start_with_context(ctx)` to read `ctx.shared` (`Option<Arc<Shared>>`) when inspecting runtime snapshots or telemetry.
+- **`ManifestMutator` & `DesiredGatewayResources`:** Attach via `with_operator_mutator(...)` to inject custom labels, annotations, sidecars, or service/HPA/PDB mutations into Operator-provisioned Gateway manifests before Server-Side Apply.
+- **`AcmeStorage` & `MetricProvider`:** Plug distributed/encrypted ACME account & leaf certificate persistence (`with_acme_storage(...)`, defaulting to `FileAcmeStorage`) and custom rollout metric gate evaluators (`with_metric_provider(...)`).
+- **Standalone Defense & XDP History:** `defense::cli::WriteGuard` and `xdp` history journals support `HistoryCipher` and `AuditSink` with exclusive `flock` locking and `0o600` atomic writes.
 
 ## Runtime Tunables Registry & `GatewayProxyConfig` Security Boundary
 

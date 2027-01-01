@@ -547,6 +547,74 @@ def main() -> None:
     )
     assert find_one(null_docs, "Deployment", "nullsafe")
 
+    # 10. Multi-distribution coexistence & enterprise Helm knobs:
+    #     controllerName, fieldManager, binaryName, clusterDomain, createIngressClass=false,
+    #     rbac.create=false, allowedSecretNames CLI propagation, decoupled operator.dataPlane.adminPort,
+    #     serviceAccountNamespaces, and operator dataplane ClusterRole omitting gatewayclasses/status.
+    dist_op = render(
+        "acme-op",
+        "rgnix-system",
+        "mode=operator",
+        "controllerName=acme.io/gateway-controller",
+        "fieldManager=acme-operator",
+        "binaryName=acme-gw",
+        "clusterDomain=corp.local",
+        "operator.dataPlane.adminPort=19090",
+        "operator.dataPlane.serviceAccountNamespaces={team-x,team-y}",
+    )
+    dist_gc = find_one(dist_op, "GatewayClass", "rgnix")
+    assert dist_gc["spec"]["controllerName"] == "acme.io/gateway-controller"
+    dist_op_c = find_one(dist_op, "Deployment", "acme-op")["spec"]["template"]["spec"]["containers"][0]
+    dist_op_args = dist_op_c["args"]
+    for flag in (
+        "--controller-name=acme.io/gateway-controller",
+        "--field-manager=acme-operator",
+        "--data-plane-binary-name=acme-gw",
+        "--admin-port=19090",
+    ):
+        assert flag in dist_op_args, f"missing {flag} in {dist_op_args}"
+    assert dist_op_c["lifecycle"]["preStop"]["exec"]["command"][0] == "acme-gw"
+    dist_env = {e["name"]: e.get("value") for e in dist_op_c["env"]}
+    assert dist_env.get("RGNIX_K8S_CLUSTER_DOMAIN") == "corp.local"
+    for ns in ("rgnix-system", "team-x", "team-y"):
+        find_one(dist_op, "ServiceAccount", "acme-op-dataplane", ns)
+    dp_cr_dist = find_one(dist_op, "ClusterRole", "rgnix-system-acme-op-dataplane")
+    for rule in dp_cr_dist["rules"]:
+        assert "gatewayclasses/status" not in rule.get("resources", []), (
+            f"operator dataplane ClusterRole must not request gatewayclasses/status: {rule}"
+        )
+
+    # Named secret propagation into CLI args across gateway, ingress, and operator modes.
+    for mode in ("gateway", "ingress", "operator"):
+        named_docs = render(
+            "named",
+            "edge",
+            f"mode={mode}",
+            "watchNamespaces={app-ns}",
+            "rbac.allowedSecretNames={tls-edge,jwt-jwks}",
+        )
+        named_args = find_one(named_docs, "Deployment", "named")["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert "--allowed-secret-name=tls-edge" in named_args, (mode, named_args)
+        assert "--allowed-secret-name=jwt-jwks" in named_args, (mode, named_args)
+
+    # rbac.create=false and createIngressClass=false omit RBAC and IngressClass objects cleanly.
+    no_rbac_docs = render(
+        "norbac",
+        "edge",
+        "mode=ingress",
+        "rbac.create=false",
+        "createIngressClass=false",
+        "controllerName=acme.io/ingress-controller",
+        "fieldManager=acme-ingress",
+    )
+    for forbidden_kind in ("ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding", "IngressClass"):
+        assert not by_kind(no_rbac_docs, forbidden_kind), (
+            f"expected no {forbidden_kind} when rbac.create=false & createIngressClass=false"
+        )
+    no_rbac_args = find_one(no_rbac_docs, "Deployment", "norbac")["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--controller-name=acme.io/ingress-controller" in no_rbac_args
+    assert "--field-manager=acme-ingress" in no_rbac_args
+
     print("PASS: Helm mode/TLS/admission/RBAC/experiment/OpenShift/operator/XDP matrix tests passed")
 
 

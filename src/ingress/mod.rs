@@ -44,8 +44,13 @@ pub struct Options {
     pub cache_zone: Option<crate::cache::ZoneConfig>,
     pub upload_temp_dir: Option<std::path::PathBuf>,
     pub secret_label_selector: Option<String>,
+    /// Optional explicit Secret names to fetch via individual `GET` calls instead of
+    /// collection `LIST`/`WATCH` (compatible with Kubernetes RBAC `resourceNames` Roles).
+    pub allowed_secret_names: Vec<String>,
     /// Optional IngressClass `spec.controller` override (defaults to `rgnix.io/ingress-controller`).
     pub controller_name: Option<String>,
+    /// Optional Server-Side Apply / patch `fieldManager` override.
+    pub field_manager: Option<String>,
 }
 
 impl Options {
@@ -54,6 +59,13 @@ impl Options {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(CONTROLLER)
+    }
+
+    pub fn effective_field_manager(&self) -> &str {
+        self.field_manager
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rgnix-ingress")
     }
 }
 
@@ -70,7 +82,9 @@ impl Options {
             cache_zone: None,
             upload_temp_dir: None,
             secret_label_selector: None,
+            allowed_secret_names: vec![],
             controller_name: None,
+            field_manager: None,
         }
     }
 }
@@ -80,6 +94,8 @@ struct Stores {
     services: Vec<Store<Service>>,
     slices: Vec<Store<EndpointSlice>>,
     secrets: Vec<Store<Secret>>,
+    named_secrets: Option<Arc<std::sync::Mutex<Vec<Arc<Secret>>>>>,
+    named_secrets_ready: Option<watch::Receiver<bool>>,
     maps: Vec<Store<ConfigMap>>,
 }
 #[derive(Clone)]
@@ -252,18 +268,100 @@ impl Stores {
             futures::future::try_join_all(self.secrets.iter().map(|s| s.wait_until_ready())),
             futures::future::try_join_all(self.maps.iter().map(|s| s.wait_until_ready()))
         )?;
+        if let Some(rx) = &self.named_secrets_ready {
+            let mut rx = rx.clone();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
         Ok(())
     }
     fn snapshot(&self) -> Resources {
+        let secrets = if let Some(named) = &self.named_secrets {
+            named.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            self.secrets.iter().flat_map(|s| s.state()).collect()
+        };
         Resources {
             ingresses: self.ingresses.iter().flat_map(|s| s.state()).collect(),
             classes: self.classes.state(),
             services: self.services.iter().flat_map(|s| s.state()).collect(),
             slices: self.slices.iter().flat_map(|s| s.state()).collect(),
-            secrets: self.secrets.iter().flat_map(|s| s.state()).collect(),
+            secrets,
             maps: self.maps.iter().flat_map(|s| s.state()).collect(),
         }
     }
+}
+
+type NamedSecretCache = Arc<std::sync::Mutex<Vec<Arc<Secret>>>>;
+
+fn spawn_named_secret_poller(
+    client: Client,
+    namespaces: Vec<String>,
+    names: Vec<String>,
+    changed: watch::Sender<()>,
+    mut shutdown: crate::runtime::ShutdownWatch,
+    telemetry: Arc<crate::telemetry::Telemetry>,
+) -> (NamedSecretCache, watch::Receiver<bool>) {
+    let store = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = store.clone();
+    let (ready_tx, ready_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let poll_secs =
+            crate::runtime::env_parse_clamped("RGNIX_SECRET_POLL_INTERVAL_SECS", 10u64, 2, 300);
+        let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut status = telemetry.controller.watch("Secret");
+        let mut prev_rv: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tick.tick() => {
+                    let mut next = Vec::new();
+                    let mut next_rv = BTreeMap::new();
+                    let mut any_err = false;
+                    for ns in &namespaces {
+                        let api: Api<Secret> = Api::namespaced(client.clone(), ns);
+                        for nm in &names {
+                            match tokio::time::timeout(Duration::from_secs(5), api.get_opt(nm)).await {
+                                Ok(Ok(Some(sec))) => {
+                                    next_rv.insert((ns.clone(), nm.clone()), sec.metadata.resource_version.clone());
+                                    next.push(Arc::new(sec));
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(e)) => {
+                                    any_err = true;
+                                    telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                    log::warn!("Ingress named Secret GET {ns}/{nm}: {e}");
+                                }
+                                Err(_) => {
+                                    any_err = true;
+                                    telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                    log::warn!("Ingress named Secret GET {ns}/{nm} timed out");
+                                }
+                            }
+                        }
+                    }
+                    status.healthy(!any_err);
+                    status.synchronized(true);
+                    let first = !*ready_tx.borrow();
+                    if !any_err || first {
+                        *output.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                        if first {
+                            let _ = ready_tx.send(true);
+                        }
+                        if first || next_rv != prev_rv {
+                            prev_rv = next_rv;
+                            let _ = changed.send(());
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (store, ready_rx)
 }
 
 pub async fn run(
@@ -293,15 +391,38 @@ pub async fn run(
         shutdown: shutdown.clone(),
         telemetry: shared.telemetry.clone(),
     };
+    let (secrets, named_secrets, named_secrets_ready) = if options.allowed_secret_names.is_empty() {
+        (
+            scope.watch_ns_with_selector(
+                &options.namespaces,
+                options.secret_label_selector.as_deref(),
+            ),
+            None,
+            None,
+        )
+    } else {
+        let mut secret_ns = options.namespaces.clone();
+        if secret_ns.is_empty() {
+            secret_ns.push(options.publish_namespace.clone());
+        }
+        let (st, rx) = spawn_named_secret_poller(
+            client.clone(),
+            secret_ns,
+            options.allowed_secret_names.clone(),
+            scope.changed.clone(),
+            shutdown.clone(),
+            shared.telemetry.clone(),
+        );
+        (vec![], Some(st), Some(rx))
+    };
     let stores = Stores {
         ingresses: scope.watch_ns(&options.namespaces),
         classes: scope.watch_all(),
         services: scope.watch_ns(&with_controller),
         slices: scope.watch_ns(&options.namespaces),
-        secrets: scope.watch_ns_with_selector(
-            &options.namespaces,
-            options.secret_label_selector.as_deref(),
-        ),
+        secrets,
+        named_secrets,
+        named_secrets_ready,
         maps: scope.watch_ns(&with_controller),
     };
     tokio::select! {_=shutdown.changed()=>return Ok(()),ready=stores.ready()=>ready?}

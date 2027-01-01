@@ -31,15 +31,47 @@ impl Rollback {
     }
 }
 fn metric_gate_fresh_secs() -> u64 {
-    crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_FRESH_SECS", 60u64, 5, 3600)
+    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_FRESH_SECS", 60u64, 5, 3600)
+    })
 }
 
 fn metric_gate_poll_secs() -> u64 {
-    crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_POLL_SECS", 5u64, 1, 300)
+    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_POLL_SECS", 5u64, 1, 300)
+    })
 }
 
 fn metric_gate_concurrency() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_CONCURRENCY", 8usize, 1, 64)
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_METRIC_GATE_CONCURRENCY", 8usize, 1, 64)
+    })
+}
+
+fn metric_gate_allowed_cidrs() -> &'static [ipnet::IpNet] {
+    static CIDRS: std::sync::OnceLock<Vec<ipnet::IpNet>> = std::sync::OnceLock::new();
+    CIDRS.get_or_init(|| {
+        std::env::var("RGNIX_METRIC_GATE_ALLOW_CIDRS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Pluggable rollout metric gate evaluator for custom backends (e.g. direct Prometheus/Datadog/OpenTelemetry SDKs).
+#[async_trait::async_trait]
+pub trait MetricProvider: Send + Sync {
+    /// Returns `true` when this provider evaluates the named metric gate.
+    fn handles_gate(&self, name: &str) -> bool;
+    /// Evaluates the named metric gate (`Some(true)` = pass, `Some(false)` = fail, `None` = unavailable).
+    async fn evaluate(&self, name: &str) -> Option<bool>;
 }
 
 pub struct Observation {
@@ -339,6 +371,9 @@ mod tests {
                             timeout_secs: None,
                             max_bytes: None,
                             ca_file: None,
+                            method: None,
+                            body: None,
+                            headers: BTreeMap::new(),
                             custom_client: None,
                         },
                     )]),
@@ -352,7 +387,7 @@ mod tests {
             .active
             .store(make_controls("digest-old", 0.0));
         let (_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let poller = Poller(shared.clone());
+        let poller = Poller::new(shared.clone());
         let poll_task = tokio::spawn(async move { poller.poll_once(&mut shutdown_rx).await });
 
         // Wait until the probe with old controls is in-flight, then hot-reload max = 2.0.
@@ -373,7 +408,7 @@ mod tests {
 
         // Next poll with new controls (max = 2.0) evaluates value 1 as passing.
         let (_tx2, mut shutdown_rx2) = tokio::sync::watch::channel(false);
-        let poller2 = Poller(shared.clone());
+        let poller2 = Poller::new(shared.clone());
         assert!(poller2.poll_once(&mut shutdown_rx2).await);
         assert!(!rollout.rolled_back());
         let diag = diagnostic(&shared, ["orders"]);
@@ -484,6 +519,122 @@ mod tests {
         }
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn metric_gate_supports_post_body_headers_and_custom_metric_provider() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let ok = req.starts_with("POST /query ")
+                    && req.to_ascii_lowercase().contains("x-scope-orgid: tenant-a")
+                    && req.contains(r#"{"q":"err_rate"}"#);
+                let body = if ok {
+                    r#"{"val":0.5}"#
+                } else {
+                    r#"{"val":99.0}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("metrics-post.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "gates": {
+                    "post_gate": {
+                        "url": format!("http://{addr}/query"),
+                        "method": "POST",
+                        "body": r#"{"q":"err_rate"}"#,
+                        "headers": {
+                            "Content-Type": "application/json",
+                            "X-Scope-OrgID": "tenant-a"
+                        },
+                        "pointer": "/val",
+                        "max": 1.0
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let metrics = Metrics::load(Some(&cfg_path)).unwrap();
+        crate::tls_policy::init_crypto_provider();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(metrics.evaluate("post_gate", &client).await, Some(true));
+        srv.abort();
+
+        // Custom MetricProvider evaluates gates without HTTP config.
+        struct FakeProvider;
+        #[async_trait::async_trait]
+        impl MetricProvider for FakeProvider {
+            fn handles_gate(&self, name: &str) -> bool {
+                name == "custom_slo"
+            }
+            async fn evaluate(&self, _name: &str) -> Option<bool> {
+                Some(true)
+            }
+        }
+        let shared = crate::runtime::Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![]));
+        let policy = crate::rollout::Policy::parse(
+            &serde_json::json!({
+                "revision": "rev-custom",
+                "backends": [
+                    {"service": "stable:80", "weight": 50},
+                    {"service": "canary:80", "weight": 50}
+                ],
+                "rollback": {
+                    "fallback": "stable:80",
+                    "min_requests": 100,
+                    "error_percent": 50,
+                    "window_seconds": 60,
+                    "max_p95_ms": 200,
+                    "latency_percentile": 99
+                },
+                "metric_gates": ["custom_slo"],
+                "metric_rollback": {
+                    "consecutive_failures": 1,
+                    "failure_seconds": 0,
+                    "unavailable": "pause"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            policy
+                .rollback
+                .as_ref()
+                .unwrap()
+                .effective_latency_percentile(),
+            99
+        );
+        let _rollout = shared.rollouts.get(
+            "ns/app",
+            "uid-c",
+            policy,
+            BTreeMap::from([
+                ("stable:80".into(), "stable".into()),
+                ("canary:80".into(), "canary".into()),
+            ]),
+        );
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let poller = Poller::with_provider(shared.clone(), Some(Arc::new(FakeProvider)));
+        assert!(poller.poll_once(&mut rx).await);
+        let diag = diagnostic(&shared, ["custom_slo"]);
+        assert_eq!(diag["custom_slo"]["passed"], true);
+    }
 }
 
 const DEFAULT_TIMEOUT_SECS: u64 = 2;
@@ -506,20 +657,68 @@ pub struct Gate {
     pub max_bytes: Option<usize>,
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
+    /// HTTP method (`GET` or `POST`, default `GET`).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Optional request body (for `POST` queries such as Datadog / GraphQL / Elastic).
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Optional extra HTTP headers (e.g. `Content-Type`, `X-Scope-OrgID`, `DD-API-KEY`).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(skip)]
     custom_client: Option<reqwest::Client>,
 }
 
-fn build_ca_client(ca_path: &Path) -> Result<reqwest::Client> {
-    let certs = crate::controls::load_ca_certs(ca_path, "metric gate")?;
+fn build_ca_client(
+    ca_path: Option<&Path>,
+    pin: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<reqwest::Client> {
     crate::tls_policy::init_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
-    for cert in certs {
-        builder = builder.add_root_certificate(cert);
+    if let Some(path) = ca_path {
+        for cert in crate::controls::load_ca_certs(path, "metric gate")? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if let Some((host, addrs)) = pin {
+        builder = builder.resolve_to_addrs(host, addrs);
     }
     Ok(builder.build()?)
+}
+
+fn is_cloud_imds_ip(ip: std::net::IpAddr) -> bool {
+    match crate::identity::canonical_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o == [169, 254, 169, 254] || o == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(v6) => v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
+    }
+}
+
+pub(crate) fn is_forbidden_metric_gate_ip(ip: std::net::IpAddr) -> bool {
+    let canon = crate::identity::canonical_ip(ip);
+    if is_cloud_imds_ip(canon) {
+        return true;
+    }
+    let restricted = match canon {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xffc0) == 0xfe80
+        }
+    };
+    if !restricted {
+        return false;
+    }
+    !metric_gate_allowed_cidrs()
+        .iter()
+        .any(|net| net.contains(&canon))
 }
 
 fn is_forbidden_metric_gate_host(url: &url::Url) -> bool {
@@ -531,26 +730,8 @@ fn is_forbidden_metric_gate_host(url: &url::Url) -> bool {
                 "metadata.google.internal" | "metadata.goog" | "instance-data"
             )
         }
-        Some(url::Host::Ipv4(v4)) => {
-            let o = v4.octets();
-            v4.is_unspecified()
-                || v4.is_link_local()
-                || o == [169, 254, 169, 254]
-                || o == [100, 100, 100, 200]
-        }
-        Some(url::Host::Ipv6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                let o = v4.octets();
-                return v4.is_unspecified()
-                    || v4.is_link_local()
-                    || o == [169, 254, 169, 254]
-                    || o == [100, 100, 100, 200];
-            }
-            let s = v6.segments();
-            v6.is_unspecified()
-                || (s[0] & 0xffc0) == 0xfe80
-                || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-        }
+        Some(url::Host::Ipv4(v4)) => is_forbidden_metric_gate_ip(v4.into()),
+        Some(url::Host::Ipv6(v6)) => is_forbidden_metric_gate_ip(v6.into()),
         None => true,
     }
 }
@@ -621,6 +802,31 @@ impl Metrics {
                     "metric gate max_bytes must be {MIN_MAX_BYTES}..={MAX_MAX_BYTES}"
                 );
             }
+            if let Some(m) = &gate.method {
+                ensure!(
+                    matches!(m.to_ascii_uppercase().as_str(), "GET" | "POST"),
+                    "metric gate method must be GET or POST"
+                );
+            }
+            if let Some(b) = &gate.body {
+                ensure!(
+                    b.len() <= 64 * 1024,
+                    "metric gate body must be <= 65536 bytes"
+                );
+                let is_post = gate
+                    .method
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+                ensure!(is_post, "metric gate body requires method=POST");
+            }
+            ensure!(
+                gate.headers.len() <= 16,
+                "metric gate supports at most 16 custom headers"
+            );
+            for (k, v) in &gate.headers {
+                http::header::HeaderName::from_bytes(k.as_bytes())?;
+                http::header::HeaderValue::from_str(v)?;
+            }
             if let Some(ca_path) = &gate.ca_file {
                 ensure!(
                     url.scheme() == "https",
@@ -637,7 +843,7 @@ impl Metrics {
                 } else {
                     ca_path.clone()
                 };
-                gate.custom_client = Some(build_ca_client(&resolved)?);
+                gate.custom_client = Some(build_ca_client(Some(&resolved), None)?);
                 gate.ca_file = Some(resolved);
             }
         }
@@ -655,18 +861,54 @@ impl Metrics {
             .unwrap_or(DEFAULT_MAX_BYTES)
             .clamp(MIN_MAX_BYTES, MAX_MAX_BYTES);
         let result = async {
+            let parsed = url::Url::parse(&gate.url)?;
+            ensure!(
+                !is_forbidden_metric_gate_host(&parsed),
+                "metric gate SSRF blocked"
+            );
             let owned_client;
-            let http_client = if let Some(custom) = &gate.custom_client {
+            let http_client = if let Some(url::Host::Domain(host)) = parsed.host() {
+                let port = parsed
+                    .port_or_known_default()
+                    .ok_or_else(|| anyhow::anyhow!("metric gate missing port"))?;
+                let addrs: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((host, port)).await?.collect();
+                ensure!(
+                    !addrs.is_empty(),
+                    "metric gate host resolved to no addresses"
+                );
+                ensure!(
+                    addrs.iter().all(|a| !is_forbidden_metric_gate_ip(a.ip())),
+                    "metric gate SSRF blocked: resolved to forbidden IP"
+                );
+                owned_client = build_ca_client(gate.ca_file.as_deref(), Some((host, &addrs)))?;
+                &owned_client
+            } else if let Some(custom) = &gate.custom_client {
                 custom
             } else if let Some(ca_path) = &gate.ca_file {
-                owned_client = build_ca_client(ca_path)?;
+                owned_client = build_ca_client(Some(ca_path), None)?;
                 &owned_client
             } else {
                 client
             };
-            let mut request = http_client.get(&gate.url).timeout(timeout);
+            let is_post = gate
+                .method
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+            let mut request = if is_post {
+                http_client.post(&gate.url)
+            } else {
+                http_client.get(&gate.url)
+            }
+            .timeout(timeout);
             if let Some(token) = &gate.bearer_token {
                 request = request.bearer_auth(token);
+            }
+            for (k, v) in &gate.headers {
+                request = request.header(k.as_str(), v.as_str());
+            }
+            if let Some(body) = &gate.body {
+                request = request.body(body.clone());
             }
             let mut response = request.send().await?.error_for_status()?;
             ensure!(
@@ -709,7 +951,26 @@ impl Metrics {
     }
 }
 
-pub struct Poller(pub std::sync::Arc<crate::runtime::Shared>);
+pub struct Poller {
+    pub shared: std::sync::Arc<crate::runtime::Shared>,
+    pub provider: Option<std::sync::Arc<dyn MetricProvider>>,
+}
+
+impl Poller {
+    pub fn new(shared: std::sync::Arc<crate::runtime::Shared>) -> Self {
+        Self {
+            shared,
+            provider: None,
+        }
+    }
+
+    pub fn with_provider(
+        shared: std::sync::Arc<crate::runtime::Shared>,
+        provider: Option<std::sync::Arc<dyn MetricProvider>>,
+    ) -> Self {
+        Self { shared, provider }
+    }
+}
 
 pub fn diagnostic<'a>(
     shared: &crate::runtime::Shared,
@@ -731,18 +992,34 @@ pub fn diagnostic<'a>(
 impl Poller {
     pub(crate) async fn poll_once(&self, shutdown: &mut crate::runtime::ShutdownWatch) -> bool {
         use futures::{StreamExt, stream};
-        let state = self.0.controls.active.load_full();
-        let names: Vec<_> = state.metrics.gates.keys().cloned().collect();
+        let state = self.shared.controls.active.load_full();
+        let mut name_set: std::collections::BTreeSet<String> =
+            state.metrics.gates.keys().cloned().collect();
+        if let Some(provider) = &self.provider {
+            for rollout in self.shared.rollouts.active() {
+                for g in &rollout.policy.metric_gates {
+                    if provider.handles_gate(g) {
+                        name_set.insert(g.clone());
+                    }
+                }
+            }
+        }
+        let names: Vec<String> = name_set.iter().cloned().collect();
         let mut checks = stream::iter(names.into_iter().map(|name| {
             let state = state.clone();
-            let client = self.0.auth_client().clone();
+            let client = self.shared.auth_client().clone();
+            let provider = self.provider.clone();
             async move {
-                let passed = state.metrics.evaluate(&name, &client).await;
+                let passed = if let Some(p) = provider.filter(|p| p.handles_gate(&name)) {
+                    p.evaluate(&name).await
+                } else {
+                    state.metrics.evaluate(&name, &client).await
+                };
                 (name, passed, Instant::now())
             }
         }))
         .buffer_unordered(metric_gate_concurrency());
-        let is_active = || self.0.controls.active.load().digest == state.digest;
+        let is_active = || self.shared.controls.active.load().digest == state.digest;
         loop {
             let result =
                 tokio::select! { _=shutdown.changed()=>return false, result=checks.next()=>result };
@@ -755,12 +1032,11 @@ impl Poller {
             }
             // Commit each gate observation immediately and evaluate referencing rollouts
             // incrementally so one slow/timed-out gate cannot stall or expire fast gates.
-            let results = self
-                .0
+            let mut results = self
+                .shared
                 .metric_results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let mut results = results;
             if !is_active() {
                 return true;
             }
@@ -772,7 +1048,7 @@ impl Poller {
                     checked,
                 },
             );
-            for rollout in self.0.rollouts.active() {
+            for rollout in self.shared.rollouts.active() {
                 if !is_active() {
                     return true;
                 }
@@ -780,7 +1056,7 @@ impl Poller {
                     continue;
                 }
                 if rollout.evaluate_metrics_checked(&state.digest, &results, is_active) {
-                    self.0.telemetry.rollbacks.inc();
+                    self.shared.telemetry.rollbacks.inc();
                     log::warn!(
                         "external metric triggered rollback for {} revision {}",
                         rollout.owner,
@@ -791,12 +1067,12 @@ impl Poller {
         }
         if is_active() {
             let mut results = self
-                .0
+                .shared
                 .metric_results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if is_active() {
-                results.retain(|name, _| state.metrics.gates.contains_key(name));
+                results.retain(|name, _| name_set.contains(name));
             }
         }
         true

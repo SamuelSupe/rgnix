@@ -675,6 +675,28 @@ pub(super) fn convert_with_ports(
     http_port: u16,
     https_port: u16,
 ) -> Result<Value> {
+    convert_with_options(p, o, c, g, d, crd, http_port, https_port, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_with_options(
+    p: &Path,
+    o: Option<&Path>,
+    c: St,
+    g: St,
+    d: St,
+    crd: bool,
+    http_port: u16,
+    https_port: u16,
+    controller_name: Option<&str>,
+) -> Result<Value> {
+    let controller = match controller_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cn) => {
+            gateway::validate_controller_name(cn)?;
+            cn
+        }
+        None => gateway::CONTROLLER,
+    };
     req(
         tenancy::dns_subdomain_name(c)
             && tenancy::dns_subdomain_name(g)
@@ -718,7 +740,7 @@ pub(super) fn convert_with_ports(
         }
     }
     let mut items = Vec::with_capacity(ings.len() * 2 + 4);
-    items.push(Out::Raw(json!({"apiVersion": GW, "kind": "GatewayClass", "metadata": {"name": c}, "spec": {"controllerName": gateway::CONTROLLER}})));
+    items.push(Out::Raw(json!({"apiVersion": GW, "kind": "GatewayClass", "metadata": {"name": c}, "spec": {"controllerName": controller}})));
     let merged = m.collect_canaries(&ings);
     let (mut defs, mut hostless, mut claims) = (
         HashMap::<St, usize>::new(),

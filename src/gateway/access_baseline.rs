@@ -9,11 +9,7 @@ use super::{
 use crate::{model::Settings, security::jwt::Jwt, tls_policy::PqcMode};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,9 +225,7 @@ pub struct CompiledAccessBaseline {
 }
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    crate::controls::now_unix_secs()
 }
 
 impl CompiledAccessBaseline {
@@ -325,6 +319,7 @@ impl CompiledAccessBaseline {
                     .iter()
                     .map(|h| h.trim().to_ascii_lowercase())
                     .collect(),
+                ..Default::default()
             };
             auth.validate()?;
             Some(auth)

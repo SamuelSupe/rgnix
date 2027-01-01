@@ -117,7 +117,15 @@ impl Admission {
         let is_gateway_resource = (request["kind"]["group"] == "gateway.networking.k8s.io"
             && matches!(
                 request["kind"]["kind"].as_str(),
-                Some("Gateway" | "HTTPRoute" | "GRPCRoute")
+                Some(
+                    "Gateway"
+                        | "HTTPRoute"
+                        | "GRPCRoute"
+                        | "TLSRoute"
+                        | "TCPRoute"
+                        | "BackendTLSPolicy"
+                        | "ReferenceGrant"
+                )
             ))
             || (request["kind"]["group"] == crate::gateway::route_policy::POLICY_GROUP
                 && request["kind"]["kind"] == crate::gateway::route_policy::POLICY_KIND
@@ -130,6 +138,11 @@ impl Admission {
                 && request["kind"]["version"]
                     .as_str()
                     .is_none_or(|v| v == crate::gateway::security_policy::SECURITY_POLICY_VERSION))
+            || (request["kind"]["group"] == crate::gateway::proxy_config::PROXY_CONFIG_GROUP
+                && request["kind"]["kind"] == crate::gateway::proxy_config::PROXY_CONFIG_KIND
+                && request["kind"]["version"]
+                    .as_str()
+                    .is_none_or(|v| v == crate::gateway::proxy_config::PROXY_CONFIG_VERSION))
             || (request["kind"]["group"] == "" && request["kind"]["kind"] == "ConfigMap");
         let is_ingress_resource =
             request["kind"]["group"] == "networking.k8s.io" && request["kind"]["kind"] == "Ingress";
@@ -139,6 +152,27 @@ impl Admission {
             _ => return Err((400, "unsupported admission resource".into())),
         };
         if request["operation"] == "DELETE" {
+            if let Some(hook) = &self.hook {
+                let old = &request["oldObject"];
+                let ctx = AdmissionContext {
+                    path,
+                    kind: request["kind"]["kind"].as_str().unwrap_or(""),
+                    group: request["kind"]["group"].as_str().unwrap_or(""),
+                    operation: "DELETE",
+                    namespace: old["metadata"]["namespace"]
+                        .as_str()
+                        .or_else(|| request["namespace"].as_str()),
+                    username: request["userInfo"]["username"].as_str(),
+                    object: old,
+                    old_object: old,
+                };
+                match hook.validate(&ctx, &self.shared).await {
+                    AdmissionDecision::Allow { warnings } => return Ok(warnings),
+                    AdmissionDecision::Deny { code, message } => {
+                        return Err((code.clamp(400, 599), message));
+                    }
+                }
+            }
             return Ok(vec![]);
         }
         if !matches!(request["operation"].as_str(), Some("CREATE" | "UPDATE")) {

@@ -351,12 +351,28 @@ fn serve_full<'a>(
             })
             && !response.headers().contains_key("alt-svc")
         {
-            let alt_svc = if public_port == 443 {
-                http::HeaderValue::from_static("h3=\":443\"; ma=60")
-            } else {
-                format!("h3=\":{public_port}\"; ma=60").parse().unwrap()
-            };
-            response.headers_mut().insert("alt-svc", alt_svc);
+            static H3_ALT_SVC_MA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            static H3_ALT_SVC_PORT: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+            let ma = *H3_ALT_SVC_MA.get_or_init(|| {
+                crate::runtime::env_parse_clamped("RGNIX_H3_ALT_SVC_MAX_AGE_SECS", 60u64, 0, 86_400)
+            });
+            if ma > 0 {
+                let advertised_port = (*H3_ALT_SVC_PORT.get_or_init(|| {
+                    std::env::var("RGNIX_H3_ALT_SVC_PORT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u16>().ok())
+                        .filter(|p| *p > 0)
+                }))
+                .unwrap_or(public_port);
+                let alt_svc = if advertised_port == 443 && ma == 60 {
+                    http::HeaderValue::from_static("h3=\":443\"; ma=60")
+                } else {
+                    format!("h3=\":{advertised_port}\"; ma={ma}")
+                        .parse()
+                        .unwrap()
+                };
+                response.headers_mut().insert("alt-svc", alt_svc);
+            }
         }
         guard.ctx.status = response.status().as_u16();
         if guard.ctx.request.method == "CONNECT"
@@ -472,11 +488,23 @@ pub(crate) fn failure_response(failure: &crate::error::Error) -> Response<Payloa
             response.headers_mut().insert(hname, hval);
         }
     }
-    if status == 401 {
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            http::HeaderValue::from_static("Bearer"),
-        );
+    if status == 401 && !response.headers().contains_key(header::WWW_AUTHENTICATE) {
+        static AUTH_SCHEME: std::sync::OnceLock<Option<http::HeaderValue>> =
+            std::sync::OnceLock::new();
+        if let Some(val) = AUTH_SCHEME.get_or_init(|| {
+            let raw =
+                std::env::var("RGNIX_AUTH_CHALLENGE_SCHEME").unwrap_or_else(|_| "Bearer".into());
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                http::HeaderValue::from_str(trimmed).ok()
+            }
+        }) {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, val.clone());
+        }
     }
     if (status == 429 || status == 503) && !response.headers().contains_key(header::RETRY_AFTER) {
         response

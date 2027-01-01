@@ -128,7 +128,7 @@ fns! {
         let body = 30 + n * 28;
         check! { n <= 32 && r.len() == body + 32 => Malformed; ct_eq(&r[body..], &hmac_sha256(k, &r[..body])) => InvalidMac; }
         let (ts_unix, origin_id, seq) = (w64(&r[4..12]), w64(&r[12..20]), w64(&r[20..28]));
-        check! { origin_id != loc => SelfOrigin; seq != 0 => Malformed; ts_unix.abs_diff(now) <= 60 => StaleTimestamp; }
+        check! { origin_id != loc => SelfOrigin; seq != 0 => Malformed; ts_unix.abs_diff(now) <= crate::defense::gossip::max_clock_skew_secs() => StaleTimestamp; }
         let entries = r[30..body].as_chunks::<28>().0.iter().map(|c| {
             let (h, p, b) = (w32(&c[16..20]), w32(&c[20..24]), w32(&c[24..28]));
             check! { [h, p, b].iter().all(|v| (1..=M).contains(v)) => Malformed; }

@@ -80,7 +80,10 @@ fn base_gw_options() -> controller::Options {
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        allowed_secret_names: vec![],
         controller_name: None,
+        field_manager: None,
+        manage_gateway_class_status: true,
     }
 }
 
@@ -647,6 +650,7 @@ async fn prop_a07_external_auth_dup_authorization_and_multi_headers() {
         pool: None,
         timeout: Duration::from_secs(1),
         response_headers: vec!["x-user".into()],
+        ..Default::default()
     };
     let client = reqwest::Client::new();
     let mut rng = Rng::from_env(0xa007);
@@ -1115,7 +1119,9 @@ fn prop_a13_ingress_draft_non_preemption_and_quota_atomicity() {
         cache_zone: None,
         upload_temp_dir: None,
         secret_label_selector: None,
+        allowed_secret_names: vec![],
         controller_name: None,
+        field_manager: None,
     };
 
     // Part 1: Untimestamped draft must not preempt established Ingress.

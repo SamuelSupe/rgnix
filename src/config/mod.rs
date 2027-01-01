@@ -1207,6 +1207,11 @@ fn apply(
             | "rgnix_acme_key_type"
             | "rgnix_acme_dns_command"
             | "rgnix_acme_dns_webhook"
+            | "rgnix_acme_dns_webhook_header"
+            | "rgnix_acme_dns_webhook_token_file"
+            | "rgnix_acme_eab_kid"
+            | "rgnix_acme_eab_hmac_key"
+            | "rgnix_acme_eab_hmac_key_file"
             | "rgnix_acme_domains"
             | "rgnix_acme_ca_certificate"
             | "rgnix_acme_check_interval"
@@ -1239,6 +1244,21 @@ fn apply(
                         }
                         "rgnix_acme_dns_command" => {
                             acme.dns_command = Some(resolve_asset_path(assets, base, &n.args[0]))
+                        }
+                        "rgnix_acme_dns_webhook_header" => {
+                            acme.dns_webhook_header = Some(n.args[0].clone())
+                        }
+                        "rgnix_acme_dns_webhook_token_file" => {
+                            let path = resolve_asset_path(assets, base, &n.args[0]);
+                            acme.dns_webhook_token =
+                                Some(read_asset_string(assets, &path)?.trim().to_owned());
+                        }
+                        "rgnix_acme_eab_kid" => acme.eab_kid = Some(n.args[0].clone()),
+                        "rgnix_acme_eab_hmac_key" => acme.eab_hmac_key = Some(n.args[0].clone()),
+                        "rgnix_acme_eab_hmac_key_file" => {
+                            let path = resolve_asset_path(assets, base, &n.args[0]);
+                            acme.eab_hmac_key =
+                                Some(read_asset_string(assets, &path)?.trim().to_owned());
                         }
                         "rgnix_acme_ca_certificate" => {
                             let path = resolve_asset_path(assets, base, &n.args[0]);

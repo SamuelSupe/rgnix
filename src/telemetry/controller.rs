@@ -1,12 +1,9 @@
 use anyhow::Result;
 use prometheus::{IntGauge, Registry};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    crate::controls::now_unix_secs()
 }
 
 crate::telemetry::define_metrics! {

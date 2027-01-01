@@ -7,12 +7,39 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::Semaphore,
 };
 
-pub async fn serve(listener: TcpListener, state: Arc<Mutex<State>>) -> Result<()> {
+pub async fn serve_with_extensions(
+    listener: TcpListener,
+    state: Arc<Mutex<State>>,
+    auth_verifier: Option<Arc<dyn crate::diagnostics::auth::AuthVerifier>>,
+    tls_source: Option<Arc<dyn crate::admission::tls::CertificateSource>>,
+) -> Result<()> {
     let permits = Arc::new(Semaphore::new(32));
+    let (tls_acceptor, _reloader_guard) = match tls_source {
+        Some(src) => {
+            let registry = state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("XDP state poisoned"))?
+                .registry
+                .clone();
+            let acceptor = Arc::new(crate::runtime::http::ControlTlsAcceptor::from_source(
+                src,
+                &registry,
+                "xdp_admin",
+            )?);
+            let reloader = acceptor.reloader();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                use crate::runtime::BackgroundService;
+                reloader.start(rx).await;
+            });
+            (Some(acceptor), Some(tx))
+        }
+        None => (None, None),
+    };
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(conn) => conn,
@@ -24,9 +51,25 @@ pub async fn serve(listener: TcpListener, state: Arc<Mutex<State>>) -> Result<()
         };
         if let Ok(permit) = permits.clone().try_acquire_owned() {
             let state = state.clone();
+            let auth_verifier = auth_verifier.clone();
+            let tls_acceptor = tls_acceptor.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = tokio::time::timeout(Duration::from_secs(2), respond(stream, state)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                    if let Some(acceptor) = tls_acceptor {
+                        let Ok(mut tls_stream) = acceptor
+                            .accept(stream, crate::proxy::hyper::tls_handshake_timeout())
+                            .await
+                        else {
+                            return;
+                        };
+                        let _ = respond(&mut tls_stream, state, auth_verifier.as_deref()).await;
+                    } else {
+                        let mut stream = stream;
+                        let _ = respond(&mut stream, state, auth_verifier.as_deref()).await;
+                    }
+                })
+                .await;
             });
         }
     }
@@ -116,6 +159,7 @@ fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -125,12 +169,35 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> {
-    let (request, header_end) = match read_http_head(&mut stream, 8192).await? {
+fn parse_headers(raw_head: &[u8]) -> http::HeaderMap {
+    let mut map = http::HeaderMap::new();
+    let Ok(text) = std::str::from_utf8(raw_head) else {
+        return map;
+    };
+    for line in text.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once(':')
+            && let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::from_bytes(k.trim().as_bytes()),
+                http::header::HeaderValue::from_str(v.trim()),
+            )
+        {
+            map.append(name, val);
+        }
+    }
+    map
+}
+
+async fn respond<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    state: Arc<Mutex<State>>,
+    auth_verifier: Option<&dyn crate::diagnostics::auth::AuthVerifier>,
+) -> Result<()> {
+    let (request, header_end) = match read_http_head(stream, 8192).await? {
         HeadRead::Eof => return Ok(()),
         HeadRead::TooLarge => {
             return write_http_reply(
-                &mut stream,
+                stream,
                 431,
                 "text/plain",
                 "",
@@ -149,7 +216,7 @@ async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> 
         ParsedRequest::Valid { method, path } => (method == "HEAD", path.to_owned()),
         ParsedRequest::MethodNotAllowed => {
             return write_http_reply(
-                &mut stream,
+                stream,
                 405,
                 "text/plain",
                 "Allow: GET, HEAD\r\n",
@@ -159,10 +226,29 @@ async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> 
             .await;
         }
         ParsedRequest::BadRequest => {
-            return write_http_reply(&mut stream, 400, "text/plain", "", "bad request\n", false)
-                .await;
+            return write_http_reply(stream, 400, "text/plain", "", "bad request\n", false).await;
         }
     };
+    if !matches!(path.as_str(), "/healthz" | "/readyz")
+        && let Some(verifier) = auth_verifier
+    {
+        let headers = parse_headers(&request[..header_end]);
+        match verifier.verify(&headers) {
+            crate::diagnostics::auth::AuthDecision::Authenticated(_) => {}
+            crate::diagnostics::auth::AuthDecision::Deny { .. }
+            | crate::diagnostics::auth::AuthDecision::Abstain => {
+                return write_http_reply(
+                    stream,
+                    401,
+                    "text/plain",
+                    "",
+                    "authentication required\n",
+                    head_only,
+                )
+                .await;
+            }
+        }
+    }
     let (status, content_type, body): (u16, &'static str, String) = if path == "/healthz" {
         (200, "text/plain", "ok\n".into())
     } else {
@@ -208,7 +294,7 @@ async fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> Result<()> 
         .await
         .map_err(|e| anyhow::anyhow!("XDP management handler panicked: {e}"))??
     };
-    write_http_reply(&mut stream, status, content_type, "", &body, head_only).await
+    write_http_reply(stream, status, content_type, "", &body, head_only).await
 }
 fn metrics(state: &State) -> Result<String> {
     use std::fmt::Write;
@@ -323,7 +409,7 @@ fn metrics(state: &State) -> Result<String> {
             "rate_entries",
             state.rate_entries as u64,
             "gauge",
-            "Keyed state entries sampled every 30 seconds",
+            "Keyed state entries sampled periodically",
         ),
         (
             "rate_capacity",

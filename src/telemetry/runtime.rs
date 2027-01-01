@@ -11,12 +11,15 @@ use std::{
 };
 
 fn runtime_object_limit(telemetry_limit: usize) -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_TELEMETRY_RUNTIME_MAX_OBJECTS",
-        telemetry_limit.max(2048),
-        128,
-        65_536,
-    )
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let configured = *OVERRIDE.get_or_init(|| {
+        crate::runtime::env_parse_opt_clamped::<usize>(
+            "RGNIX_TELEMETRY_RUNTIME_MAX_OBJECTS",
+            128,
+            65_536,
+        )
+    });
+    configured.unwrap_or_else(|| telemetry_limit.clamp(2048, 65_536))
 }
 const GAUGES: &[(&str, &str, &[&str])] = &[
     ("rgnix_engine_info", "Selected HTTP engine", &["engine"]),

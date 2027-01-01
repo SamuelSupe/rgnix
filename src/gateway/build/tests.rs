@@ -887,10 +887,16 @@ fn gateway_accepts_infrastructure_labels_empty_addresses_extra_ports_and_app_pro
         .status;
     assert_eq!(bad_gw["conditions"][0]["reason"], "InvalidParameters");
 
-    // 3. Non-empty spec.addresses must still be rejected.
-    let bad_addrs = make_base(
+    // 3. Valid static IPAddress spec.addresses is accepted; unsupported address types or invalid IPs are rejected.
+    let valid_addrs = make_base(
         json!(null),
         json!([{"type": "IPAddress", "value": "192.0.2.1"}]),
+    );
+    let (valid_addr_built, _) = build(&valid_addrs, &opts, &shared, History::default());
+    assert!(valid_addr_built.snapshot.ready);
+    let bad_addrs = make_base(
+        json!(null),
+        json!([{"type": "NamedAddress", "value": "my-lb"}]),
     );
     let (bad_addr_built, _) = build(&bad_addrs, &opts, &shared, History::default());
     assert!(!bad_addr_built.snapshot.ready);

@@ -19,16 +19,31 @@ fn history_retention() -> usize {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::controls::write_atomic(path, bytes, None, true)
+    crate::controls::write_atomic(path, bytes, Some(0o600), true)
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn save(directory: &Path, candidate: &Candidate) -> Result<()> {
-    save_with_retention(directory, candidate, history_retention())
+pub fn save_with_cipher(
+    directory: &Path,
+    candidate: &Candidate,
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+) -> Result<()> {
+    save_with_retention_and_cipher(directory, candidate, history_retention(), cipher)
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn save_with_retention(directory: &Path, candidate: &Candidate, retention: usize) -> Result<()> {
+    save_with_retention_and_cipher(directory, candidate, retention, None)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn save_with_retention_and_cipher(
+    directory: &Path,
+    candidate: &Candidate,
+    retention: usize,
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+) -> Result<()> {
     let retention = retention.max(1);
     std::fs::create_dir_all(directory)?;
     let directory = std::fs::canonicalize(directory)?;
@@ -40,10 +55,15 @@ fn save_with_retention(directory: &Path, candidate: &Candidate, retention: usize
     config.policy = Some(object);
     config.policy_sha256 = Some(candidate.object_digest.clone());
     let current_name = format!("{}.json", candidate.digest);
-    atomic_write(
-        &directory.join(&current_name),
-        &serde_json::to_vec_pretty(&config)?,
-    )?;
+    let plain = serde_json::to_vec_pretty(&config)?;
+    let payload = match cipher {
+        Some(c) => {
+            let ctx = crate::history::HistoryContext::new(&directory);
+            c.encrypt_with_context(&plain, &ctx)?
+        }
+        None => plain,
+    };
+    atomic_write(&directory.join(&current_name), &payload)?;
     // History is explicitly bounded; always keep the newly published revision even when
     // multiple saves happen within the same filesystem mtime tick.
     let mut entries = std::fs::read_dir(&directory)?
@@ -65,7 +85,7 @@ fn save_with_retention(directory: &Path, candidate: &Candidate, retention: usize
     }
     let mut used = std::collections::BTreeSet::new();
     for entry in entries.iter().skip(drop_count) {
-        if let Ok(config) = Config::read(Some(&entry.path()))
+        if let Ok(config) = read_history_config(&directory, &entry.path(), cipher)
             && let Some(policy) = config.policy
         {
             used.insert(policy);
@@ -86,16 +106,65 @@ fn save_with_retention(directory: &Path, candidate: &Candidate, retention: usize
     }
     Ok(())
 }
+
+fn read_history_config(
+    directory: &Path,
+    path: &Path,
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+) -> Result<Config> {
+    let raw = config::read_bounded(path, 4 * 1024 * 1024)?;
+    let plain = match cipher {
+        Some(c) if c.is_encrypted(&raw) => {
+            let ctx = crate::history::HistoryContext::new(directory);
+            c.decrypt_with_context(&raw, &ctx)?
+        }
+        Some(_) => {
+            if serde_json::from_slice::<Config>(&raw).is_err() {
+                anyhow::bail!(
+                    "XDP history revision {} is encrypted with an unrecognized cipher",
+                    path.display()
+                );
+            }
+            raw
+        }
+        None => {
+            if serde_json::from_slice::<Config>(&raw).is_err() {
+                anyhow::bail!(
+                    "XDP history revision {} is encrypted or invalid; configure a HistoryCipher",
+                    path.display()
+                );
+            }
+            raw
+        }
+    };
+    let mut cfg: Config = serde_json::from_slice(&plain)?;
+    if let Some(base) = path.parent()
+        && let Some(p) = &cfg.policy
+        && p.is_relative()
+    {
+        cfg.policy = Some(base.join(p));
+    }
+    Ok(cfg)
+}
+
 fn valid_revision(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
-pub fn rollback(directory: &Path, revision: &str, output: &Path) -> Result<()> {
+
+pub fn rollback_with_extensions(
+    directory: &Path,
+    revision: &str,
+    output: &Path,
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+    audit_sink: Option<&dyn crate::audit::AuditSink>,
+) -> Result<()> {
     ensure!(
         valid_revision(revision),
         "revision must be the 64-character digest from /status"
     );
-    let path = directory.join(format!("{revision}.json"));
-    let config = Config::read(Some(&path))?;
+    let canon_dir = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let path = canon_dir.join(format!("{revision}.json"));
+    let config = read_history_config(&canon_dir, &path, cipher)?;
     let policy = config
         .policy
         .as_ref()
@@ -106,7 +175,20 @@ pub fn rollback(directory: &Path, revision: &str, output: &Path) -> Result<()> {
         "history object digest mismatch"
     );
     super::artifact::metadata(&object)?;
+    let detail = format!("revision={revision} target={}", output.display());
+    if let Some(sink) = audit_sink {
+        let rec = crate::audit::AuditRecord::new("xdp-cli", "xdp/rollback", 0, "attempt", true)
+            .with_detail(Some(&detail));
+        sink.record_event(&rec)?;
+    }
     atomic_write(output, &serde_json::to_vec_pretty(&config)?)?;
+    if let Some(sink) = audit_sink {
+        let rec = crate::audit::AuditRecord::new("xdp-cli", "xdp/rollback", 0, "committed", true)
+            .with_detail(Some(&detail));
+        if let Err(e) = sink.record_event(&rec) {
+            log::error!("XDP rollback audit: {e}");
+        }
+    }
     println!("rollback configuration published; wait for /status applied revision and readyz");
     Ok(())
 }

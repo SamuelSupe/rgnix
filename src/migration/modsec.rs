@@ -9,8 +9,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeSet, collections::HashSet, path::Path};
 
-const MAX_R: usize = 64;
-const MAX_E: usize = 64;
+#[inline]
+fn max_custom_rules() -> usize {
+    crate::defense::waf::max_custom_rules()
+}
+#[inline]
+fn max_exclusions() -> usize {
+    crate::defense::waf::max_exclusions()
+}
 const MAX_I: usize = 32;
 const PATH_V: &str = "request_uri|request_uri_raw|request_filename";
 const NOTED: &str = "secmarker|seccomponent|secauditengine|secauditlog|secauditlogparts|secrequestbodyaccess|secrequestbodylimit";
@@ -201,7 +207,7 @@ impl Parser {
             if c.is_empty() { format!("modsec-{}", self.fl.2) } else if c.bytes().all(|b| b.is_ascii_digit()) { format!("modsec-{c}") } else { c }
         };
         fn push_excl['a](&mut self, pfx: Option<St>, specs: impl Iterator<Item = &'a str>) => {
-            let room = MAX_E.saturating_sub(self.o.exclusions.len());
+            let room = max_exclusions().saturating_sub(self.o.exclusions.len());
             let (cap, mut ids, mut trunc, u) = (room * MAX_I, Vec::new(), false, |x: St| x.trim_ascii().parse::<u32>().ok());
             for s in specs.map(unq).filter(|s| !s.is_empty()) {
                 match s.split_once('-').and_then(|(a, b)| u(a).zip(u(b))) {
@@ -240,7 +246,7 @@ impl Parser {
                     self.o.converted_rules += 1;
                     return Ok(());
                 }
-                if self.o.exclusions.len() < MAX_E && let Some(p) = path_pfx(vars, op, ci_t) {
+                if self.o.exclusions.len() < max_exclusions() && let Some(p) = path_pfx(vars, op, ci_t) {
                     self.o.exclusions.push(ex(Some(p.clone()), None, vec!["*".into()], vec![]));
                     self.o.converted_rules += 1;
                     return Err(format!("Converted allow rule to path exclusion `{p}`").into());
@@ -250,7 +256,8 @@ impl Parser {
             let det = u8::from(op.eq_ignore_ascii_case("@detectsqli")) | (u8::from(op.eq_ignore_ascii_case("@detectxss")) << 1);
             self.fl.0 |= a.4 | det;
             if det != 0 { self.o.converted_rules += 1; return Ok(()); }
-            if !self.fl.5 && self.o.custom_rules.len() >= MAX_R { self.flush_rx(); self.fl.5 = self.o.custom_rules.len() >= MAX_R; }
+            let max_r = max_custom_rules();
+            if !self.fl.5 && self.o.custom_rules.len() >= max_r { self.flush_rx(); self.fl.5 = self.o.custom_rules.len() >= max_r; }
             if self.fl.5 { self.cap = (self.cap.0 + 1, [self.cap.1, self.fl.3][(self.cap.0 == 0) as usize]); return Ok(()); }
             let (mut ci, mut is_lit) = (ci_t, false);
             let pattern: Cow<'_, str> = if !op.starts_with('@') { Cow::Borrowed(op) } else {
@@ -352,7 +359,7 @@ impl Parser {
                     if ts.is_empty() && !sk { return self.n(true, Some(&r), format!("Skipped UpdateTarget `{v}`")); }
                     let rid = self.next_id(&r);
                     for tgt in ts {
-                        if self.o.exclusions.len() >= MAX_E { return self.n(true, Some(&r), "UpdateTarget truncated"); }
+                        if self.o.exclusions.len() >= max_exclusions() { return self.n(true, Some(&r), "UpdateTarget truncated"); }
                         self.o.exclusions.push(ex(None, Some(tgt.clone()), vec![], vec![rid.clone()]));
                         self.n(true, Some(&r), format!("Converted UpdateTarget `{tgt}`"));
                     }
@@ -383,7 +390,7 @@ fns! {
         if !acc.is_empty() { p.feed(start, &acc); }
         p.flush_rx();
         for (i, &s) in ALL_RULESETS.iter().enumerate() { if p.fl.0 & (1 << i) != 0 { p.o.rulesets.insert(s.to_owned()); } }
-        if p.cap.0 > 0 { p.fl.3 = p.cap.1; p.n(true, None, format!("customRules cap ({MAX_R}); skipped {}", p.cap.0)); }
+        if p.cap.0 > 0 { p.fl.3 = p.cap.1; p.n(true, None, format!("customRules cap ({}); skipped {}", max_custom_rules(), p.cap.0)); }
         p.o
     };
     pub(crate) fn build_security_policy_manifest(t: &Tr, n: St, s: St, k: St, g: St, o: bool) -> Value => {

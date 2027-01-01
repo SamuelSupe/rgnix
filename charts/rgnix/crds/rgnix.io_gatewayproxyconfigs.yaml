@@ -40,9 +40,9 @@ spec:
               properties:
                 replicas:
                   type: integer
-                  minimum: 1
+                  minimum: 0
                   maximum: 1000
-                  description: Desired Deployment replicas. Omitted from SSA Deployment manifests when autoscaling is enabled or externalManaged is true.
+                  description: Desired Deployment replicas (0..=1000). Omitted from SSA Deployment manifests when autoscaling is enabled or externalManaged is true.
                 image:
                   type: string
                   minLength: 1
@@ -215,6 +215,26 @@ spec:
                     externalTrafficPolicy:
                       type: string
                       enum: [Cluster, Local]
+                    internalTrafficPolicy:
+                      type: string
+                      enum: [Cluster, Local]
+                    sessionAffinity:
+                      type: string
+                      enum: [None, ClientIP]
+                    healthCheckNodePort:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                    loadBalancerSourceRanges:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    externalIPs:
+                      type: array
+                      maxItems: 16
+                      items:
+                        type: string
                     ipFamilyPolicy:
                       type: string
                       enum: [SingleStack, PreferDualStack, RequireDualStack]

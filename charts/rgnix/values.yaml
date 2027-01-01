@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.3.6"
+  tag: "2.3.7"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 serviceAccount:
@@ -14,7 +14,17 @@ serviceAccount:
   annotations: {}
   automountServiceAccountToken: null
 ingressClass: rgnix
+createIngressClass: true
 mode: ingress
+# Optional custom GatewayClass.spec.controllerName or IngressClass.spec.controller
+# override (empty uses built-in `rgnix.io/gateway-controller` / `rgnix.io/ingress-controller`).
+controllerName: ""
+# Optional custom Kubernetes SSA/patch fieldManager override.
+fieldManager: ""
+# Optional binary name executed in preStop drain-wait and XDP exec probes (defaults to "rgnix").
+binaryName: "rgnix"
+# Optional custom Kubernetes cluster DNS suffix (sets RGNIX_K8S_CLUSTER_DOMAIN when non-empty).
+clusterDomain: ""
 gateway:
   className: rgnix
   createClass: true
@@ -36,6 +46,8 @@ gateway:
 defaultIngressClass: false
 watchNamespaces: []
 rbac:
+  # Set to false when Roles/ClusterRoles/RoleBindings are pre-provisioned externally (e.g., GitOps).
+  create: true
   # Require explicit watchNamespaces when set to false (fails fast instead of
   # generating cluster-wide Secret ClusterRoles when watchNamespaces is empty).
   allowClusterWideWatch: true
@@ -58,6 +70,11 @@ operator:
   dataPlane:
     replicas: 2
     createDefaultConfig: false
+    # Optional explicit data-plane admin port (defaults to the Operator's own adminListen port).
+    adminPort: null
+    # Additional namespaces where `<release>-dataplane` ServiceAccount & RBAC should be created
+    # when watchNamespaces is empty (cluster-wide Operator mode).
+    serviceAccountNamespaces: []
     image: ""
     imagePullPolicy: ""
     imagePullSecrets: []

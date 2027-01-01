@@ -28,21 +28,47 @@ pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DISK_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(crate) fn max_artifact_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_ARTIFACT_MAX_BYTES",
-        MAX_ARTIFACT_BYTES,
-        256 * 1024,
-        64 * 1024 * 1024,
-    )
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_ARTIFACT_MAX_BYTES",
+            MAX_ARTIFACT_BYTES,
+            256 * 1024,
+            64 * 1024 * 1024,
+        )
+    })
 }
 
 fn fetch_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_ARTIFACT_FETCH_TIMEOUT_SECS",
-        FETCH_TIMEOUT.as_secs(),
-        2,
-        300,
-    ))
+    static VAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_ARTIFACT_FETCH_TIMEOUT_SECS",
+            FETCH_TIMEOUT.as_secs(),
+            2,
+            300,
+        ))
+    })
+}
+
+fn default_memory_cache_limits() -> (usize, usize) {
+    static VAL: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        (
+            crate::runtime::env_parse_clamped(
+                "RGNIX_PLUGIN_MEMORY_CACHE_ENTRIES",
+                DEFAULT_MAX_MEMORY_ENTRIES,
+                8,
+                4096,
+            ),
+            crate::runtime::env_parse_clamped(
+                "RGNIX_PLUGIN_MEMORY_CACHE_BYTES",
+                DEFAULT_MAX_MEMORY_BYTES,
+                4 * 1024 * 1024,
+                2 * 1024 * 1024 * 1024,
+            ),
+        )
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,23 +84,14 @@ pub struct ArtifactPolicy {
 
 impl Default for ArtifactPolicy {
     fn default() -> Self {
+        let (max_memory_entries, max_memory_bytes) = default_memory_cache_limits();
         Self {
             allowed_registries: Vec::new(),
             allowed_hosts: Vec::new(),
             cache_dir: None,
             ca_cert_path: None,
-            max_memory_entries: crate::runtime::env_parse_clamped(
-                "RGNIX_PLUGIN_MEMORY_CACHE_ENTRIES",
-                DEFAULT_MAX_MEMORY_ENTRIES,
-                8,
-                4096,
-            ),
-            max_memory_bytes: crate::runtime::env_parse_clamped(
-                "RGNIX_PLUGIN_MEMORY_CACHE_BYTES",
-                DEFAULT_MAX_MEMORY_BYTES,
-                4 * 1024 * 1024,
-                2 * 1024 * 1024 * 1024,
-            ),
+            max_memory_entries,
+            max_memory_bytes,
             max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
         }
     }

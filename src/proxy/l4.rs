@@ -7,8 +7,27 @@ use std::{borrow::Cow, collections::*, hash::BuildHasher, net::SocketAddr as Sa,
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, tcp::*};
 use tokio::time::{Instant, timeout, timeout_at};
-const MAX_CH: usize = 16 * 1024;
+const MAX_TLS_RECORD_BYTES: usize = 16 * 1024;
 const EMPTY: u32 = u32::MAX;
+
+fn max_client_hello_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_L4_MAX_CLIENT_HELLO_BYTES",
+            16 * 1024usize,
+            4096,
+            64 * 1024,
+        )
+    })
+}
+
+fn max_connect_tries() -> usize {
+    static TRIES: OnceLock<usize> = OnceLock::new();
+    *TRIES.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_L4_MAX_CONNECT_TRIES", 3usize, 1, 32)
+    })
+}
 
 fn idle_timeout() -> Duration {
     static TIMEOUT: OnceLock<Duration> = OnceLock::new();
@@ -280,7 +299,7 @@ fn parse_hs(hs: &[u8]) -> Pr<'_> {
     };
     let hl = ((h0 as usize) << 16) | (u16::from_be_bytes([h1, h2]) as usize);
     let ok = |ch| ch_sni(ch).map_or(Pr::NotTls, |s| Pr::Complete(s.map(Cow::Borrowed)));
-    let v = ht == 0x01 && (38..=MAX_CH).contains(&hl);
+    let v = ht == 0x01 && (38..=max_client_hello_bytes()).contains(&hl);
     let r = v.then(|| body.get(..hl).map_or(Pr::Incomplete, ok));
     r.unwrap_or(Pr::NotTls)
 }
@@ -292,18 +311,19 @@ fn read_rec(r: &[u8]) -> Result<&[u8], Pr<'static>> {
         return Err(if bad { Pr::NotTls } else { Pr::Incomplete });
     };
     let n = u16::from_be_bytes([n0, n1]) as usize;
-    let ok = t == 0x16 && v0 == 0x03 && v1 <= 0x04 && (1..=MAX_CH).contains(&n);
+    let ok = t == 0x16 && v0 == 0x03 && v1 <= 0x04 && (1..=MAX_TLS_RECORD_BYTES).contains(&n);
     ok.then_some(()).ok_or(Pr::NotTls)?;
     rest.get(..n).ok_or(Pr::Incomplete)
 }
 #[cold]
 #[inline(never)]
 fn reassemble_ch(buf: &[u8], first: &[u8]) -> Result<Pr<'static>, Pr<'static>> {
+    let max_ch = max_client_hello_bytes();
     let (mut acc, mut off) = (first.to_vec(), 5 + first.len());
     for _ in 1..16 {
         let rec = read_rec(&buf[off..])?;
         off += 5 + rec.len();
-        let fit = acc.len() + rec.len() <= 4 + MAX_CH;
+        let fit = acc.len() + rec.len() <= 4 + max_ch;
         fit.then_some(()).ok_or(Pr::NotTls)?;
         acc.extend_from_slice(rec);
         match parse_hs(&acc) {
@@ -416,12 +436,14 @@ impl BackgroundService for Listener {
         if let Some(l) = sl.and_then(|l| TcpListener::from_std(l).ok()) {
             let mut tasks = tokio::task::JoinSet::new();
             let drain_timeout = self.drain_timeout;
+            let mut accept_backoff_ms = 10u64;
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
                     _ = tasks.join_next(), if !tasks.is_empty() => {}
                     res = l.accept() => match res {
                         Ok((s, peer)) => {
+                            accept_backoff_ms = 10;
                             if self.shared.publication_failed() {
                                 continue;
                             }
@@ -435,7 +457,11 @@ impl BackgroundService for Listener {
                                 handle(sh, a, m, s, st, &_lease, drain_timeout).await;
                             });
                         }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                        Err(err) => {
+                            log::warn!("L4 listener {} accept error: {err}", self.addr);
+                            tokio::time::sleep(Duration::from_millis(accept_backoff_ms)).await;
+                            accept_backoff_ms = (accept_backoff_ms * 2).min(200);
+                        }
                     }
                 }
             }
@@ -488,7 +514,9 @@ async fn handle(
                 Pr::Complete(v) => break v.map(Cow::into_owned),
                 Pr::NotTls => return None,
                 Pr::Incomplete => {
-                    let cap = (4 + MAX_CH + 80).saturating_sub(init.len()).min(tmp.len());
+                    let cap = (4 + max_client_hello_bytes() + 80)
+                        .saturating_sub(init.len())
+                        .min(tmp.len());
                     let n = tokio::select! {
                         _ = s.changed() => return None,
                         res = timeout_at(dl, ds.read(&mut tmp[..cap])) => res.ok()?.ok()?,
@@ -515,7 +543,7 @@ async fn handle(
     'dial: for k in std::iter::once(pri.as_str()).chain(rest.filter_map(|(b, _)| b.as_deref())) {
         let b_opt = snap.backends.get(k);
         if let Some(be) = b_opt.filter(|b| k == pri || b.is_healthy_for_routing()) {
-            let (mut tried, max) = (vec![], be.endpoints.len().clamp(1, 3));
+            let (mut tried, max) = (vec![], be.endpoints.len().clamp(1, max_connect_tries()));
             while tried.len() < max
                 && let Some(lease) = be.select_excluding("", &tried)
             {

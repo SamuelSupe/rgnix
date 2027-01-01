@@ -43,15 +43,36 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
     {
         return Ok(&types.kind);
     }
+    if types.api_version
+        == format!(
+            "{}/{}",
+            super::proxy_config::PROXY_CONFIG_GROUP,
+            super::proxy_config::PROXY_CONFIG_VERSION
+        )
+        && types.kind == super::proxy_config::PROXY_CONFIG_KIND
+    {
+        return Ok(&types.kind);
+    }
     if types.api_version == "v1" && types.kind == "ConfigMap" {
         return Ok(&types.kind);
     }
     ensure!(
         (types.api_version == "gateway.networking.k8s.io/v1"
-            && ["Gateway", "HTTPRoute", "GRPCRoute"].contains(&types.kind.as_str()))
+            && [
+                "Gateway",
+                "HTTPRoute",
+                "GRPCRoute",
+                "BackendTLSPolicy",
+                "ReferenceGrant"
+            ]
+            .contains(&types.kind.as_str()))
             || (types.api_version == "gateway.networking.k8s.io/v1alpha2"
-                && types.kind == "GRPCRoute"),
-        "expected a v1 Gateway, HTTPRoute, GRPCRoute, ConfigMap, rgnix.io/v1beta1 SecurityPolicy, or RoutePolicy"
+                && ["GRPCRoute", "TLSRoute", "TCPRoute"].contains(&types.kind.as_str()))
+            || (types.api_version == "gateway.networking.k8s.io/v1alpha3"
+                && types.kind == "BackendTLSPolicy")
+            || (types.api_version == "gateway.networking.k8s.io/v1beta1"
+                && types.kind == "ReferenceGrant"),
+        "expected a Gateway API resource, ConfigMap, or rgnix.io/v1beta1 policy/config"
     );
     Ok(&types.kind)
 }
@@ -161,6 +182,12 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
             }
         }));
     }
+    if kind == super::proxy_config::PROXY_CONFIG_KIND {
+        return Ok(input.options.watches_namespace(&namespace));
+    }
+    if matches!(kind, "BackendTLSPolicy" | "ReferenceGrant") {
+        return Ok(input.options.watches_namespace(&namespace));
+    }
     if kind == super::route_policy::POLICY_KIND
         || kind == super::security_policy::SECURITY_POLICY_KIND
     {
@@ -202,11 +229,18 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         crate::tenancy::namespace_name(&namespace) && !name.is_empty(),
         "namespace/name is required"
     );
+    if kind == super::proxy_config::PROXY_CONFIG_KIND {
+        super::proxy_config::ProxyConfigSpec::from_dynamic_for_class(&candidate)?;
+        return Ok(json!({"valid": true, "errors": [], "warnings": warnings}));
+    }
     if kind == super::route_policy::POLICY_KIND {
         <super::route_policy::Spec as serde::Deserialize>::deserialize(&candidate.data["spec"])?;
     } else if kind == super::security_policy::SECURITY_POLICY_KIND {
         <super::security_policy::Spec as serde::Deserialize>::deserialize(&candidate.data["spec"])?;
-    } else if kind != "Gateway" && kind != "ConfigMap" {
+    } else if !matches!(
+        kind.as_str(),
+        "Gateway" | "ConfigMap" | "TLSRoute" | "TCPRoute" | "BackendTLSPolicy" | "ReferenceGrant"
+    ) {
         <RouteSpec as serde::Deserialize>::deserialize(&candidate.data["spec"])?;
     }
     if let Some(previous) = find(&input.resources, &kind, &namespace, &name) {

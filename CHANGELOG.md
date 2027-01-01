@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.3.7 — 2027-01-01 · Patch Release
+
+Deep full-stack generalization across the data plane, Kubernetes controllers, ACME, JWT/external auth, rollout metric gates, XDP, diagnostics, and Helm with zero breaking changes and full backward compatibility with `v2.3.6`. Read the [v2.3.7 release notes](docs/releases/v2.3.7.md) before upgrading.
+
+- **Library Extensions (`rgnix::ext`), Operator/Gateway/Ingress & Helm Generalization:**
+  - Add `run_cli_with_runtime_extensions`, `BackgroundContext { shutdown, shared }`, `ControlTlsAcceptor`, `ManifestMutator` + `DesiredGatewayResources`, `AcmeStorage` / `FileAcmeStorage`, and `MetricProvider`, threading `RuntimeExtensions` end-to-end across `serve`, `gateway`, `ingress`, `operator`, `xdp`, `migrate`, `mcp`, `defense`, and `history`.
+  - Add `--allowed-secret-name` (`GET`-based named Secret polling), `--no-gateway-class-status`, and remove `gatewayclasses/status` from the Operator data-plane `ClusterRole`; separate admin `GatewayClass.parametersRef` Secret volumes/env from per-Gateway overrides; expand `replicas` (`0..=1000`), `Gateway.spec.addresses` (`IPAddress`), and `GatewayProxyConfig` Service fields; support multi-cert `certificateRefs` (`1..=8`), `Opaque` TLS secrets, `ConfigMap.binaryData["ca.crt"]`, `subjectAltNames`, and `DELETE` + L4/policy `AdmissionHook` coverage.
+  - Add Helm controls `controllerName`, `fieldManager`, `binaryName`, `clusterDomain`, `createIngressClass`, `rbac.create`, `operator.dataPlane.adminPort`, and `operator.dataPlane.serviceAccountNamespaces` (covered in `scripts/helm_matrix_test.py` Section 10).
+- **Data Plane, Active Health Probes, Sticky Cookies, L4/H2/H3 & XDP:**
+  - Add active TCP probes, custom HTTP `method`/`headers`, `rise`/`fall` hysteresis, bounded single-entry `https_probe_clients` eviction, and configurable `StickyCookieOptions` (`src/backend.rs`, `src/config/upstream.rs`, `src/proxy/policy.rs`).
+  - Add `RGNIX_UPSTREAM_H2_CLIENT_WORKERS`, H3 `Alt-Svc` max-age/port, `RGNIX_AUTH_CHALLENGE_SCHEME`, L4 connect tries/ClientHello max/accept backoff, opt-in `RGNIX_MIRROR_ALLOW_UNARY_GRPC`, unified `RGL1` gossip clock skew, aligned mirror caps, `Rollback.latency_percentile` (`50..=99`, default `95`), zero-wakeup `spawn_blocking` `drain-wait`, and `#[cfg(unix)]` guards.
+  - Switch XDP target selection to host-endian `bpfel`/`bpfeb`, add `RGNIX_XDP_CLANG_ARGS`, add HTTPS + token/CA support to `xdp status`, and wire `HistoryCipher`, `AuthVerifier`, and `AuditSink` across `src/xdp/`.
+- **ACME EAB, Multi-Alg/Multi-Aud JWT, External Auth, Rollout Metric Gates, Defense & Diagnostics:**
+  - Add RFC 8555 §7.3.4 EAB (`HS256` JWS), `RGNIX_ACME_ALLOW_HOSTS`/`RGNIX_ACME_ALLOW_CIDRS` (IMDS unconditionally blocked), DNS webhook auth headers/tokens, and bounded `dns_command` stderr diagnostics in `src/acme.rs`.
+  - Serialize array/object JWT claims as compact JSON, add comma-separated multi-audience and cross-family multi-algorithm verification (per-algorithm `Validation` + per-JWK algorithm pinning), cache custom-CA `reqwest::Client`, add custom `method`/`forward_headers`/safe non-`x-` response headers for `External` auth, and honor `RGNIX_AUTH_RESPECT_PROXY`.
+  - Add `POST`/`body`/`headers` and DNS-resolved IP SSRF validation (`RGNIX_METRIC_GATE_ALLOW_CIDRS`) to `src/rollout/metrics.rs`; add `ForensicPolicy.extra_redact_headers`, single-entry cache eviction in `rls.rs`/`static_files.rs`, `RGNIX_RLS_MAX_RESPONSE_BYTES`/`RGNIX_RLS_EXTRA_PASSTHROUGH_HEADERS`, `RGNIX_K8S_CALL_TIMEOUT_SECS`, custom `defense::cli` identity & audited `taint_clear` reasons, non-`/v1/*` `AdminExtension` routing with neutral 401 & multi-`<script>`/`<script type="module">` CSP hashing, remaining `OnceLock` hot-path caches, and register all 22 new `RGNIX_*` tunables in `src/runtime/tunables.rs`.
+- **OrbStack Linux verification:** `cargo fmt --package rgnix -- --check`, `cargo clippy --locked --all-targets -- -D warnings` (default & `http3,jemalloc,io-uring`), `cargo test --locked --features http3,jemalloc,io-uring` (`780 lib` passed, `0` failed), `scripts/release_version.py` (`2.3.7`), `helm lint charts/rgnix`, `scripts/helm_matrix_test.py`, `scripts/package-plugin.sh`, `scripts/gateway_conformance.py --offline-check`, and bilingual `mkdocs build --strict` + `scripts/check_docs.py` (`54` page pairs): all **PASS**.
+
 ## 2.3.6 — 2027-01-01 · Patch Release
 
 Unified library extension architecture (`rgnix::ext`), reusable CLI library (`rgnix::cli`), and full control-plane generalization with zero breaking changes and full backward compatibility with `v2.3.5`. Read the [v2.3.6 release notes](docs/releases/v2.3.6.md) before upgrading.

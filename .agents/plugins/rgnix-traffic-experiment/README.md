@@ -2,8 +2,8 @@
 
 A self-contained AI Coding Agent plugin that bundles:
 
-- **MCP Server (`rgnix mcp`)**: 3 side-effect-free atomic tools (`rgnix_inspect_route`, `rgnix_verify_rgl`, `rgnix_wait_ready`) operating over single-channel Kubernetes API or offline manifests.
-- **SOP Skill (`rgnix-traffic-experiment`)** guides the six-step AutoLoop workflow. It covers declarative `params.json` rules, RBAC and capability limits, paired comparisons in your observability platform, and recovery from common errors.
+- **MCP Server (`rgnix mcp`)**: Exposes the 3 side-effect-free traffic experimentation tools (`rgnix_inspect_route`, `rgnix_verify_rgl`, `rgnix_wait_ready`) alongside built-in read-only WAF/defense inspection tools over single-channel Kubernetes API or offline manifests.
+- **SOP Skill (`rgnix-traffic-experiment`)** guides the six-step traffic experimentation workflow. It covers declarative `params.json` rules, RBAC and capability limits, paired comparisons in your observability platform, and recovery from common errors.
 - **Always-On Guardrail Rules (`rules/AGENTS.md`)**: Hard safety boundaries preventing accidental mutations of `HTTPRoute`/`RoutePolicy` or unverified ConfigMap edits.
 
 ## Prerequisites

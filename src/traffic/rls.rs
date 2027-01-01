@@ -39,8 +39,56 @@ use tokio::{io::AsyncWrite, net::TcpStream, sync::Semaphore};
 use tower_service::Service;
 
 pub const GRPC_PATH: &str = "/envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit";
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_INFLIGHT_RPCS: usize = 128;
+
+fn rls_max_response_bytes() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_RLS_MAX_RESPONSE_BYTES",
+            DEFAULT_MAX_RESPONSE_BYTES,
+            4096,
+            4 * 1024 * 1024,
+        )
+    })
+}
+
+fn rls_extra_passthrough_headers() -> &'static [String] {
+    static HDRS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HDRS.get_or_init(|| {
+        std::env::var("RGNIX_RLS_EXTRA_PASSTHROUGH_HEADERS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && HeaderName::from_bytes(s.as_bytes()).is_ok()
+                            && !s.starts_with("x-forwarded-")
+                            && !s.starts_with("x-rgnix-")
+                            && !matches!(
+                                s.as_str(),
+                                "host"
+                                    | "authorization"
+                                    | "cookie"
+                                    | "set-cookie"
+                                    | "x-real-ip"
+                                    | "forwarded"
+                                    | "via"
+                                    | "connection"
+                                    | "transfer-encoding"
+                                    | "content-length"
+                                    | "upgrade"
+                                    | "te"
+                            )
+                    })
+                    .take(32)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
 fn rls_dns_cache_ttl() -> Duration {
     static TTL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *TTL.get_or_init(|| {
@@ -403,8 +451,11 @@ impl Client {
             .collect();
         let arc = Arc::new(parsed);
         let mut guard = self.endpoints.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_CACHED_ENDPOINTS {
-            guard.clear();
+        if guard.len() >= MAX_CACHED_ENDPOINTS
+            && !guard.contains_key(&policy.endpoint)
+            && let Some(evict) = guard.keys().next().cloned()
+        {
+            guard.remove(&evict);
         }
         guard.insert(policy.endpoint.clone(), arc.clone());
         Ok(arc)
@@ -422,8 +473,11 @@ impl Client {
         }
         let digest: [u8; 32] = Sha256::digest(pem.as_bytes()).into();
         let mut guard = self.ca_digests.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_CACHED_CLIENTS {
-            guard.clear();
+        if guard.len() >= MAX_CACHED_CLIENTS
+            && !guard.contains_key(pem)
+            && let Some(evict) = guard.keys().next().cloned()
+        {
+            guard.remove(&evict);
         }
         guard.insert(pem.to_owned(), digest);
         digest
@@ -777,7 +831,7 @@ impl Client {
                 parse_grpc_status(response.headers()).map_err(|e| (e, false))?;
             // Cap response collection before buffering so a rogue or broken RLS server
             // cannot OOM the proxy with an unbounded body stream (CE-21a).
-            let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES + 5)
+            let collected = Limited::new(response.into_body(), rls_max_response_bytes() + 5)
                 .collect()
                 .await
                 .map_err(|e| {
@@ -825,7 +879,7 @@ pub fn decode_grpc_frame<M: Message + Default>(bytes: &[u8]) -> Result<M> {
     );
     let len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
     ensure!(
-        len <= MAX_RESPONSE_BYTES && bytes.len() == 5 + len,
+        len <= rls_max_response_bytes() && bytes.len() == 5 + len,
         "invalid or oversized gRPC rate-limit payload"
     );
     M::decode(&bytes[5..5 + len]).context("invalid RateLimitResponse protobuf")
@@ -851,6 +905,7 @@ fn parse_grpc_status(headers: &HeaderMap) -> Result<Option<i32>> {
 }
 
 pub(crate) fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, String)> {
+    let extra = rls_extra_passthrough_headers();
     headers
         .iter()
         .take(128)
@@ -859,7 +914,8 @@ pub(crate) fn sanitize_headers(headers: &[EnvoyHeaderValue]) -> Vec<(String, Str
             let allowed = name == "retry-after"
                 || name.starts_with("x-ratelimit-")
                 || name.starts_with("ratelimit-")
-                || name == "ratelimit";
+                || name == "ratelimit"
+                || extra.iter().any(|e| e == &name);
             if !allowed || h.value.len() > 1024 {
                 return None;
             }

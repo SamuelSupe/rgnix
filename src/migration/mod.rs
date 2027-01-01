@@ -38,6 +38,9 @@ pub enum Command {
         /// HTTPS listener port for generated Gateway manifests (default 443).
         #[arg(long, default_value_t = 443)]
         https_port: u16,
+        /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
+        #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
+        controller_name: Option<String>,
     },
     /// Convert ModSecurity v2/v3 or Coraza SecRule configs to an rgnix.io/v1beta1 SecurityPolicy CRD.
     Modsec {
@@ -86,6 +89,13 @@ pub enum Command {
 }
 
 pub fn run(command: Command) -> Result<()> {
+    run_with_extensions(command, None)
+}
+
+pub fn run_with_extensions(
+    command: Command,
+    history_cipher: Option<&dyn crate::history::HistoryCipher>,
+) -> Result<()> {
     let report = match command {
         Command::Nginx {
             config,
@@ -101,7 +111,8 @@ pub fn run(command: Command) -> Result<()> {
             emit_policy_crd,
             http_port,
             https_port,
-        } => ingress::convert_with_ports(
+            controller_name,
+        } => ingress::convert_with_options(
             &file,
             output.as_deref(),
             &gateway_class,
@@ -110,6 +121,7 @@ pub fn run(command: Command) -> Result<()> {
             emit_policy_crd,
             http_port,
             https_port,
+            controller_name.as_deref(),
         )?,
         Command::Modsec {
             file,
@@ -133,12 +145,23 @@ pub fn run(command: Command) -> Result<()> {
             config,
             from,
             history_key_file,
-        } => crate::history::migrate_with_key(
-            &history_dir,
-            &config,
-            from.as_deref(),
-            history_key_file.as_deref(),
-        )?,
+        } => {
+            if let Some(cipher) = history_cipher {
+                crate::history::migrate_with_cipher(
+                    &history_dir,
+                    &config,
+                    from.as_deref(),
+                    Some(cipher),
+                )?
+            } else {
+                crate::history::migrate_with_key(
+                    &history_dir,
+                    &config,
+                    from.as_deref(),
+                    history_key_file.as_deref(),
+                )?
+            }
+        }
         Command::Compare {
             before,
             after,

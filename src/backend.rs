@@ -42,18 +42,157 @@ impl Balance {
         }
     }
 }
+fn default_probe_threshold() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct HealthCheck {
     pub path: String,
     pub interval: Duration,
     pub timeout: Duration,
     pub status: u16,
+    #[serde(default = "default_probe_threshold")]
+    pub rise: u32,
+    #[serde(default = "default_probe_threshold")]
+    pub fall: u32,
+    #[serde(default)]
+    pub tcp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
+
+impl Default for HealthCheck {
+    fn default() -> Self {
+        Self {
+            path: "/".into(),
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(1),
+            status: 200,
+            rise: 1,
+            fall: 1,
+            tcp: false,
+            method: None,
+            headers: BTreeMap::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StickyCookieOptions {
+    #[serde(default = "default_sticky_path")]
+    pub path: String,
+    #[serde(default = "default_sticky_max_age")]
+    pub max_age_secs: Option<u64>,
+    #[serde(default = "default_sticky_same_site")]
+    pub same_site: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default = "default_true")]
+    pub http_only: bool,
+    /// `None` = auto (`Secure` when downstream scheme is `https`), `Some(true)` = always, `Some(false)` = never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
+}
+
+fn default_sticky_path() -> String {
+    "/".into()
+}
+fn default_sticky_max_age() -> Option<u64> {
+    Some(86_400)
+}
+fn default_sticky_same_site() -> String {
+    "Lax".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for StickyCookieOptions {
+    fn default() -> Self {
+        Self {
+            path: default_sticky_path(),
+            max_age_secs: default_sticky_max_age(),
+            same_site: default_sticky_same_site(),
+            domain: None,
+            http_only: true,
+            secure: None,
+        }
+    }
+}
+
+impl StickyCookieOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.path.starts_with('/')
+                && self.path.len() <= 256
+                && !self
+                    .path
+                    .bytes()
+                    .any(|b| b < 0x21 || b == b';' || b == 0x7f),
+            "sticky cookie path must start with '/' and contain no spaces, semicolons, or control chars"
+        );
+        if let Some(age) = self.max_age_secs {
+            ensure!(
+                age <= 365 * 86_400,
+                "sticky cookie max_age_secs must be <= 31536000"
+            );
+        }
+        let ss = self.same_site.as_str();
+        ensure!(
+            matches!(ss, "Lax" | "Strict" | "None"),
+            "sticky cookie same_site must be Lax, Strict, or None"
+        );
+        if ss == "None" {
+            ensure!(
+                self.secure != Some(false),
+                "sticky cookie SameSite=None cannot be combined with secure=false"
+            );
+        }
+        if let Some(domain) = &self.domain {
+            ensure!(
+                !domain.is_empty()
+                    && domain.len() <= 253
+                    && !domain.bytes().any(|b| b < 0x21 || b == b';' || b == 0x7f),
+                "invalid sticky cookie domain"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn format_set_cookie(&self, name: &str, value: &str, is_https: bool) -> String {
+        let mut out = format!("{name}={value}; Path={}", self.path);
+        if let Some(domain) = &self.domain {
+            out.push_str("; Domain=");
+            out.push_str(domain);
+        }
+        if let Some(age) = self.max_age_secs {
+            out.push_str(&format!("; Max-Age={age}"));
+        }
+        if self.http_only {
+            out.push_str("; HttpOnly");
+        }
+        out.push_str("; SameSite=");
+        out.push_str(&self.same_site);
+        let emit_secure = match self.secure {
+            Some(flag) => flag,
+            None => is_https || self.same_site == "None",
+        };
+        if emit_secure {
+            out.push_str("; Secure");
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Options {
     pub balance: Balance,
     pub max_inflight: usize,
     pub health: Option<HealthCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_cookie: Option<StickyCookieOptions>,
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
@@ -61,14 +200,34 @@ impl Options {
             self.max_inflight <= 1_000_000,
             "backend concurrency must be 0..1000000"
         );
+        if let Some(cookie) = &self.sticky_cookie {
+            cookie.validate()?;
+        }
         if let Some(h) = &self.health {
-            ensure!(
-                h.path.starts_with('/')
-                    && h.path.len() <= 1024
-                    && !h.path.starts_with("//")
-                    && !h.path.contains(['\r', '\n', '#']),
-                "invalid health check path"
-            );
+            if !h.tcp {
+                ensure!(
+                    h.path.starts_with('/')
+                        && h.path.len() <= 1024
+                        && !h.path.starts_with("//")
+                        && !h.path.contains(['\r', '\n', '#']),
+                    "invalid health check path"
+                );
+                ensure!(
+                    (200..=399).contains(&h.status),
+                    "health check expected status must be 200..399"
+                );
+                if let Some(m) = &h.method {
+                    ensure!(
+                        matches!(m.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "POST"),
+                        "health check method must be GET, HEAD, or POST"
+                    );
+                }
+                ensure!(h.headers.len() <= 16, "at most 16 health check headers");
+                for (k, v) in &h.headers {
+                    http::header::HeaderName::from_bytes(k.as_bytes())?;
+                    http::header::HeaderValue::from_str(v)?;
+                }
+            }
             ensure!(
                 (1..=3600).contains(&h.interval.as_secs())
                     && !h.timeout.is_zero()
@@ -76,8 +235,8 @@ impl Options {
                 "health interval must be 1s..1h and timeout 1ms..30s"
             );
             ensure!(
-                (200..=399).contains(&h.status),
-                "health check expected status must be 200..399"
+                (1..=100).contains(&h.rise) && (1..=100).contains(&h.fall),
+                "health check rise/fall thresholds must be 1..=100"
             );
         }
         Ok(())
@@ -292,6 +451,7 @@ pub struct Backend {
     fast_selection: arc_swap::ArcSwapOption<Selection>,
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
     http_probe_client: OnceLock<reqwest::Client>,
+    https_probe_clients: Mutex<HashMap<(String, SocketAddr), reqwest::Client>>,
     http_mirror_client: OnceLock<reqwest::Client>,
     h2c_mirror_client: OnceLock<H2cMirrorClient>,
     tls_mirror_clients: Mutex<HashMap<(String, SocketAddr), reqwest::Client>>,
@@ -321,6 +481,8 @@ struct Health {
     failures: usize,
     blocked_until: Option<Instant>,
     active_ok: Option<bool>,
+    consecutive_ok: u32,
+    consecutive_fail: u32,
 }
 enum LeaseInner {
     Fixed(Arc<WorkerLeaseHandle>),
@@ -389,11 +551,35 @@ impl State {
         false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn set_active_health(&self, ok: bool, revision: &AtomicU64) {
+        self.set_active_health_with_thresholds(ok, 1, 1, revision);
+    }
+
+    fn set_active_health_with_thresholds(
+        &self,
+        ok: bool,
+        rise: u32,
+        fall: u32,
+        revision: &AtomicU64,
+    ) {
+        let rise = rise.max(1);
+        let fall = fall.max(1);
         let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
-        if health.active_ok != Some(ok) {
-            health.active_ok = Some(ok);
-            revision.fetch_add(1, Ordering::Release);
+        if ok {
+            health.consecutive_fail = 0;
+            health.consecutive_ok = health.consecutive_ok.saturating_add(1);
+            if health.active_ok != Some(true) && health.consecutive_ok >= rise {
+                health.active_ok = Some(true);
+                revision.fetch_add(1, Ordering::Release);
+            }
+        } else {
+            health.consecutive_ok = 0;
+            health.consecutive_fail = health.consecutive_fail.saturating_add(1);
+            if health.active_ok != Some(false) && health.consecutive_fail >= fall {
+                health.active_ok = Some(false);
+                revision.fetch_add(1, Ordering::Release);
+            }
         }
     }
 }
@@ -460,6 +646,7 @@ impl Backend {
             fast_selection: arc_swap::ArcSwapOption::empty(),
             fixed_endpoint: OnceLock::new(),
             http_probe_client: OnceLock::new(),
+            https_probe_clients: Mutex::new(HashMap::new()),
             http_mirror_client: OnceLock::new(),
             h2c_mirror_client: OnceLock::new(),
             tls_mirror_clients: Mutex::new(HashMap::new()),
@@ -711,8 +898,11 @@ impl Backend {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let cap = tls_mirror_client_cache_cap();
-            if guard.len() >= cap && !guard.contains_key(&(sni.to_owned(), address)) {
-                guard.clear();
+            if guard.len() >= cap
+                && !guard.contains_key(&(sni.to_owned(), address))
+                && let Some(evict) = guard.keys().next().cloned()
+            {
+                guard.remove(&evict);
             }
             guard.insert((sni.to_owned(), address), client.clone());
         }
@@ -1023,7 +1213,12 @@ impl Backend {
                 };
                 let ok = self.probe(endpoint.address, check).await;
                 drop(_permit);
-                state.set_active_health(ok, &self.counters.health_revision);
+                state.set_active_health_with_thresholds(
+                    ok,
+                    check.rise,
+                    check.fall,
+                    &self.counters.health_revision,
+                );
             }
         }))
         .buffer_unordered(max_concurrency.max(1));
@@ -1037,6 +1232,11 @@ impl Backend {
         }
     }
     async fn probe(&self, address: SocketAddr, check: &HealthCheck) -> bool {
+        if check.tcp {
+            return tokio::time::timeout(check.timeout, tokio::net::TcpStream::connect(address))
+                .await
+                .is_ok_and(|r| r.is_ok());
+        }
         let name = self
             .profile
             .server_name
@@ -1048,9 +1248,22 @@ impl Backend {
         let Some(client) = self.probe_client(name, address) else {
             return false;
         };
-        let mut req = client.get(url).timeout(check.timeout);
+        let method = match check
+            .method
+            .as_deref()
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("HEAD") => reqwest::Method::HEAD,
+            Some("POST") => reqwest::Method::POST,
+            _ => reqwest::Method::GET,
+        };
+        let mut req = client.request(method, url).timeout(check.timeout);
         if self.profile.protocol != crate::upstream::Protocol::Http2 {
             req = req.header("Host", &self.host_header);
+        }
+        for (k, v) in &check.headers {
+            req = req.header(k, v);
         }
         req.send()
             .await
@@ -1062,6 +1275,15 @@ impl Backend {
             && let Some(client) = self.http_probe_client.get()
         {
             return Some(client.clone());
+        }
+        if self.tls {
+            let guard = self
+                .https_probe_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(client) = guard.get(&(name.to_owned(), address)) {
+                return Some(client.clone());
+            }
         }
         let Ok(client) = self.profile.client_builder_for(self.tls) else {
             return None;
@@ -1080,7 +1302,21 @@ impl Backend {
             // HTTP URLs carry the target IP, so one client can probe every
             // endpoint without pinning future DNS generations to an old address.
             let _ = self.http_probe_client.set(client.clone());
-        };
+        } else {
+            let mut guard = self
+                .https_probe_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cap = tls_mirror_client_cache_cap().max(256);
+            let key = (name.to_owned(), address);
+            if guard.len() >= cap
+                && !guard.contains_key(&key)
+                && let Some(evict) = guard.keys().next().cloned()
+            {
+                guard.remove(&evict);
+            }
+            guard.insert(key, client.clone());
+        }
         Some(client)
     }
 }

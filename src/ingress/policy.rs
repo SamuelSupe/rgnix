@@ -220,6 +220,7 @@ pub(crate) fn parse(
                     interval: Duration::from_secs(10),
                     timeout: Duration::from_secs(1),
                     status: 200,
+                    ..Default::default()
                 })
             }
             "health-interval" => {
@@ -568,6 +569,7 @@ pub(crate) fn apply_resources(
                         .collect()
                 })
                 .unwrap_or_default(),
+            ..Default::default()
         };
         auth.validate()?;
         settings.security.external = Some(auth);

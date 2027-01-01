@@ -46,31 +46,56 @@ pub fn doctor(interface: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn status(admin: SocketAddr, ready: bool, health: bool) -> Result<()> {
+pub fn status(
+    admin: SocketAddr,
+    admin_url: Option<&str>,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    ready: bool,
+    health: bool,
+) -> Result<()> {
     crate::tls_policy::init_crypto_provider();
     let timeout_secs =
         crate::runtime::env_parse_clamped("RGNIX_XDP_STATUS_TIMEOUT_SECS", 3u64, 1, 60);
-    let client = reqwest::blocking::Client::builder()
+    let base = match admin_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => crate::defense::cli::validate_admin_origin(url)?,
+        None => format!("http://{admin}"),
+    };
+    let token = token_file
+        .map(|p| {
+            Ok::<_, anyhow::Error>(
+                String::from_utf8(crate::controls::read_bounded(p, 4098)?)?
+                    .trim()
+                    .to_owned(),
+            )
+        })
+        .transpose()?;
+    let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(ca) = ca_file {
+        let pem = crate::controls::read_bounded(ca, 1024 * 1024)?;
+        for cert in reqwest::Certificate::from_pem_bundle(&pem)? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    let client = builder.build()?;
+    let get = |path: &str| -> Result<reqwest::blocking::Response> {
+        let mut req = client.get(format!("{base}/{path}"));
+        if let Some(t) = token.as_deref() {
+            req = req.bearer_auth(t);
+        }
+        Ok(req.send()?.error_for_status()?)
+    };
     if ready || health {
-        client
-            .get(format!(
-                "http://{admin}/{}",
-                if ready { "readyz" } else { "healthz" }
-            ))
-            .send()?
-            .error_for_status()?;
+        let _ = get(if ready { "readyz" } else { "healthz" })?;
     }
     if health {
         println!("ok");
         return Ok(());
     }
-    let response = client
-        .get(format!("http://{admin}/status"))
-        .send()?
-        .error_for_status()?;
+    let response = get("status")?;
     println!("{}", response.text()?);
     Ok(())
 }

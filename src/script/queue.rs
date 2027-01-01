@@ -74,13 +74,16 @@ impl Queue {
                         compiler: &compiler,
                         key: job.key,
                     };
-                    let warm_cap = crate::runtime::env_parse_clamped(
-                        "RGNIX_SCRIPT_COMPILE_PENDING_CAP",
-                        128usize,
-                        16,
-                        4096,
-                    )
-                    .max(64);
+                    static WARM_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let warm_cap = *WARM_CAP.get_or_init(|| {
+                        crate::runtime::env_parse_clamped(
+                            "RGNIX_SCRIPT_COMPILE_PENDING_CAP",
+                            128usize,
+                            16,
+                            4096,
+                        )
+                        .max(64)
+                    });
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         compiler.from_bytes(&job.source, job.wasm)
                     })) {
@@ -114,14 +117,23 @@ impl Queue {
         if state.pending.contains_key(&key) {
             return Ok(());
         }
-        let pending_cap = crate::runtime::env_parse_clamped(
-            "RGNIX_SCRIPT_COMPILE_PENDING_CAP",
-            128usize,
-            16,
-            4096,
-        );
-        let ns_pending_cap =
-            crate::runtime::env_parse_clamped("RGNIX_SCRIPT_COMPILE_NS_PENDING_CAP", 2usize, 1, 64);
+        static PENDING_CAPS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        let &(pending_cap, ns_pending_cap) = PENDING_CAPS.get_or_init(|| {
+            (
+                crate::runtime::env_parse_clamped(
+                    "RGNIX_SCRIPT_COMPILE_PENDING_CAP",
+                    128usize,
+                    16,
+                    4096,
+                ),
+                crate::runtime::env_parse_clamped(
+                    "RGNIX_SCRIPT_COMPILE_NS_PENDING_CAP",
+                    2usize,
+                    1,
+                    64,
+                ),
+            )
+        });
         ensure!(
             state.pending.len() < pending_cap,
             PendingCompilation("compiler queue is full; update will be retried")
@@ -161,8 +173,10 @@ impl Queue {
         Ok(())
     }
     pub fn wait(&self, compiler: &Compiler, key: &[u8; 32]) -> Result<Arc<CompiledScript>> {
-        let wait_ms =
-            crate::runtime::env_parse_clamped("RGNIX_SCRIPT_COMPILE_WAIT_MS", 3000u64, 500, 60_000);
+        static WAIT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let wait_ms = *WAIT_MS.get_or_init(|| {
+            crate::runtime::env_parse_clamped("RGNIX_SCRIPT_COMPILE_WAIT_MS", 3000u64, 500, 60_000)
+        });
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {

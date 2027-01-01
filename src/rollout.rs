@@ -35,6 +35,25 @@ pub struct Rollback {
     pub error_percent: u32,
     pub window_seconds: u64,
     pub max_p95_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_percentile: Option<u8>,
+}
+
+impl Rollback {
+    #[inline]
+    pub fn effective_latency_percentile(&self) -> u8 {
+        self.latency_percentile.unwrap_or(95)
+    }
+
+    #[inline]
+    pub(crate) fn exceeds_latency_slo(&self, samples: Samples) -> bool {
+        if self.max_p95_ms.is_none() || samples.count == 0 {
+            return false;
+        }
+        let pct = u128::from(self.effective_latency_percentile().clamp(50, 99));
+        let allowed_slow = (u128::from(samples.count) * (100 - pct)) / 100;
+        u128::from(samples.slow) > allowed_slow
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,19 +101,20 @@ impl Policy {
             "traffic revision requires 1..64 bytes"
         );
         ensure!(
-            (1..=8).contains(&self.backends.len())
+            (1..=32).contains(&self.backends.len())
                 && self.backends.iter().all(|b| b.weight <= 10000)
                 && self.backends.iter().map(|b| b.weight).sum::<u32>() > 0,
-            "traffic requires 1..8 backends and positive total weight"
+            "traffic requires 1..32 backends and positive total weight"
         );
         let mut unique = std::collections::BTreeSet::new();
         for backend in &self.backends {
             ensure!(unique.insert(&backend.service), "duplicate traffic backend");
         }
         ensure!(
-            self.mirrors.len() <= 4,
-            "at most 4 traffic mirror targets are supported"
+            self.mirrors.len() <= 16,
+            "at most 16 traffic mirror targets are supported"
         );
+        let max_mirror_body = crate::proxy::mirror::max_mirror_body_bytes();
         let mut mirror_services = std::collections::BTreeSet::new();
         for m in self.all_mirrors() {
             ensure!(
@@ -104,8 +124,8 @@ impl Policy {
             );
             ensure!(
                 m.percent <= 100
-                    && m.max_body_bytes <= 1024 * 1024
-                    && (1..=30_000).contains(&m.timeout_ms),
+                    && m.max_body_bytes <= max_mirror_body
+                    && (1..=crate::proxy::mirror::MAX_MIRROR_TIMEOUT_MS).contains(&m.timeout_ms),
                 "invalid mirror percentage/body/timeout"
             );
         }
@@ -130,10 +150,11 @@ impl Policy {
         if let Some(r) = &self.rollback {
             ensure!(
                 unique.contains(&r.fallback)
-                    && (1..=10000).contains(&r.min_requests)
+                    && (1..=100_000).contains(&r.min_requests)
                     && (1..=100).contains(&r.error_percent)
-                    && (1..=3600).contains(&r.window_seconds)
-                    && r.max_p95_ms.is_none_or(|v| (1..=3600000).contains(&v)),
+                    && (1..=86_400).contains(&r.window_seconds)
+                    && r.max_p95_ms.is_none_or(|v| (1..=3_600_000).contains(&v))
+                    && r.latency_percentile.is_none_or(|p| (50..=99).contains(&p)),
                 "invalid rollback thresholds or fallback"
             );
         }
@@ -147,8 +168,8 @@ impl Policy {
             ensure!(self.cohort_hash.is_none(), "cohort_hash requires cohort");
         }
         ensure!(
-            self.steps.len() <= 16 && self.metric_gates.len() <= 8,
-            "at most 16 rollout stages and 8 metric gates"
+            self.steps.len() <= 32 && self.metric_gates.len() <= 16,
+            "at most 32 rollout stages and 16 metric gates"
         );
         ensure!(
             self.metric_gates.is_empty()
@@ -169,7 +190,7 @@ impl Policy {
                 "staged rollouts require rollback thresholds and fallback"
             );
             ensure!(
-                step.duration_seconds <= 86400 && step.min_requests <= 10000,
+                step.duration_seconds <= 7 * 86_400 && step.min_requests <= 100_000,
                 "invalid stage duration or sample budget"
             );
             ensure!(
@@ -398,7 +419,10 @@ struct Window {
     reason: String,
 }
 fn rollout_max_samples() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_ROLLOUT_MAX_SAMPLES", 10_000usize, 100, 1_000_000)
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_ROLLOUT_MAX_SAMPLES", 10_000usize, 100, 1_000_000)
+    })
 }
 
 impl Window {
@@ -706,18 +730,15 @@ impl State {
         }
         let error_limit = u128::from(samples.errors) * 100
             >= u128::from(samples.count) * u128::from(rule.error_percent);
-        // Nearest-rank p95 exceeds the limit exactly when more than floor(n/20)
-        // samples exceed it; retaining their count avoids sorting every request.
-        let latency_limit = rule.max_p95_ms.is_some() && samples.slow > samples.count / 20;
+        let latency_limit = rule.exceeds_latency_slo(samples);
         if error_limit || latency_limit {
             window.rolled_back = true;
             self.rolled_back_flag.store(true, Ordering::Release);
             window.reason = if error_limit {
-                "error threshold"
+                "error threshold".into()
             } else {
-                "p95 threshold"
-            }
-            .into();
+                format!("p{} threshold", rule.effective_latency_percentile())
+            };
             return true;
         }
         false

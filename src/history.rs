@@ -474,7 +474,7 @@ pub fn initial_with_options(
     // Capture first so the compiled configuration and its durable assets agree.
     Bundle::load_with_secret_mode(source, compiler, 1, options.secret_mode)
 }
-fn acquire_lock(lock: &File) -> Result<()> {
+pub(crate) fn acquire_lock(lock: &File) -> Result<()> {
     let fd = lock.as_raw_fd();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(lock_timeout_ms());
     loop {

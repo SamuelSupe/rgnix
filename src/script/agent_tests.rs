@@ -840,6 +840,7 @@ fn mcp_blocks_unpinned_admin_ssrf_and_token_exfiltration() -> Result<()> {
         admin_token_file: Some(pinned_token.clone()),
         admin_ca_file: Some(pinned_ca.clone()),
         read_root: None,
+        controller_name: None,
     };
 
     for bad_args in [
@@ -874,6 +875,7 @@ fn mcp_blocks_unpinned_admin_ssrf_and_token_exfiltration() -> Result<()> {
         admin_token_file: Some(pinned_token),
         admin_ca_file: None,
         read_root: None,
+        controller_name: None,
     };
     let ok_rep = handle_mcp_message_with_policy(
         &json!({

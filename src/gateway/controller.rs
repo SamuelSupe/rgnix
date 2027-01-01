@@ -36,8 +36,17 @@ pub struct Options {
     pub upload_temp_dir: Option<std::path::PathBuf>,
     pub artifact_policy: crate::script::artifact::ArtifactPolicy,
     pub secret_label_selector: Option<String>,
+    /// Optional explicit Secret names to fetch via individual `GET` calls instead of
+    /// collection `LIST`/`WATCH` (compatible with Kubernetes RBAC `resourceNames` Roles).
+    pub allowed_secret_names: Vec<String>,
     /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
     pub controller_name: Option<String>,
+    /// Optional Server-Side Apply / patch `fieldManager` override.
+    pub field_manager: Option<String>,
+    /// Whether this Gateway controller should publish `GatewayClass.status` conditions.
+    /// Set to `false` on Operator-provisioned data-plane Pods so only the Operator owns
+    /// `GatewayClass.status`.
+    pub manage_gateway_class_status: bool,
 }
 
 pub fn validate_controller_name(name: &str) -> Result<()> {
@@ -78,7 +87,10 @@ impl Options {
             upload_temp_dir: None,
             artifact_policy: Default::default(),
             secret_label_selector: None,
+            allowed_secret_names: vec![],
             controller_name: None,
+            field_manager: None,
+            manage_gateway_class_status: true,
         }
     }
 
@@ -87,6 +99,13 @@ impl Options {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(super::CONTROLLER)
+    }
+
+    pub fn effective_field_manager(&self) -> &str {
+        self.field_manager
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rgnix-gateway")
     }
 
     /// Returns true if `namespace` is in this Gateway controller's effective watch scope
@@ -289,6 +308,79 @@ struct WatchContext {
     generation: Arc<AtomicU64>,
     shutdown: ShutdownWatch,
     shared: Arc<Shared>,
+}
+
+fn observe_named_secrets(
+    ctx: &WatchContext,
+    namespaces: &[String],
+    names: &[String],
+) -> Arc<Mutex<Cache>> {
+    let resource = resource_with_version("Secret", "v1");
+    let cache = Arc::new(Mutex::new(Cache::default()));
+    let output = cache.clone();
+    let changed = ctx.changed.clone();
+    let generation = ctx.generation.clone();
+    let mut shutdown = ctx.shutdown.clone();
+    let shared = ctx.shared.clone();
+    let client = ctx.client.clone();
+    let namespaces: Vec<String> = namespaces.to_vec();
+    let names: Vec<String> = names.to_vec();
+    tokio::spawn(async move {
+        let poll_secs =
+            crate::runtime::env_parse_clamped("RGNIX_SECRET_POLL_INTERVAL_SECS", 10u64, 2, 300);
+        let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut status = shared.telemetry.controller.watch("Secret");
+        let mut prev_rv: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tick.tick() => {
+                    let mut next_objects = BTreeMap::new();
+                    let mut next_rv = BTreeMap::new();
+                    let mut any_err = false;
+                    for ns in &namespaces {
+                        let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &resource);
+                        for nm in &names {
+                            match tokio::time::timeout(Duration::from_secs(5), api.get_opt(nm)).await {
+                                Ok(Ok(Some(obj))) => {
+                                    let rv = obj.metadata.resource_version.clone();
+                                    let k = (ns.clone(), nm.clone());
+                                    next_rv.insert(k.clone(), rv);
+                                    next_objects.insert(k, cached_object(obj, &resource));
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(err)) => {
+                                    any_err = true;
+                                    shared.telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                    log::warn!("Gateway named Secret GET {ns}/{nm}: {err}");
+                                }
+                                Err(_) => {
+                                    any_err = true;
+                                    shared.telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                    log::warn!("Gateway named Secret GET {ns}/{nm} timed out");
+                                }
+                            }
+                        }
+                    }
+                    status.healthy(!any_err);
+                    status.synchronized(true);
+                    let mut c = output.lock().unwrap_or_else(|e| e.into_inner());
+                    let first_ready = !c.ready;
+                    if !any_err || first_ready {
+                        c.objects = next_objects;
+                        c.ready = true;
+                        if first_ready || next_rv != prev_rv {
+                            prev_rv = next_rv;
+                            generation.fetch_add(1, Ordering::Release);
+                            let _ = changed.send(());
+                        }
+                    }
+                }
+            }
+        }
+    });
+    cache
 }
 
 fn observe(
@@ -563,9 +655,20 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         ("HTTPRoute", "v1"),
         ("Service", "v1"),
         ("EndpointSlice", "v1"),
-        ("Secret", "v1"),
         ("ConfigMap", "v1"),
     ];
+    if options.allowed_secret_names.is_empty() {
+        active_kinds.push(("Secret", "v1"));
+    } else {
+        let mut secret_ns = options.namespaces.clone();
+        if !secret_ns.contains(&options.namespace) {
+            secret_ns.push(options.namespace.clone());
+        }
+        stores.push((
+            "Secret",
+            observe_named_secrets(&watch_ctx, &secret_ns, &options.allowed_secret_names),
+        ));
+    }
     let mut absent_kinds: Vec<&'static str> = Vec::new();
     // Dynamically discover served versions for optional / multi-version Gateway API & rgnix CRDs:
     // - GRPCRoute (`v1` -> `v1alpha2` -> skip if absent)

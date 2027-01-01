@@ -120,14 +120,20 @@ impl Shared {
                 super::env_parse_clamped("RGNIX_AUTH_REQUEST_TIMEOUT_SECS", 30u64, 1, 300);
             let idle_per_host =
                 super::env_parse_clamped("RGNIX_AUTH_POOL_IDLE_PER_HOST", 8usize, 1, 256);
-            reqwest::Client::builder()
-                .no_proxy()
+            let respect_proxy = std::env::var("RGNIX_AUTH_RESPECT_PROXY")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+                });
+            let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(connect_secs))
                 .timeout(std::time::Duration::from_secs(request_secs))
-                .pool_max_idle_per_host(idle_per_host)
-                .build()
-                .expect("build auth reqwest client")
+                .pool_max_idle_per_host(idle_per_host);
+            if !respect_proxy {
+                builder = builder.no_proxy();
+            }
+            builder.build().expect("build auth reqwest client")
         })
     }
 

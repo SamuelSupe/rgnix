@@ -25,7 +25,7 @@ HTTPS 监听器指定域名时，引用的证书须覆盖该域名。监听器�
 
 ## 验证行为与上游 Conformance Suite { #running-the-behavioral-gateway-harness }
 
-1. **仓库内多节点行为门禁**：[v2.3.6 发行工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.6+event%3Apush)在 kind 多节点集群运行 Gateway 行为门禁（`scripts/gateway_e2e.py`）。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。
+1. **仓库内多节点行为门禁**：[v2.3.7 发行工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.3.7+event%3Apush)在 kind 多节点集群运行 Gateway 行为门禁（`scripts/gateway_e2e.py`）。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。
 2. **上游 Gateway API v1.6.1 Conformance Suite 集成**：仓库内置了锁定到 `sigs.k8s.io/gateway-api/conformance v1.6.1` 的 Go 测试套件（[`tests/gateway-conformance/`](../tests/gateway-conformance/conformance_test.go)）及包装脚本（[`scripts/gateway_conformance.py`](../scripts/gateway_conformance.py)），支持 `GATEWAY-HTTP` 与 `GATEWAY-GRPC` Profile 并输出标准 YAML `ConformanceReport`。在 v2.2.0 基于 `rgnix operator` 的真机集群验证中，`HTTPRouteSimpleSameNamespace`、`HTTPRouteRequestMirror`、`HTTPRouteRequestMultipleMirrors`、`HTTPRouteRequestPercentageMirror`、`GatewayInfrastructure`、`GatewayFrontendClientCertificateValidation` 与 `TLSRouteSimpleSameNamespace` 全部通过（**7/7**）；`HTTPRouteCORS` 通过 **13/17** 项子测试（其余 4 项属于上游组合 `allowOrigins: ["*"]` 与 `allowCredentials: true` 的 `cors-wildcard-methods-headers` 路由，被 rgnix 按 CWE-942 刻意 fail-closed 拦截）：
 
 ```sh

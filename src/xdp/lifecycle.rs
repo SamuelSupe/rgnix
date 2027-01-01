@@ -161,6 +161,26 @@ impl Pins {
         persist: bool,
         for_detach: bool,
     ) -> Result<Self> {
+        Self::open_with_hook(
+            interface,
+            mode,
+            HookKind::Xdp,
+            path,
+            lock_dir,
+            persist,
+            for_detach,
+        )
+    }
+
+    pub fn open_with_hook(
+        interface: &str,
+        mode: Mode,
+        hook: HookKind,
+        path: Option<PathBuf>,
+        lock_dir: Option<&Path>,
+        persist: bool,
+        for_detach: bool,
+    ) -> Result<Self> {
         let name = CString::new(interface)?;
         let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
         ensure!(ifindex != 0, "interface {interface} does not exist");
@@ -174,7 +194,7 @@ impl Pins {
                 Mode::Generic => 2,
             },
             abi_version: config::ABI,
-            hook_kind: match HookKind::Xdp {
+            hook_kind: match hook {
                 HookKind::Xdp => 0,
                 HookKind::TcIngress => 1,
                 HookKind::TcEgress => 2,

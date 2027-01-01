@@ -18,12 +18,14 @@ use std::{
 /// `current_thread` Tokio runtime instead of spawning 6-9 separate OS threads,
 /// Tokio reactors, epoll fds, and jemalloc tcaches.
 struct ControlGroup {
+    shared: Option<Arc<Shared>>,
     tasks: Mutex<Vec<(String, Arc<dyn BackgroundService>)>>,
 }
 
 impl ControlGroup {
-    fn new() -> Self {
+    fn new(shared: Option<Arc<Shared>>) -> Self {
         Self {
+            shared,
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -46,9 +48,12 @@ impl BackgroundService for ControlGroup {
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
         let mut set = tokio::task::JoinSet::new();
         for (name, task) in tasks {
-            let shut = shutdown.clone();
+            let ctx = crate::runtime::BackgroundContext {
+                shutdown: shutdown.clone(),
+                shared: self.shared.clone(),
+            };
             set.spawn(async move {
-                task.start(shut).await;
+                task.start_with_context(ctx).await;
                 name
             });
         }
@@ -130,6 +135,7 @@ impl BackgroundService for Control {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         match &self.source {
             Source::File(path) => {
+                #[cfg(unix)]
                 let mut hup =
                     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
                         Ok(s) => s,
@@ -141,6 +147,10 @@ impl BackgroundService for Control {
                 let mut watch = tokio::time::interval(std::time::Duration::from_secs(1));
                 watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    #[cfg(unix)]
+                    let hup_fut = hup.recv();
+                    #[cfg(not(unix))]
+                    let hup_fut = std::future::pending::<Option<()>>();
                     tokio::select! {
                         _ = shutdown.changed() => break,
                         _ = watch.tick() => {
@@ -149,7 +159,7 @@ impl BackgroundService for Control {
                                 reload_bundle(&self.shared, path, Some(current)).await;
                             }
                         }
-                        sig = hup.recv() => {
+                        sig = hup_fut => {
                             if sig.is_none() { break; }
                             reload_bundle(&self.shared, path, None).await;
                         }
@@ -548,7 +558,7 @@ pub fn serve_with_extensions(
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);
-    let control_group = ControlGroup::new();
+    let control_group = ControlGroup::new(Some(shared.clone()));
     control_group.push(
         "connection-drain",
         drain::Drain {
@@ -672,7 +682,7 @@ pub fn serve_with_extensions(
     );
     control_group.push(
         "rollout-metrics",
-        crate::rollout::metrics::Poller(shared.clone()),
+        crate::rollout::metrics::Poller::with_provider(shared.clone(), extensions.metric_provider),
     );
     if let Some((std_sock, rx)) = gossip_task {
         let bucket_key: [u8; 16] =
@@ -701,6 +711,7 @@ pub fn serve_with_extensions(
             crate::acme::AcmeService {
                 shared: shared.clone(),
                 config: cfg,
+                storage: extensions.acme_storage,
             },
         );
     }

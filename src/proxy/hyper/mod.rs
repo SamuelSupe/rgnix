@@ -39,6 +39,10 @@ pub(super) const DEFAULT_MAX_HEADER_BUFFER_BYTES: usize = 65536;
 const MIN_MAX_HEADER_BUFFER_BYTES: usize = 8192;
 const MAX_MAX_HEADER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
+pub(crate) fn tls_handshake_timeout() -> std::time::Duration {
+    tls::handshake_timeout(std::time::Duration::from_secs(5))
+}
+
 pub(super) fn downstream_max_header_buf_size() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {

@@ -357,10 +357,27 @@ impl ForensicRing {
     }
 }
 
-fn format_headers_redacted(req: &RequestData, capture_credentials: bool) -> Option<String> {
+fn is_sensitive_header_with_extra(name: &str, extra: &[String]) -> bool {
+    if is_sensitive_header(name) {
+        return true;
+    }
+    if extra.is_empty() {
+        return false;
+    }
+    let l = name.to_ascii_lowercase();
+    extra
+        .iter()
+        .any(|pat| !pat.is_empty() && l.contains(&pat.to_ascii_lowercase()))
+}
+
+fn format_headers_redacted(
+    req: &RequestData,
+    capture_credentials: bool,
+    extra_redact: &[String],
+) -> Option<String> {
     let mut out = String::new();
     for (n, val) in req.headers.iter() {
-        let red = !capture_credentials && is_sensitive_header(n);
+        let red = !capture_credentials && is_sensitive_header_with_extra(n, extra_redact);
         let r = if red { "[REDACTED]" } else { val };
         if out.len() + n.len() + r.len() + 4 > 4096 {
             break;
@@ -421,16 +438,13 @@ pub fn build_forensic_event(
     v: &DefenseVerdict,
     pol: &ForensicPolicy,
 ) -> ForensicEvent {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
+    let secs = crate::controls::now_unix_secs();
+    let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
         .unwrap_or_default()
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let headers = pol
         .capture_headers
-        .then(|| format_headers_redacted(req, v.capture_credentials))
+        .then(|| format_headers_redacted(req, v.capture_credentials, &pol.extra_redact_headers))
         .flatten();
     let body_preview = body_preview(req, pol.max_body_preview_bytes, v.capture_credentials);
     let sample = redact_sample(
@@ -482,6 +496,9 @@ pub struct ForensicPolicy {
     pub mirror_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror_backend_ref: Option<BackendObjectRef>,
+    /// Additional header name substrings to redact in captured forensic events (e.g. `x-ssn`, `x-card-`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_redact_headers: Vec<String>,
 }
 impl Default for ForensicPolicy {
     fn default() -> Self {
@@ -492,6 +509,7 @@ impl Default for ForensicPolicy {
             capture_headers: true,
             mirror_backend: None,
             mirror_backend_ref: None,
+            extra_redact_headers: Vec::new(),
         }
     }
 }
@@ -503,7 +521,12 @@ impl ForensicPolicy {
         ensure!(
             (1..=10_000).contains(&self.max_events_per_second)
                 && self.max_body_preview_bytes <= 8192
-                && mb_ok,
+                && mb_ok
+                && self.extra_redact_headers.len() <= 64
+                && self.extra_redact_headers.iter().all(|h| {
+                    let t = h.trim();
+                    !t.is_empty() && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_graphic())
+                }),
             "invalid forensic policy"
         );
         if let Some(r) = &self.mirror_backend_ref {
@@ -600,7 +623,8 @@ pub fn build_forensic_log(
         }
     }
     if pol.capture_headers
-        && let Some(out) = format_headers_redacted(req, v.capture_credentials)
+        && let Some(out) =
+            format_headers_redacted(req, v.capture_credentials, &pol.extra_redact_headers)
     {
         attrs.push(kvs("rgnix.defense.headers", &out));
     }

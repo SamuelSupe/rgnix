@@ -36,11 +36,15 @@ const MAX_ADMIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_REVISIONS: usize = 20;
 
 fn max_history_revisions() -> usize {
-    std::env::var("RGNIX_DEFENSE_HISTORY_RETENTION")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(1, 500))
-        .unwrap_or(MAX_HISTORY_REVISIONS)
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_DEFENSE_HISTORY_RETENTION",
+            MAX_HISTORY_REVISIONS,
+            1,
+            500,
+        )
+    })
 }
 const RAW_K8S_PREV_SPEC_PLAIN_BYTES: usize = 48 * 1024;
 const MAX_K8S_PREV_SPEC_ANNOTATION_BYTES: usize = 128 * 1024;
@@ -63,6 +67,8 @@ pub struct WriteGuard {
     pub history_dir: Option<PathBuf>,
     pub history_cipher: Option<Arc<dyn crate::history::HistoryCipher>>,
     pub audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
+    pub field_manager: Option<String>,
+    pub actor: Option<String>,
 }
 
 impl std::fmt::Debug for WriteGuard {
@@ -81,6 +87,8 @@ impl std::fmt::Debug for WriteGuard {
             .field("history_dir", &self.history_dir)
             .field("history_cipher", &self.history_cipher.is_some())
             .field("audit_sink", &self.audit_sink.is_some())
+            .field("field_manager", &self.field_manager)
+            .field("actor", &self.actor)
             .finish()
     }
 }
@@ -125,6 +133,34 @@ impl WriteGuard {
     pub fn with_audit_sink(mut self, sink: Option<Arc<dyn crate::audit::AuditSink>>) -> Self {
         self.audit_sink = sink;
         self
+    }
+
+    pub fn with_field_manager(mut self, field_manager: Option<String>) -> Self {
+        self.field_manager = field_manager
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        let a = actor.into();
+        let trimmed = a.trim().to_owned();
+        self.actor = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn effective_field_manager(&self) -> &str {
+        self.field_manager
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("rgnix-defense")
+    }
+
+    pub fn effective_actor(&self) -> &str {
+        self.actor
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("defense-cli")
     }
     pub fn check_k8s_target(&self, ns: &str, kind: &str) -> Result<()> {
         ensure!(
@@ -1154,30 +1190,7 @@ fn gate_write(
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     reject_symlink(path)?;
-    let parent = parent_dir_or_dot(path).context("missing parent dir")?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("defense.json");
-    let tmp = parent.join(format!(
-        ".{name}.tmp.{}.{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let write_res = (|| -> Result<()> {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
+    crate::controls::write_atomic(path, bytes, Some(0o600), true)
 }
 
 fn read_history_index(dir: &Path) -> Result<Vec<String>> {
@@ -1216,31 +1229,11 @@ fn acquire_defense_history_lock(dir: &Path) -> Result<fs::File> {
         .write(true)
         .open(&lock_path)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let timeout_ms =
-            crate::runtime::env_parse_clamped("RGNIX_HISTORY_LOCK_TIMEOUT_MS", 250u64, 25, 30_000);
-        let fd = file.as_raw_fd();
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            bail!("defense history directory already in use");
-        }
-    }
+    crate::history::acquire_lock(&file).context("defense history directory already in use")?;
     Ok(file)
 }
 
-fn record_defense_audit(
+pub(crate) fn record_defense_audit(
     guard: &WriteGuard,
     op: &str,
     target: &str,
@@ -1251,7 +1244,7 @@ fn record_defense_audit(
         return Ok(());
     };
     let operation = format!("{op}:{target}");
-    let rec = crate::audit::AuditRecord::new("defense-cli", &operation, 0, result, true)
+    let rec = crate::audit::AuditRecord::new(guard.effective_actor(), &operation, 0, result, true)
         .with_detail(detail);
     sink.record_event(&rec)
 }
@@ -1692,7 +1685,7 @@ pub fn apply_to_k8s(
             meta.insert("resourceVersion".into(), json!(rv));
         }
         let body = json!({ "apiVersion": SECURITY_POLICY_API_VERSION, "kind": SECURITY_POLICY_KIND, "metadata": Value::Object(meta), "spec": spec });
-        let pp = PatchParams::apply("rgnix-defense").force();
+        let pp = PatchParams::apply(guard.effective_field_manager()).force();
         api.patch(name, &pp.clone().dry_run(), &Patch::Apply(&body))
             .await
             .context("K8s DryRun failed")?;
@@ -1813,10 +1806,20 @@ pub(crate) enum ExpectedDigest<'a> {
     DeclaredOrEffective(&'a str),
 }
 
+#[cfg(test)]
 pub(crate) fn converged_k8s_policy(
     obj: &DynamicObject,
     expected: ExpectedDigest<'_>,
     replicas: usize,
+) -> Result<Option<Value>> {
+    converged_k8s_policy_for_controller(obj, expected, replicas, crate::gateway::CONTROLLER)
+}
+
+pub(crate) fn converged_k8s_policy_for_controller(
+    obj: &DynamicObject,
+    expected: ExpectedDigest<'_>,
+    replicas: usize,
+    controller_name: &str,
 ) -> Result<Option<Value>> {
     let st = &obj.data["status"];
     let target = format!("{}/{}", obj.namespace().unwrap_or_default(), obj.name_any());
@@ -1824,7 +1827,7 @@ pub(crate) fn converged_k8s_policy(
     for ancestor in st["ancestors"].as_array().into_iter().flatten() {
         if ancestor["controllerName"]
             .as_str()
-            .is_some_and(|name| name != crate::gateway::CONTROLLER)
+            .is_some_and(|name| name != controller_name)
         {
             continue;
         }
@@ -1896,12 +1899,31 @@ pub fn wait_declared_k8s(
     replicas: usize,
     timeout_s: u64,
 ) -> Result<Value> {
+    wait_declared_k8s_for_controller(
+        ns,
+        name,
+        expected_sha,
+        replicas,
+        timeout_s,
+        crate::gateway::CONTROLLER,
+    )
+}
+
+pub fn wait_declared_k8s_for_controller(
+    ns: &str,
+    name: &str,
+    expected_sha: &str,
+    replicas: usize,
+    timeout_s: u64,
+    controller_name: &str,
+) -> Result<Value> {
     wait_for_policy(
         ns,
         name,
         ExpectedDigest::Declared(expected_sha),
         replicas,
         timeout_s,
+        controller_name,
     )
 }
 
@@ -1913,12 +1935,31 @@ pub fn wait_k8s(
     replicas: usize,
     timeout_s: u64,
 ) -> Result<Value> {
+    wait_k8s_for_controller(
+        ns,
+        name,
+        expected_sha,
+        replicas,
+        timeout_s,
+        crate::gateway::CONTROLLER,
+    )
+}
+
+pub fn wait_k8s_for_controller(
+    ns: &str,
+    name: &str,
+    expected_sha: &str,
+    replicas: usize,
+    timeout_s: u64,
+    controller_name: &str,
+) -> Result<Value> {
     wait_for_policy(
         ns,
         name,
         ExpectedDigest::DeclaredOrEffective(expected_sha),
         replicas,
         timeout_s,
+        controller_name,
     )
 }
 
@@ -1928,6 +1969,7 @@ fn wait_for_policy(
     expected: ExpectedDigest<'_>,
     replicas: usize,
     timeout_s: u64,
+    controller_name: &str,
 ) -> Result<Value> {
     ensure!(
         crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
@@ -1937,6 +1979,13 @@ fn wait_for_policy(
         (1..=3600).contains(&timeout_s),
         "timeout_seconds must be within 1..=3600"
     );
+    let controller_name = controller_name.to_owned();
+    let k8s_call_timeout = Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_K8S_CALL_TIMEOUT_SECS",
+        15u64,
+        1,
+        300,
+    ));
     run_k8s_blocking(async move {
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(timeout_s))
@@ -1945,14 +1994,14 @@ fn wait_for_policy(
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "timed out waiting for {ns}/{name}");
-            let call_timeout = remaining.min(Duration::from_secs(
-                crate::runtime::env_parse_clamped("RGNIX_K8S_CALL_TIMEOUT_SECS", 15u64, 1, 300),
-            ));
+            let call_timeout = remaining.min(k8s_call_timeout);
             let obj = tokio::time::timeout(call_timeout, api.get(name))
                 .await
                 .with_context(|| format!("timed out getting {ns}/{name}"))?
                 .with_context(|| format!("get {ns}/{name}"))?;
-            if let Some(result) = converged_k8s_policy(&obj, expected, replicas)? {
+            if let Some(result) =
+                converged_k8s_policy_for_controller(&obj, expected, replicas, &controller_name)?
+            {
                 return Ok(result);
             }
             let st = &obj.data["status"];
@@ -2088,28 +2137,56 @@ fn admin_http_json(
     token_file: Option<&Path>,
     ca_file: Option<&Path>,
 ) -> Result<Value> {
+    admin_http_json_with_reason(method, admin_url, path_and_query, token_file, ca_file, None)
+}
+
+fn admin_http_json_with_reason(
+    method: reqwest::Method,
+    admin_url: &str,
+    path_and_query: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    reason: Option<&str>,
+) -> Result<Value> {
     let timeout_secs =
-        crate::runtime::env_parse_clamped("RGNIX_ADMIN_CLIENT_TIMEOUT_SECS", 10u64, 1, 300);
+        crate::runtime::env_parse_clamped("RGNIX_ADMIN_CLIENT_TIMEOUT_SECS", 15u64, 1, 300);
     let max_resp = crate::runtime::env_parse_clamped(
         "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
         MAX_ADMIN_RESPONSE_BYTES,
         256 * 1024,
         128 * 1024 * 1024,
     );
+    let reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .map(str::to_owned);
     with_admin_http(
         admin_url,
         token_file,
         ca_file,
         Duration::from_secs(timeout_secs),
-        |client, base, token| {
-            let (status, val) = send_admin_json(
-                client,
-                method,
-                &format!("{base}{path_and_query}"),
-                token,
-                None,
-                max_resp,
-            )?;
+        move |client, base, token| {
+            use std::io::Read;
+            let url = format!("{base}{path_and_query}");
+            let mut req = client.request(method.clone(), &url);
+            if let Some(t) = token {
+                req = req.bearer_auth(t);
+            }
+            if let Some(r) = &reason {
+                req = req.header("x-rgnix-reason", r);
+            }
+            let mut resp = req.send().with_context(|| format!("{method} {url}"))?;
+            let status = resp.status();
+            let mut bytes = Vec::new();
+            resp.by_ref()
+                .take((max_resp + 1) as u64)
+                .read_to_end(&mut bytes)
+                .context("read admin response")?;
+            ensure!(
+                bytes.len() <= max_resp,
+                "admin response exceeds {max_resp} byte limit"
+            );
+            let val: Value = serde_json::from_slice(&bytes).context("decode admin JSON")?;
             ensure!(status.is_success(), "admin API returned {status}: {val}");
             Ok(val)
         },
@@ -2134,6 +2211,18 @@ pub fn admin_taint_clear(
     route_hash: Option<u64>,
     all: bool,
 ) -> Result<Value> {
+    admin_taint_clear_with_reason(admin_url, token_file, ca_file, ip, route_hash, all, None)
+}
+
+pub fn admin_taint_clear_with_reason(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    ip: Option<&str>,
+    route_hash: Option<u64>,
+    all: bool,
+    reason: Option<&str>,
+) -> Result<Value> {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     if all {
         ser.append_pair("all", "true");
@@ -2146,7 +2235,14 @@ pub fn admin_taint_clear(
         }
     }
     let q = format!("/v1/defense/taint?{}", ser.finish());
-    admin_http_json(reqwest::Method::DELETE, admin_url, &q, token_file, ca_file)
+    admin_http_json_with_reason(
+        reqwest::Method::DELETE,
+        admin_url,
+        &q,
+        token_file,
+        ca_file,
+        reason,
+    )
 }
 
 pub fn admin_defense_events(

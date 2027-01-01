@@ -10,16 +10,22 @@ pub const MAX_ALLOWED_METRICS: usize = 16;
 pub const MAX_V2_FUEL: u64 = 1_000_000;
 
 pub(crate) fn max_plugin_config_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_WASM_MAX_CONFIG_BYTES",
-        MAX_PLUGIN_CONFIG_BYTES,
-        16 * 1024,
-        4 * 1024 * 1024,
-    )
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_WASM_MAX_CONFIG_BYTES",
+            MAX_PLUGIN_CONFIG_BYTES,
+            16 * 1024,
+            4 * 1024 * 1024,
+        )
+    })
 }
 
 pub(crate) fn max_v2_fuel() -> u64 {
-    crate::runtime::env_parse_clamped("RGNIX_WASM_MAX_FUEL", MAX_V2_FUEL, 100_000, 100_000_000)
+    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_WASM_MAX_FUEL", MAX_V2_FUEL, 100_000, 100_000_000)
+    })
 }
 
 #[derive(Clone, Debug)]

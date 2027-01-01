@@ -43,7 +43,7 @@ pub enum Command {
         dispatcher: bool,
         #[arg(long)]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "clang")]
+        #[arg(long, default_value = "clang", env = "RGNIX_XDP_CLANG")]
         clang: PathBuf,
     },
     /// Validate a policy without attaching; --kernel also runs the kernel verifier.
@@ -95,7 +95,7 @@ pub enum Command {
         config: Option<PathBuf>,
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=100_000))]
         repeat: u32,
-        #[arg(long, default_value = "clang")]
+        #[arg(long, default_value = "clang", env = "RGNIX_XDP_CLANG")]
         clang: PathBuf,
     },
     /// Read kernel, interface, existing XDP/CNI and bpffs capabilities without attaching.
@@ -107,6 +107,15 @@ pub enum Command {
     Status {
         #[arg(long, default_value = "127.0.0.1:9191", env = "RGNIX_XDP_ADMIN")]
         admin: SocketAddr,
+        /// Optional explicit HTTP/HTTPS origin (e.g. `https://127.0.0.1:9191`) overriding `--admin`.
+        #[arg(long, env = "RGNIX_XDP_ADMIN_URL")]
+        admin_url: Option<String>,
+        /// Optional Bearer token file for authenticated XDP management listeners.
+        #[arg(long, env = "RGNIX_XDP_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        /// Optional CA bundle file when querying an HTTPS XDP management listener.
+        #[arg(long, env = "RGNIX_XDP_ADMIN_CA_FILE")]
+        ca_file: Option<PathBuf>,
         #[arg(long, conflicts_with = "health")]
         ready: bool,
         #[arg(long)]
@@ -119,7 +128,7 @@ pub enum Command {
         pcap: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "clang")]
+        #[arg(long, default_value = "clang", env = "RGNIX_XDP_CLANG")]
         clang: PathBuf,
     },
     /// Remove only the persistent link and state owned by this interface.
@@ -128,7 +137,7 @@ pub enum Command {
         interface: String,
         #[arg(long, value_enum, default_value = "native")]
         mode: Mode,
-        #[arg(long)]
+        #[arg(long, env = "RGNIX_XDP_PIN_DIR")]
         pin_dir: Option<PathBuf>,
         #[arg(long, env = "RGNIX_XDP_LOCK_DIR")]
         lock_dir: Option<PathBuf>,
@@ -145,6 +154,13 @@ pub enum Command {
 }
 
 pub fn run(command: Command) -> Result<()> {
+    run_with_extensions(command, crate::ext::RuntimeExtensions::default())
+}
+
+pub fn run_with_extensions(
+    command: Command,
+    extensions: crate::ext::RuntimeExtensions,
+) -> Result<()> {
     match command {
         Command::Compile {
             source,
@@ -211,22 +227,25 @@ pub fn run(command: Command) -> Result<()> {
             clang,
             ban_socket,
             ban_socket_gid,
-        } => service::run(service::Options {
-            source,
-            interface,
-            mode,
-            admin,
-            config,
-            watch_interval,
-            pin_dir,
-            lock_dir,
-            persist,
-            history_dir,
-            otlp,
-            clang,
-            ban_socket,
-            ban_socket_gid,
-        }),
+        } => service::run_with_extensions(
+            service::Options {
+                source,
+                interface,
+                mode,
+                admin,
+                config,
+                watch_interval,
+                pin_dir,
+                lock_dir,
+                persist,
+                history_dir,
+                otlp,
+                clang,
+                ban_socket,
+                ban_socket_gid,
+            },
+            extensions,
+        ),
         #[cfg(target_os = "linux")]
         Command::Test {
             source,
@@ -250,15 +269,31 @@ pub fn run(command: Command) -> Result<()> {
             history_dir,
             revision,
             config,
-        } => history::rollback(&history_dir, &revision, &config),
+        } => history::rollback_with_extensions(
+            &history_dir,
+            &revision,
+            &config,
+            extensions.history_cipher.as_deref(),
+            extensions.audit_sink.as_deref(),
+        ),
         #[cfg(target_os = "linux")]
         Command::Doctor { interface } => diagnostics::doctor(&interface),
         #[cfg(target_os = "linux")]
         Command::Status {
             admin,
+            admin_url,
+            token_file,
+            ca_file,
             ready,
             health,
-        } => diagnostics::status(admin, ready, health),
+        } => diagnostics::status(
+            admin,
+            admin_url.as_deref(),
+            token_file.as_deref(),
+            ca_file.as_deref(),
+            ready,
+            health,
+        ),
         #[cfg(target_os = "linux")]
         Command::Replay {
             source,

@@ -59,23 +59,58 @@ pub(super) fn load(n: &Directive) -> Result<Backend> {
                     };
                 }
                 "rgnix_balance" => {
-                    options.balance = match node
-                        .args
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .as_slice()
-                    {
+                    let args: Vec<&str> = node.args.iter().map(String::as_str).collect();
+                    options.balance = match args.as_slice() {
                         ["round_robin"] => Balance::RoundRobin,
                         ["least_conn"] => Balance::LeastConnections,
                         ["hash", key] => Balance::Hash(Key::parse(key)?),
-                        ["sticky", cookie] => {
+                        ["sticky", cookie, rest @ ..] => {
                             http::header::HeaderName::from_bytes(cookie.as_bytes())?;
                             ensure!(cookie.len() <= 64, "affinity cookie name exceeds 64 bytes");
+                            if !rest.is_empty() {
+                                let mut opts = crate::backend::StickyCookieOptions::default();
+                                for kv in rest {
+                                    if let Some(v) = kv.strip_prefix("path=") {
+                                        opts.path = v.to_owned();
+                                    } else if let Some(v) = kv.strip_prefix("max_age=") {
+                                        opts.max_age_secs = if v.eq_ignore_ascii_case("session") {
+                                            None
+                                        } else {
+                                            Some(duration(v)?.as_secs())
+                                        };
+                                    } else if let Some(v) = kv.strip_prefix("samesite=") {
+                                        opts.same_site = match v.to_ascii_lowercase().as_str() {
+                                            "lax" => "Lax".into(),
+                                            "strict" => "Strict".into(),
+                                            "none" => "None".into(),
+                                            _ => bail!("samesite must be Lax, Strict, or None"),
+                                        };
+                                    } else if let Some(v) = kv.strip_prefix("domain=") {
+                                        opts.domain = (!v.is_empty()).then(|| v.to_owned());
+                                    } else if let Some(v) = kv.strip_prefix("httponly=") {
+                                        opts.http_only = match v {
+                                            "on" | "true" => true,
+                                            "off" | "false" => false,
+                                            _ => bail!("httponly must be on or off"),
+                                        };
+                                    } else if let Some(v) = kv.strip_prefix("secure=") {
+                                        opts.secure = match v {
+                                            "auto" => None,
+                                            "on" | "true" => Some(true),
+                                            "off" | "false" => Some(false),
+                                            _ => bail!("secure must be auto, on, or off"),
+                                        };
+                                    } else {
+                                        bail!("unknown sticky cookie option {kv}");
+                                    }
+                                }
+                                opts.validate()?;
+                                options.sticky_cookie = Some(opts);
+                            }
                             Balance::Sticky((*cookie).into())
                         }
                         _ => bail!(
-                            "rgnix_balance expects round_robin, least_conn, hash key or sticky cookie"
+                            "rgnix_balance expects round_robin, least_conn, hash key or sticky cookie [path=...] [max_age=...] [samesite=...] [domain=...] [httponly=...] [secure=...]"
                         ),
                     };
                 }
@@ -85,14 +120,15 @@ pub(super) fn load(n: &Directive) -> Result<Backend> {
                 }
                 "rgnix_health_check" => {
                     ensure!(
-                        (1..=4).contains(&node.args.len()),
-                        "health check expects path [interval=10s] [timeout=1s] [status=200]"
+                        (1..=8).contains(&node.args.len()),
+                        "health check expects path [interval=10s] [timeout=1s] [status=200] [rise=1] [fall=1] [method=GET] [tcp=off]"
                     );
                     let mut check = HealthCheck {
                         path: node.args[0].clone(),
                         interval: Duration::from_secs(10),
                         timeout: Duration::from_secs(1),
                         status: 200,
+                        ..Default::default()
                     };
                     for option in &node.args[1..] {
                         if let Some(v) = option.strip_prefix("interval=") {
@@ -101,6 +137,18 @@ pub(super) fn load(n: &Directive) -> Result<Backend> {
                             check.timeout = duration(v)?;
                         } else if let Some(v) = option.strip_prefix("status=") {
                             check.status = v.parse()?;
+                        } else if let Some(v) = option.strip_prefix("rise=") {
+                            check.rise = v.parse()?;
+                        } else if let Some(v) = option.strip_prefix("fall=") {
+                            check.fall = v.parse()?;
+                        } else if let Some(v) = option.strip_prefix("method=") {
+                            check.method = Some(v.to_ascii_uppercase());
+                        } else if let Some(v) = option.strip_prefix("tcp=") {
+                            check.tcp = match v {
+                                "on" | "true" => true,
+                                "off" | "false" => false,
+                                _ => bail!("tcp must be on or off"),
+                            };
                         } else {
                             bail!("unknown health option {option}");
                         }

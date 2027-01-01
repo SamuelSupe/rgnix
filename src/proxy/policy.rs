@@ -875,14 +875,15 @@ impl Proxy {
                 });
                 existing.unwrap_or_else(|| {
                     let value = format!("{:032x}", rand::random::<u128>());
-                    ctx.affinity_cookie = Some(format!(
-                        "{name}={value}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax{}",
-                        if ctx.scheme == "https" {
-                            "; Secure"
-                        } else {
-                            ""
-                        }
-                    ));
+                    let cookie_header = match &backend.options.sticky_cookie {
+                        Some(opts) => opts.format_set_cookie(name, &value, ctx.scheme == "https"),
+                        None => crate::backend::StickyCookieOptions::default().format_set_cookie(
+                            name,
+                            &value,
+                            ctx.scheme == "https",
+                        ),
+                    };
+                    ctx.affinity_cookie = Some(cookie_header);
                     value
                 })
             }

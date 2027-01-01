@@ -58,29 +58,41 @@ impl FloodConfig {
 }
 
 fn flood_tracker_capacity() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_XDP_TLS_FLOOD_CAPACITY",
-        FLOOD_TRACKER_CAPACITY,
-        64,
-        262_144,
-    )
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_XDP_TLS_FLOOD_CAPACITY",
+            FLOOD_TRACKER_CAPACITY,
+            64,
+            262_144,
+        )
+    })
 }
 
 fn ban_cooldown_secs() -> u64 {
-    crate::runtime::env_parse_clamped("RGNIX_XDP_BAN_COOLDOWN_SECS", 30u64, 1, 3600)
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECS.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_XDP_BAN_COOLDOWN_SECS", 30u64, 1, 3600)
+    })
 }
 
 fn ban_socket_timeout() -> Duration {
-    Duration::from_millis(crate::runtime::env_parse_clamped(
-        "RGNIX_XDP_BAN_SOCKET_TIMEOUT_MS",
-        500u64,
-        100,
-        30_000,
-    ))
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        Duration::from_millis(crate::runtime::env_parse_clamped(
+            "RGNIX_XDP_BAN_SOCKET_TIMEOUT_MS",
+            500u64,
+            100,
+            30_000,
+        ))
+    })
 }
 
 fn ban_queue_cap() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_XDP_BAN_QUEUE_CAP", 512usize, 32, 32_768)
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_XDP_BAN_QUEUE_CAP", 512usize, 32, 32_768)
+    })
 }
 
 #[derive(Clone, Debug, Default, clap::Args)]
@@ -134,15 +146,14 @@ struct FloodTracker {
 }
 
 fn mask_ipv6_prefix(v6: Ipv6Addr, prefix: u8) -> Ipv6Addr {
-    let prefix = prefix.min(128);
     if prefix == 0 {
         return Ipv6Addr::UNSPECIFIED;
     }
-    if prefix == 128 {
-        return v6;
+    if prefix < 48 {
+        let mask = u128::MAX << (128 - prefix);
+        return Ipv6Addr::from(u128::from(v6) & mask);
     }
-    let mask = u128::MAX << (128 - prefix);
-    Ipv6Addr::from(u128::from(v6) & mask)
+    Ipv6Addr::from(crate::defense::taint::mask_v6_prefix(v6, prefix))
 }
 
 fn flood_key(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {

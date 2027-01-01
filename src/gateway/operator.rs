@@ -32,7 +32,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{task::JoinSet, time::Instant};
 
@@ -143,9 +143,16 @@ macro_rules! j {
 }
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    crate::controls::now_unix_secs()
+}
+
+/// Optional post-render hook invoked by `rgnix operator` before applying generated
+/// Deployment, Service, PodDisruptionBudget, and HorizontalPodAutoscaler manifests.
+///
+/// Downstream distributions can inject sidecars, initContainers, mesh annotations,
+/// cloud-specific Service fields, or custom labels without forking `operator.rs`.
+pub trait ManifestMutator: Send + Sync {
+    fn mutate(&self, gateway: &Dyn, resources: &mut DesiredGatewayResources) -> Result<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +174,12 @@ pub struct OperatorOptions {
     pub identity: Option<String>,
     pub isolate_data_plane_namespace: bool,
     pub secret_label_selector: Option<String>,
+    /// Optional explicit Secret names forwarded to provisioned data-plane Pods as
+    /// `--allowed-secret-name=<NAME>` so `rbac.allowedSecretNames` Roles work without
+    /// collection Secret `LIST`/`WATCH`.
+    pub allowed_secret_names: Vec<String>,
+    /// Optional binary name executed in `preStop` `drain-wait` hooks (defaults to `"rgnix"`).
+    pub data_plane_binary_name: Option<String>,
     /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
     pub controller_name: Option<String>,
     /// Optional Server-Side Apply fieldManager & `managed-by` label override (defaults to `rgnix-operator`).
@@ -194,6 +207,8 @@ impl Default for OperatorOptions {
             identity: None,
             isolate_data_plane_namespace: false,
             secret_label_selector: None,
+            allowed_secret_names: vec![],
+            data_plane_binary_name: None,
             controller_name: None,
             field_manager: None,
         }
@@ -213,6 +228,14 @@ impl OperatorOptions {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(FM)
+    }
+
+    pub fn effective_data_plane_binary_name(&self) -> &str {
+        self.data_plane_binary_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rgnix")
     }
 
     pub fn resolved_admin_listen(&self) -> std::net::SocketAddr {
@@ -654,6 +677,10 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         args.push("--secret-label-selector".into());
         args.push(sel.into());
     }
+    for secret_name in &o.allowed_secret_names {
+        args.push(format!("--allowed-secret-name={secret_name}").into());
+    }
+    args.push("--no-gateway-class-status".into());
     if let Some(rt) = rt_cfg {
         if let Some(t) = rt.threads {
             args.push(format!("--threads={t}").into());
@@ -753,9 +780,10 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     if let Some(sh) = shutdown_cfg {
         let drain_file = sh.effective_drain_file();
         let drain_dir = sh.drain_mount_dir();
+        let bin = o.effective_data_plane_binary_name();
         cont.insert(
             "lifecycle".into(),
-            j!({"preStop": {"exec": {"command": ["rgnix", "drain-wait", "--file", drain_file, "--sleep", (sh.pre_stop_seconds.to_string())]}}} ),
+            j!({"preStop": {"exec": {"command": [bin, "drain-wait", "--file", drain_file, "--sleep", (sh.pre_stop_seconds.to_string())]}}} ),
         );
         if !volume_mounts
             .iter()
@@ -830,7 +858,7 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         let replicas = cfg
             .and_then(|c| c.replicas)
             .unwrap_or(o.replicas)
-            .clamp(1, 1000);
+            .clamp(0, 1000);
         dep_spec.insert("replicas".into(), Value::from(replicas));
     }
     if let Some(mrs) = cfg.and_then(|c| c.min_ready_seconds) {
@@ -870,6 +898,18 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         {
             svc_spec.insert("externalTrafficPolicy".into(), Value::from(etp.as_str()));
         }
+        if let Some(itp) = &sc.internal_traffic_policy {
+            svc_spec.insert("internalTrafficPolicy".into(), Value::from(itp.as_str()));
+        }
+        if let Some(sa) = &sc.session_affinity {
+            svc_spec.insert("sessionAffinity".into(), Value::from(sa.as_str()));
+        }
+        if let Some(hcnp) = sc.health_check_node_port
+            && svc_type == "LoadBalancer"
+            && sc.external_traffic_policy.as_deref() == Some("Local")
+        {
+            svc_spec.insert("healthCheckNodePort".into(), Value::from(hcnp));
+        }
         if svc_type == "LoadBalancer" {
             if let Some(lbc) = &sc.load_balancer_class {
                 svc_spec.insert("loadBalancerClass".into(), Value::from(lbc.as_str()));
@@ -877,6 +917,28 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
             if let Some(alnp) = sc.allocate_load_balancer_node_ports {
                 svc_spec.insert("allocateLoadBalancerNodePorts".into(), Value::from(alnp));
             }
+            if !sc.load_balancer_source_ranges.is_empty() {
+                svc_spec.insert(
+                    "loadBalancerSourceRanges".into(),
+                    Value::Array(
+                        sc.load_balancer_source_ranges
+                            .iter()
+                            .map(|s| Value::from(s.as_str()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        if !sc.external_ips.is_empty() {
+            svc_spec.insert(
+                "externalIPs".into(),
+                Value::Array(
+                    sc.external_ips
+                        .iter()
+                        .map(|s| Value::from(s.as_str()))
+                        .collect(),
+                ),
+            );
         }
         if let Some(ipf) = &sc.ip_family_policy {
             svc_spec.insert("ipFamilyPolicy".into(), Value::from(ipf.as_str()));
@@ -891,6 +953,30 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
                         .collect(),
                 ),
             );
+        }
+    }
+    // Propagate requested static Gateway.spec.addresses (IPAddress) onto Service.spec.
+    let requested_ips: Vec<&str> = g.data["spec"]["addresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| {
+            a.get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t == "IPAddress")
+        })
+        .filter_map(|a| a.get("value").and_then(Value::as_str))
+        .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+        .collect();
+    if !requested_ips.is_empty() {
+        if svc_type == "LoadBalancer" && requested_ips.len() == 1 {
+            svc_spec
+                .entry("loadBalancerIP")
+                .or_insert_with(|| Value::from(requested_ips[0]));
+        } else {
+            svc_spec.entry("externalIPs").or_insert_with(|| {
+                Value::Array(requested_ips.into_iter().map(Value::from).collect())
+            });
         }
     }
     let service = j!({
@@ -1002,9 +1088,30 @@ pub(crate) fn gateway_status_addresses(svc: &Service) -> Vec<Value> {
         Some(j!({"type": t, "value": v}))
     };
     let mut a: Vec<_> = ing.iter().filter_map(f).collect();
-    let ip = svc.spec.as_ref().and_then(|s| s.cluster_ip.as_deref());
-    let ok = |c: &&str| a.is_empty() && !c.is_empty() && *c != "None";
-    a.extend(ip.filter(ok).map(|v| j!({"type": "IPAddress", "value": v})));
+    if a.is_empty()
+        && let Some(spec) = svc.spec.as_ref()
+    {
+        if let Some(ext) = spec.external_ips.as_deref() {
+            for ip in ext.iter().filter(|c| !c.is_empty() && *c != "None") {
+                a.push(j!({"type": "IPAddress", "value": (ip.as_str())}));
+            }
+        }
+        if a.is_empty() {
+            if let Some(cips) = spec.cluster_ips.as_deref() {
+                for ip in cips.iter().filter(|c| !c.is_empty() && *c != "None") {
+                    a.push(j!({"type": "IPAddress", "value": (ip.as_str())}));
+                }
+            }
+            if a.is_empty()
+                && let Some(ip) = spec
+                    .cluster_ip
+                    .as_deref()
+                    .filter(|c| !c.is_empty() && *c != "None")
+            {
+                a.push(j!({"type": "IPAddress", "value": ip}));
+            }
+        }
+    }
     a
 }
 
@@ -1050,7 +1157,19 @@ pub(crate) fn gateway_class_status_patch_with_message(
     Some(j!({"status": {"conditions": (Value::Array(out))}}))
 }
 
-type GpcMap = BTreeMap<GwKey, std::result::Result<ProxyConfigSpec, String>>;
+struct GpcEntry {
+    for_class: std::result::Result<ProxyConfigSpec, String>,
+    for_gateway: std::result::Result<ProxyConfigSpec, String>,
+}
+
+type GpcMap = BTreeMap<GwKey, GpcEntry>;
+
+fn parse_gpc_entry(obj: &Dyn) -> GpcEntry {
+    GpcEntry {
+        for_class: ProxyConfigSpec::from_dynamic_for_class(obj).map_err(|e| format!("{e:#}")),
+        for_gateway: ProxyConfigSpec::from_dynamic(obj).map_err(|e| format!("{e:#}")),
+    }
+}
 
 fn resolve_gateway_class_config(
     gc: &Dyn,
@@ -1061,8 +1180,13 @@ fn resolve_gateway_class_config(
     };
     let key = (pref.namespace.clone(), pref.name.clone());
     match gpc_map.get(&key) {
-        Some(Ok(spec)) => Ok(Some(spec.clone())),
-        Some(Err(e)) => Err(format!(
+        Some(GpcEntry {
+            for_class: Ok(spec),
+            ..
+        }) => Ok(Some(spec.clone())),
+        Some(GpcEntry {
+            for_class: Err(e), ..
+        }) => Err(format!(
             "invalid GatewayProxyConfig {}/{}: {e}",
             pref.namespace, pref.name
         )),
@@ -1084,8 +1208,14 @@ fn resolve_effective_gateway_config(
     };
     let key = (pref.namespace.clone(), pref.name.clone());
     let gw_cfg = match gpc_map.get(&key) {
-        Some(Ok(spec)) => spec,
-        Some(Err(e)) => anyhow::bail!(
+        Some(GpcEntry {
+            for_gateway: Ok(spec),
+            ..
+        }) => spec,
+        Some(GpcEntry {
+            for_gateway: Err(e),
+            ..
+        }) => anyhow::bail!(
             "invalid GatewayProxyConfig {}/{}: {e}",
             pref.namespace,
             pref.name
@@ -1101,7 +1231,6 @@ fn resolve_effective_gateway_config(
         Some(base) => base.merge(gw_cfg),
         None => gw_cfg.clone(),
     };
-    merged.validate()?;
     Ok(Some(merged))
 }
 
@@ -1449,16 +1578,25 @@ struct KubeOperatorBackend {
     client: Client,
     gc_api: Api<Dyn>,
     spp: PatchParams,
+    mutator: Option<Arc<dyn ManifestMutator>>,
+    audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
 }
 
 impl KubeOperatorBackend {
-    fn new(client: Client, field_manager: &str) -> Self {
+    fn new(
+        client: Client,
+        field_manager: &str,
+        mutator: Option<Arc<dyn ManifestMutator>>,
+        audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
+    ) -> Self {
         let gcr = super::controller::resource("GatewayClass");
         let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
         Self {
             client,
             gc_api,
             spp: PatchParams::apply(field_manager),
+            mutator,
+            audit_sink,
         }
     }
 }
@@ -1490,7 +1628,33 @@ impl OperatorBackend for KubeOperatorBackend {
         opts: &Opts,
         cfg: Option<&ProxyConfigSpec>,
     ) -> Result<()> {
-        reconcile_one(&self.client, gw, opts, cfg, &self.spp).await
+        let target = format!("{}/{}", nsf(gw), gw.name_any());
+        let res = reconcile_one(
+            &self.client,
+            gw,
+            opts,
+            cfg,
+            &self.spp,
+            self.mutator.as_deref(),
+        )
+        .await;
+        if let Some(sink) = &self.audit_sink {
+            let op = format!("operator/reconcile:{target}");
+            let (status, detail) = match &res {
+                Ok(()) => ("committed", None),
+                Err(e) => ("rejected", Some(format!("{e:#}"))),
+            };
+            let rec = crate::audit::AuditRecord::new(
+                opts.effective_field_manager(),
+                &op,
+                gw.metadata.generation.unwrap_or(0).max(0) as u64,
+                status,
+                false,
+            )
+            .with_detail(detail.as_deref());
+            let _ = sink.record_event(&rec);
+        }
+        res
     }
 }
 
@@ -1500,11 +1664,15 @@ async fn reconcile_one(
     o: &Opts,
     cfg: Option<&ProxyConfigSpec>,
     spp: &PatchParams,
+    mutator: Option<&dyn ManifestMutator>,
 ) -> Result<()> {
     let (ns, name) = (nsf(gw), gw.name_any());
     let fm = o.effective_field_manager();
     let res = managed_resource_name(&name);
-    let desired = desired_bundle(gw, o, cfg);
+    let mut desired = desired_bundle(gw, o, cfg);
+    if let Some(m) = mutator {
+        m.mutate(gw, &mut desired)?;
+    }
     let pp = PatchParams::apply(fm).force();
     let da = Api::<Deployment>::namespaced(c.clone(), ns);
     da.patch(&res, &pp, &Patch::Apply(&desired.deployment))
@@ -1557,70 +1725,181 @@ async fn reconcile_one(
     Ok(())
 }
 
+fn parse_operator_http_headers(raw: &str) -> http::HeaderMap {
+    let mut map = http::HeaderMap::new();
+    for line in raw.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once(':')
+            && let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::from_bytes(k.trim().as_bytes()),
+                http::header::HeaderValue::from_str(v.trim()),
+            )
+        {
+            map.append(name, val);
+        }
+    }
+    map
+}
+
+async fn handle_operator_health_conn<S>(
+    mut s: S,
+    health: Arc<OperatorHealth>,
+    auth_verifier: Option<&dyn crate::diagnostics::auth::AuthVerifier>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = [0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    let line = head.lines().next().unwrap_or("");
+    let raw_target = line.split_whitespace().nth(1).unwrap_or("");
+    let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
+    let (status, content_type, body): (&str, &str, Vec<u8>) =
+        if !matches!(path, "/healthz" | "/readyz")
+            && let Some(verifier) = auth_verifier
+        {
+            let headers = parse_operator_http_headers(head);
+            match verifier.verify(&headers) {
+                crate::diagnostics::auth::AuthDecision::Authenticated(_) => match path {
+                    "/status" => {
+                        let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
+                        ("200 OK", "application/json", body)
+                    }
+                    "/metrics" => (
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        health.metrics_text().into_bytes(),
+                    ),
+                    _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+                },
+                crate::diagnostics::auth::AuthDecision::Deny { .. }
+                | crate::diagnostics::auth::AuthDecision::Abstain => (
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    b"authentication required\n".to_vec(),
+                ),
+            }
+        } else {
+            match path {
+                "/healthz" => {
+                    if health.is_live() {
+                        ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+                    } else {
+                        (
+                            "503 Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            b"stalled\n".to_vec(),
+                        )
+                    }
+                }
+                "/readyz" => {
+                    if health.is_ready() {
+                        ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+                    } else {
+                        (
+                            "503 Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            b"not ready\n".to_vec(),
+                        )
+                    }
+                }
+                "/status" => {
+                    let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
+                    ("200 OK", "application/json", body)
+                }
+                "/metrics" => (
+                    "200 OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    health.metrics_text().into_bytes(),
+                ),
+                _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+            }
+        };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        s.write_all(header.as_bytes()).await?;
+        if !body.is_empty() {
+            s.write_all(&body).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn serve_health_on(
     lis: tokio::net::TcpListener,
     health: Arc<OperatorHealth>,
+    shutdown: ShutdownWatch,
+) {
+    serve_health_on_with_extensions(lis, health, None, None, shutdown).await;
+}
+
+async fn serve_health_on_with_extensions(
+    lis: tokio::net::TcpListener,
+    health: Arc<OperatorHealth>,
+    auth_verifier: Option<Arc<dyn crate::diagnostics::auth::AuthVerifier>>,
+    tls_source: Option<Arc<dyn crate::admission::tls::CertificateSource>>,
     mut shutdown: ShutdownWatch,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let tls_acceptor = match tls_source {
+        Some(src) => {
+            let reg = prometheus::Registry::new();
+            match crate::runtime::http::ControlTlsAcceptor::from_source(src, &reg, "operator_admin")
+            {
+                Ok(acceptor) => {
+                    let reloader = acceptor.reloader();
+                    let shut = shutdown.clone();
+                    tokio::spawn(async move {
+                        use crate::runtime::BackgroundService;
+                        reloader.start(shut).await;
+                    });
+                    Some(Arc::new(acceptor))
+                }
+                Err(e) => {
+                    log::error!("operator admin TLS initialization failed: {e:#}");
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
-            res = lis.accept() => if let Ok((mut s, _)) = res {
+            res = lis.accept() => if let Ok((s, _)) = res {
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
                     drop(s);
                     continue;
                 };
                 let health = health.clone();
+                let auth_verifier = auth_verifier.clone();
+                let tls_acceptor = tls_acceptor.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut buf = [0u8; 512];
-                    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or(0);
-                    let line = std::str::from_utf8(&buf[..n]).unwrap_or("").lines().next().unwrap_or("");
-                    let path = line.split_whitespace().nth(1).unwrap_or("");
-                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
-                        "/healthz" => {
-                            if health.is_live() {
-                                ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
-                            } else {
-                                ("503 Service Unavailable", "text/plain; charset=utf-8", b"stalled\n".to_vec())
-                            }
-                        }
-                        "/readyz" => {
-                            if health.is_ready() {
-                                ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
-                            } else {
-                                ("503 Service Unavailable", "text/plain; charset=utf-8", b"not ready\n".to_vec())
-                            }
-                        }
-                        "/status" => {
-                            let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
-                            ("200 OK", "application/json", body)
-                        }
-                        "/metrics" => (
-                            "200 OK",
-                            "text/plain; version=0.0.4; charset=utf-8",
-                            health.metrics_text().into_bytes(),
-                        ),
-                        _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
-                    };
-                    let header = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                        s.write_all(header.as_bytes()).await?;
-                        if !body.is_empty() {
-                            s.write_all(&body).await?;
-                        }
-                        Ok::<_, std::io::Error>(())
-                    })
-                    .await;
+                    if let Some(acceptor) = tls_acceptor {
+                        let Ok(tls_stream) = acceptor
+                            .accept(s, crate::proxy::hyper::tls_handshake_timeout())
+                            .await
+                        else {
+                            return;
+                        };
+                        handle_operator_health_conn(tls_stream, health, auth_verifier.as_deref()).await;
+                    } else {
+                        handle_operator_health_conn(s, health, auth_verifier.as_deref()).await;
+                    }
                 });
             }
         }
@@ -1630,13 +1909,15 @@ async fn serve_health_on(
 async fn serve_health(
     addr: std::net::SocketAddr,
     health: Arc<OperatorHealth>,
+    auth_verifier: Option<Arc<dyn crate::diagnostics::auth::AuthVerifier>>,
+    tls_source: Option<Arc<dyn crate::admission::tls::CertificateSource>>,
     shutdown: ShutdownWatch,
 ) {
     let Ok(lis) = tokio::net::TcpListener::bind(addr).await else {
         log::warn!("operator health listener failed to bind {addr}");
         return;
     };
-    serve_health_on(lis, health, shutdown).await;
+    serve_health_on_with_extensions(lis, health, auth_verifier, tls_source, shutdown).await;
 }
 
 #[derive(Clone, Copy)]
@@ -1650,16 +1931,18 @@ struct CoordinatorTiming {
 
 impl Default for CoordinatorTiming {
     fn default() -> Self {
-        let base_ms = std::env::var("RGNIX_OPERATOR_BACKOFF_BASE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v.clamp(100, 30_000))
-            .unwrap_or(1000);
-        let max_ms = std::env::var("RGNIX_OPERATOR_BACKOFF_MAX_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v.clamp(base_ms, 600_000))
-            .unwrap_or(30_000);
+        let base_ms = crate::runtime::env_parse_clamped(
+            "RGNIX_OPERATOR_BACKOFF_BASE_MS",
+            1000u64,
+            100,
+            30_000,
+        );
+        let max_ms = crate::runtime::env_parse_clamped(
+            "RGNIX_OPERATOR_BACKOFF_MAX_MS",
+            30_000u64,
+            base_ms,
+            600_000,
+        );
         Self {
             lease_renew: operator_lease_renew(),
             resync: operator_resync_interval(),
@@ -1945,14 +2228,12 @@ async fn run_coordinator(
                         Event::InitApply(obj) => {
                             let k = (nsf(&obj).into(), obj.name_any());
                             gpc_ik.entry(scope).or_default().insert(k.clone());
-                            let parsed = ProxyConfigSpec::from_dynamic(&obj).map_err(|e| format!("{e:#}"));
-                            gpc_map.insert(k, parsed);
+                            gpc_map.insert(k, parse_gpc_entry(&obj));
                             dirty = true;
                         }
                         Event::Apply(obj) => {
                             let k = (nsf(&obj).into(), obj.name_any());
-                            let parsed = ProxyConfigSpec::from_dynamic(&obj).map_err(|e| format!("{e:#}"));
-                            gpc_map.insert(k, parsed);
+                            gpc_map.insert(k, parse_gpc_entry(&obj));
                             dirty = true;
                         }
                     }
@@ -2098,22 +2379,43 @@ async fn build_gpc_stream(client: &Client, opts: &Opts, mut shutdown: ShutdownWa
     let lease_ns = opts.resolved_lease_namespace();
     let probe_api: Api<Dyn> = Api::namespaced_with(client.clone(), &lease_ns, &gpcr);
     let probe_timeout = operator_lease_timeout();
-    let available = matches!(
-        tokio::time::timeout(
-            probe_timeout,
-            probe_api.list(&ListParams::default().limit(1))
-        )
-        .await,
-        Ok(Ok(_))
-    );
-    if available {
+    let probe_res = tokio::time::timeout(
+        probe_timeout,
+        probe_api.list(&ListParams::default().limit(1)),
+    )
+    .await;
+    if matches!(probe_res, Ok(Ok(_))) {
         return build_gpc_watcher_stream(client, opts, lease_ns);
     }
     let reprobe = operator_crd_reprobe_interval();
-    log::info!(
-        "GatewayProxyConfig CRD not installed or unavailable; continuing with operator defaults and re-probing every {}s",
-        reprobe.as_secs()
-    );
+    match &probe_res {
+        Ok(Err(kube::Error::Api(err))) if err.code == 403 => {
+            log::error!(
+                "RBAC 403 Forbidden listing GatewayProxyConfig in namespace {lease_ns}: {} (re-probing every {}s)",
+                err.message,
+                reprobe.as_secs()
+            );
+        }
+        Ok(Err(kube::Error::Api(err))) if err.code == 404 => {
+            log::info!(
+                "GatewayProxyConfig CRD not installed (404); continuing with operator defaults and re-probing every {}s",
+                reprobe.as_secs()
+            );
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "GatewayProxyConfig initial probe error ({err:#}); re-probing every {}s",
+                reprobe.as_secs()
+            );
+        }
+        Err(_) => {
+            log::warn!(
+                "GatewayProxyConfig initial probe timed out; re-probing every {}s",
+                reprobe.as_secs()
+            );
+        }
+        Ok(Ok(_)) => unreachable!(),
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<GwEvent>(256);
     let client = client.clone();
     let opts = opts.clone();
@@ -2162,6 +2464,14 @@ async fn build_gpc_stream(client: &Client, opts: &Opts, mut shutdown: ShutdownWa
 }
 
 pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
+    run_with_extensions(opts, crate::ext::RuntimeExtensions::default(), shutdown).await
+}
+
+pub async fn run_with_extensions(
+    opts: Opts,
+    extensions: crate::ext::RuntimeExtensions,
+    shutdown: ShutdownWatch,
+) -> Result<()> {
     opts.validate()?;
     crate::tls_policy::init_crypto_provider();
     let client = Client::try_default().await.context("init k8s client")?;
@@ -2170,8 +2480,24 @@ pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
     let health_task = tokio::spawn(serve_health(
         opts.resolved_admin_listen(),
         health.clone(),
+        extensions.auth_verifier.clone(),
+        extensions.admin_tls_source.clone(),
         shutdown.clone(),
     ));
+    let bg_handles: Vec<_> = extensions
+        .background_services
+        .into_iter()
+        .map(|(_name, svc)| {
+            let shut = shutdown.clone();
+            tokio::spawn(async move {
+                svc.start_with_context(crate::runtime::BackgroundContext {
+                    shutdown: shut,
+                    shared: None,
+                })
+                .await;
+            })
+        })
+        .collect();
     let gcr = super::controller::resource("GatewayClass");
     let gwr = super::controller::resource("Gateway");
     let gc_api = Api::<Dyn>::all_with(client.clone(), &gcr);
@@ -2208,6 +2534,8 @@ pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
     let backend: Arc<dyn OperatorBackend> = Arc::new(KubeOperatorBackend::new(
         client,
         opts.effective_field_manager(),
+        extensions.operator_mutator.clone(),
+        extensions.audit_sink.clone(),
     ));
     run_coordinator(
         opts,
@@ -2221,6 +2549,9 @@ pub async fn run(opts: Opts, shutdown: ShutdownWatch) -> Result<()> {
     )
     .await;
     let _ = health_task.await;
+    for handle in bg_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
     Ok(())
 }
 
@@ -3382,7 +3713,13 @@ mod tests {
             },
         ] {
             priv_ov.validate().unwrap();
-            let gpc_map = BTreeMap::from([(("team-a".into(), "gw-override".into()), Ok(priv_ov))]);
+            let gpc_map = BTreeMap::from([(
+                ("team-a".into(), "gw-override".into()),
+                GpcEntry {
+                    for_class: Ok(priv_ov.clone()),
+                    for_gateway: Ok(priv_ov),
+                },
+            )]);
             assert!(
                 resolve_effective_gateway_config(&gw, None, &gpc_map).is_err(),
                 "per-Gateway parametersRef must reject privileged override"
@@ -3469,5 +3806,79 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn operator_propagates_named_secrets_binary_name_gateway_addresses_and_class_secret_volumes() {
+        let opts = OperatorOptions {
+            allowed_secret_names: vec!["tls-edge".into(), "jwt-jwks".into()],
+            data_plane_binary_name: Some("acme-gw".into()),
+            ..Default::default()
+        };
+        opts.validate().unwrap();
+        let gw: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "edge", "namespace": "edge", "uid": "uid-addr" },
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "addresses": [{ "type": "IPAddress", "value": "203.0.113.10" }],
+                "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }]
+            }
+        }))
+        .unwrap();
+        let cfg = ProxyConfigSpec {
+            shutdown: Some(ShutdownSpec {
+                enabled: true,
+                ..Default::default()
+            }),
+            service: Some(crate::gateway::proxy_config::ServiceConfigSpec {
+                internal_traffic_policy: Some("Local".into()),
+                session_affinity: Some("ClientIP".into()),
+                load_balancer_source_ranges: vec!["198.51.100.0/24".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let bundle = desired_bundle(&gw, &opts, Some(&cfg));
+        let args: Vec<&str> =
+            bundle.deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+        assert!(args.contains(&"--no-gateway-class-status"));
+        assert!(args.contains(&"--allowed-secret-name=tls-edge"));
+        assert!(args.contains(&"--allowed-secret-name=jwt-jwks"));
+        assert_eq!(
+            bundle.deployment["spec"]["template"]["spec"]["containers"][0]["lifecycle"]["preStop"]
+                ["exec"]["command"][0],
+            "acme-gw"
+        );
+        assert_eq!(bundle.service["spec"]["loadBalancerIP"], "203.0.113.10");
+        assert_eq!(bundle.service["spec"]["internalTrafficPolicy"], "Local");
+        assert_eq!(bundle.service["spec"]["sessionAffinity"], "ClientIP");
+        assert_eq!(
+            bundle.service["spec"]["loadBalancerSourceRanges"][0],
+            "198.51.100.0/24"
+        );
+
+        // Admin-owned GatewayClass parametersRef allows Secret volumes & SSL_CERT_FILE,
+        // while tenant per-Gateway parametersRef continues to reject both.
+        let class_gpc_dyn: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "GatewayProxyConfig",
+            "metadata": { "name": "corp-defaults", "namespace": "rgnix-system" },
+            "spec": {
+                "env": [{ "name": "SSL_CERT_FILE", "value": "/etc/ssl/corp/ca.pem" }],
+                "volumes": [{ "name": "corp-ca", "secret": { "secretName": "corp-ca-secret" } }],
+                "volumeMounts": [{ "name": "corp-ca", "mountPath": "/etc/ssl/corp", "readOnly": true }]
+            }
+        }))
+        .unwrap();
+        assert!(ProxyConfigSpec::from_dynamic_for_class(&class_gpc_dyn).is_ok());
+        assert!(ProxyConfigSpec::from_dynamic(&class_gpc_dyn).is_err());
     }
 }

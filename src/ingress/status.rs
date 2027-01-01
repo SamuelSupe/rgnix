@@ -126,7 +126,7 @@ impl Reporter {
                     reason: Some(d.reason.into()),
                     type_: Some("Warning".into()),
                     source: Some(EventSource {
-                        component: Some("rgnix".into()),
+                        component: Some(self.options.effective_controller_name().to_owned()),
                         host: Some(self.options.identity.clone()),
                     }),
                     first_timestamp: Some(now.clone()),
@@ -134,8 +134,12 @@ impl Reporter {
                     count: Some(1),
                     ..Default::default()
                 };
+                let post_params = PostParams {
+                    field_manager: Some(self.options.effective_field_manager().to_owned()),
+                    ..Default::default()
+                };
                 match Api::<Event>::namespaced(self.client.clone(), namespace)
-                    .create(&PostParams::default(), &event)
+                    .create(&post_params, &event)
                     .await
                 {
                     Ok(_) => {
@@ -151,7 +155,7 @@ impl Reporter {
         }
     }
     pub(super) async fn leader(&self, timeout: Duration) -> Result<bool> {
-        let name = format!("{}-leader", self.options.class);
+        let name = ingress_lease_name(&self.options.class);
         super::k8s::claim_lease(
             &self.client,
             &self.options.publish_namespace,
@@ -173,10 +177,12 @@ impl Reporter {
             tokio::time::timeout(timeout, services.get(&self.options.publish_service)).await??;
         // Service may supply ipMode, which the API server drops from Ingress
         // status. Compare and publish the same Ingress representation.
-        let desired: Vec<_> = service
+        let mut desired: Vec<_> = service
             .status
-            .and_then(|s| s.load_balancer)
-            .and_then(|lb| lb.ingress)
+            .as_ref()
+            .and_then(|s| s.load_balancer.as_ref())
+            .and_then(|lb| lb.ingress.as_ref())
+            .cloned()
             .unwrap_or_default()
             .into_iter()
             .map(|address| IngressLoadBalancerIngress {
@@ -194,6 +200,42 @@ impl Reporter {
                 }),
             })
             .collect();
+        if desired.is_empty()
+            && let Some(spec) = service.spec.as_ref()
+        {
+            if let Some(ext) = spec.external_ips.as_deref() {
+                for ip in ext.iter().filter(|c| !c.is_empty() && *c != "None") {
+                    desired.push(IngressLoadBalancerIngress {
+                        ip: Some(ip.clone()),
+                        hostname: None,
+                        ports: None,
+                    });
+                }
+            }
+            if desired.is_empty() {
+                if let Some(cips) = spec.cluster_ips.as_deref() {
+                    for ip in cips.iter().filter(|c| !c.is_empty() && *c != "None") {
+                        desired.push(IngressLoadBalancerIngress {
+                            ip: Some(ip.clone()),
+                            hostname: None,
+                            ports: None,
+                        });
+                    }
+                }
+                if desired.is_empty()
+                    && let Some(ip) = spec
+                        .cluster_ip
+                        .as_deref()
+                        .filter(|c| !c.is_empty() && *c != "None")
+                {
+                    desired.push(IngressLoadBalancerIngress {
+                        ip: Some(ip.to_owned()),
+                        hostname: None,
+                        ports: None,
+                    });
+                }
+            }
+        }
         let updates: Vec<_> = ingresses
             .iter()
             .map(|ingress| {
@@ -265,12 +307,12 @@ impl Reporter {
             "metadata": {"resourceVersion": current.resource_version()},
             "status": {"loadBalancer": {"ingress": (!desired.is_empty()).then_some(desired)}}
         });
+        let pp = PatchParams {
+            field_manager: Some(self.options.effective_field_manager().to_owned()),
+            ..Default::default()
+        };
         match api
-            .patch_status(
-                &ingress.name_any(),
-                &PatchParams::default(),
-                &Patch::Merge(&patch),
-            )
+            .patch_status(&ingress.name_any(), &pp, &Patch::Merge(&patch))
             .await
         {
             Ok(_) => Ok(()),
@@ -278,4 +320,30 @@ impl Reporter {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+fn ingress_lease_name(class: &str) -> String {
+    let raw = format!("{class}-leader");
+    if raw.len() <= 63 {
+        return raw;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(class.as_bytes());
+    let suffix = format!(
+        "-{:02x}{:02x}{:02x}{:02x}-leader",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    let prefix_len = 63usize.saturating_sub(suffix.len());
+    let prefix = class
+        .chars()
+        .take(prefix_len)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned();
+    let prefix = if prefix.is_empty() {
+        "rgnix".to_owned()
+    } else {
+        prefix
+    };
+    format!("{prefix}{suffix}")
 }

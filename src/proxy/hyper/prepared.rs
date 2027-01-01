@@ -350,7 +350,17 @@ impl Prepared {
                             if transport.protocol == crate::upstream::Protocol::Http1 {
                                 workers
                             } else {
-                                1
+                                static H2_WORKERS: std::sync::OnceLock<usize> =
+                                    std::sync::OnceLock::new();
+                                let configured = *H2_WORKERS.get_or_init(|| {
+                                    crate::runtime::env_parse_clamped(
+                                        "RGNIX_UPSTREAM_H2_CLIENT_WORKERS",
+                                        1usize,
+                                        1,
+                                        64,
+                                    )
+                                });
+                                configured.min(workers.max(1))
                             };
                         let per_worker_pool = if pool_size == 0 {
                             0

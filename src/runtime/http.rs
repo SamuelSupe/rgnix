@@ -414,6 +414,54 @@ impl Drop for PerIpPermit {
     }
 }
 
+pub(crate) struct ControlTlsAcceptor {
+    context: openssl::ssl::SslContext,
+    certificate: crate::admission::tls::ReloadingCertificate,
+}
+
+impl ControlTlsAcceptor {
+    pub(crate) fn from_source(
+        source: Arc<dyn crate::admission::tls::CertificateSource>,
+        registry: &prometheus::Registry,
+        kind: &'static str,
+    ) -> Result<Self> {
+        let certificate =
+            crate::admission::tls::ReloadingCertificate::from_source(source, registry, kind)?;
+        let mut builder =
+            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
+        builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
+        crate::tls_policy::TlsPolicy::default().apply_openssl(
+            &mut builder,
+            false,
+            crate::tls_policy::CryptoCapabilities::detect(),
+        )?;
+        builder.set_alpn_select_callback(move |_, offered| {
+            openssl::ssl::select_next_proto(b"\x08http/1.1", offered)
+                .ok_or(openssl::ssl::AlpnError::NOACK)
+        });
+        builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
+        builder.set_num_tickets(0)?;
+        builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
+        Ok(Self {
+            context: builder.build().into_context(),
+            certificate,
+        })
+    }
+
+    pub(crate) fn reloader(&self) -> crate::admission::tls::ReloadingCertificate {
+        self.certificate.clone()
+    }
+
+    pub(crate) async fn accept(
+        &self,
+        stream: tokio::net::TcpStream,
+        timeout: Duration,
+    ) -> Result<crate::proxy::hyper::tls::Stream> {
+        let ssl = accept_control_tls(&self.context, &self.certificate, stream, timeout).await?;
+        Ok(crate::proxy::hyper::tls::Stream::Tls(Box::new(ssl)))
+    }
+}
+
 async fn accept_control_tls(
     context: &openssl::ssl::SslContext,
     certificate: &crate::admission::tls::ReloadingCertificate,
@@ -513,7 +561,7 @@ impl BackgroundService for Listener {
                                     &context,
                                     &certificate,
                                     stream,
-                                    Duration::from_secs(5),
+                                    crate::proxy::hyper::tls_handshake_timeout(),
                                 )
                                 .await?;
                                 let alpn = if stream.ssl().selected_alpn_protocol() == Some(b"h2") {

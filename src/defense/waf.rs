@@ -27,11 +27,17 @@ pub(crate) fn max_extracted_fields() -> usize {
 }
 
 pub(crate) fn max_custom_rules() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_CUSTOM_RULES", MAX_CUSTOM_RULES, 1, 2048)
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_CUSTOM_RULES", MAX_CUSTOM_RULES, 1, 2048)
+    })
 }
 
 pub(crate) fn max_exclusions() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_EXCLUSIONS", MAX_EXCLUSIONS, 1, 2048)
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_WAF_MAX_EXCLUSIONS", MAX_EXCLUSIONS, 1, 2048)
+    })
 }
 pub const ALL_RULESETS: &[&str] = &[
     "sqli",

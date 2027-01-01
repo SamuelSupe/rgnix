@@ -33,6 +33,12 @@ pub struct External {
 
     pub timeout: Duration,
     pub response_headers: Vec<String>,
+    /// HTTP method used to invoke the external auth service (`GET`, `POST`, or `HEAD`; default `GET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Additional client request headers forwarded to the external auth service (beyond `Authorization`/`Cookie`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_headers: Vec<String>,
 }
 fn auth_max_forward_header_bytes() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -107,15 +113,43 @@ impl External {
                 && self.response_headers.len() <= max_hdrs,
             "auth timeout must be 1ms..30s and at most {max_hdrs} identity headers"
         );
+        if let Some(m) = &self.method {
+            ensure!(
+                matches!(m.to_ascii_uppercase().as_str(), "GET" | "POST" | "HEAD"),
+                "auth request method must be GET, POST, or HEAD"
+            );
+        }
+        ensure!(
+            self.forward_headers.len() <= max_hdrs,
+            "auth forward_headers exceeds limit of {max_hdrs}"
+        );
+        for hdr in &self.forward_headers {
+            http::header::HeaderName::from_bytes(hdr.as_bytes())?;
+        }
         for header in &self.response_headers {
             http::header::HeaderName::from_bytes(header.as_bytes())?;
             let lower = header.to_ascii_lowercase();
+            let forbidden = lower.starts_with("x-forwarded-")
+                || lower.starts_with("x-rgnix-")
+                || lower.starts_with(crate::defense::DEFENSE_HEADER_PREFIX)
+                || matches!(
+                    lower.as_str(),
+                    "x-real-ip"
+                        | "forwarded"
+                        | "via"
+                        | "host"
+                        | "authorization"
+                        | "cookie"
+                        | "set-cookie"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "content-length"
+                        | "upgrade"
+                        | "te"
+                );
             ensure!(
-                header.starts_with("x-")
-                    && !lower.starts_with("x-forwarded-")
-                    && lower != "x-real-ip"
-                    && !lower.starts_with(crate::defense::DEFENSE_HEADER_PREFIX),
-                "auth identity headers must use a non-forwarding x- prefix"
+                !forbidden,
+                "auth identity header `{header}` is security-restricted"
             );
         }
         Ok(())
@@ -141,9 +175,21 @@ impl External {
                 url.set_port(Some(lease.address.port()))
                     .map_err(|_| 503u16)?;
             }
-            let mut span = trace.map(|t| t.client("GET", url.host_str().unwrap_or("auth"), "auth"));
+            let method_str = self.method.as_deref().unwrap_or("GET");
+            let req_method = match method_str.to_ascii_uppercase().as_str() {
+                "POST" => reqwest::Method::POST,
+                "HEAD" => reqwest::Method::HEAD,
+                _ => reqwest::Method::GET,
+            };
+            let mut span = trace.map(|t| {
+                t.client(
+                    req_method.as_str(),
+                    url.host_str().unwrap_or("auth"),
+                    "auth",
+                )
+            });
             let mut check = client
-                .get(url)
+                .request(req_method, url)
                 .timeout(self.timeout)
                 .header("X-Original-Method", &request.method)
                 .header("X-Original-URI", uri)
@@ -176,6 +222,21 @@ impl External {
                     combined.push_str(part);
                 }
                 check = check.header("cookie", combined);
+            }
+            for fwd in &self.forward_headers {
+                let lower = fwd.to_ascii_lowercase();
+                if matches!(lower.as_str(), "authorization" | "cookie" | "host") {
+                    continue;
+                }
+                if request.headers.has_non_utf8(&lower) {
+                    return Err(400);
+                }
+                if let Some(val) = request.headers.get(&lower) {
+                    if val.len() > max_fwd {
+                        return Err(400);
+                    }
+                    check = check.header(fwd.as_str(), val);
+                }
             }
             if let Some(span) = &span {
                 let mut headers = http::HeaderMap::new();
@@ -271,6 +332,34 @@ mod tests {
                 ext.validate().is_err(),
                 "expected forbidden mixed-case response_header {forbidden} to be rejected"
             );
+        }
+
+        // Custom non-x- identity headers, POST method, and forward_headers are permitted,
+        // while security-restricted headers remain blocked.
+        let ok_ext = External {
+            url: "https://auth.internal/verify".into(),
+            timeout: Duration::from_secs(1),
+            response_headers: vec!["remote-user".into(), "x-tenant-id".into()],
+            method: Some("POST".into()),
+            forward_headers: vec!["x-api-key".into()],
+            ..Default::default()
+        };
+        assert!(ok_ext.validate().is_ok());
+
+        for restricted in [
+            "host",
+            "authorization",
+            "cookie",
+            "set-cookie",
+            "x-rgnix-exp-id",
+        ] {
+            let bad = External {
+                url: "https://auth.internal/verify".into(),
+                timeout: Duration::from_secs(1),
+                response_headers: vec![restricted.into()],
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err(), "{restricted} must be rejected");
         }
     }
 }

@@ -72,6 +72,16 @@ pub struct ControllerArgs {
     /// Optional Kubernetes label selector restricting Secret list/watch inventory (e.g. `rgnix.io/secret-usage=gateway`).
     #[arg(long, env = "RGNIX_SECRET_LABEL_SELECTOR")]
     pub secret_label_selector: Option<String>,
+    /// Optional explicit Secret names to fetch via individual GET calls instead of collection LIST/WATCH.
+    #[arg(
+        long = "allowed-secret-name",
+        value_delimiter = ',',
+        env = "RGNIX_ALLOWED_SECRET_NAMES"
+    )]
+    pub allowed_secret_names: Vec<String>,
+    /// Optional Server-Side Apply / status patch `fieldManager` override.
+    #[arg(long, env = "RGNIX_FIELD_MANAGER")]
+    pub field_manager: Option<String>,
     #[command(flatten)]
     pub forwarding: crate::identity::Forwarding,
     #[command(flatten)]
@@ -207,6 +217,16 @@ pub enum Command {
         /// Optional Kubernetes label selector restricting Secret list/watch inventory in provisioned data-plane Pods.
         #[arg(long, env = "RGNIX_SECRET_LABEL_SELECTOR")]
         secret_label_selector: Option<String>,
+        /// Optional explicit Secret names forwarded to provisioned data-plane Pods (`--allowed-secret-name`).
+        #[arg(
+            long = "allowed-secret-name",
+            value_delimiter = ',',
+            env = "RGNIX_ALLOWED_SECRET_NAMES"
+        )]
+        allowed_secret_names: Vec<String>,
+        /// Optional binary name executed in provisioned data-plane `preStop` `drain-wait` hooks (defaults to `rgnix`).
+        #[arg(long, env = "RGNIX_DATA_PLANE_BINARY_NAME")]
+        data_plane_binary_name: Option<String>,
         /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
         #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
         controller_name: Option<String>,
@@ -229,6 +249,9 @@ pub enum Command {
         /// Optional GatewayClass `spec.controllerName` override (defaults to `rgnix.io/gateway-controller`).
         #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
         controller_name: Option<String>,
+        /// Disable GatewayClass status updates (used by Operator-provisioned data-plane Pods).
+        #[arg(long, default_value_t = false)]
+        no_gateway_class_status: bool,
         #[command(flatten)]
         common: ControllerArgs,
     },
@@ -359,6 +382,12 @@ pub enum Command {
         /// Optional server-pinned root directory for local file reads by MCP tools.
         #[arg(long, env = "RGNIX_MCP_READ_ROOT")]
         read_root: Option<PathBuf>,
+        /// Optional GatewayClass `spec.controllerName` override for Kubernetes wait/status checks.
+        #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
+        controller_name: Option<String>,
+        /// Optional Server-Side Apply fieldManager override for MCP SecurityPolicy writes.
+        #[arg(long, env = "RGNIX_DEFENSE_FIELD_MANAGER")]
+        defense_field_manager: Option<String>,
     },
     Ingress {
         #[arg(long, default_value = "rgnix")]
@@ -440,6 +469,9 @@ pub enum RglCommand {
         replicas: usize,
         #[arg(long, default_value_t = 60)]
         timeout_seconds: u64,
+        /// Optional GatewayClass `spec.controllerName` override when checking status parents.
+        #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
+        controller_name: Option<String>,
     },
 }
 
@@ -463,6 +495,10 @@ pub struct DefenseTargetArgs {
     pub allow_downgrade: bool,
     #[arg(long)]
     pub reload_pid: Option<u32>,
+    #[arg(long, env = "RGNIX_DEFENSE_FIELD_MANAGER")]
+    pub field_manager: Option<String>,
+    #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
+    pub controller_name: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -632,6 +668,8 @@ pub enum DefenseCommand {
         replicas: usize,
         #[arg(long, default_value_t = 60)]
         timeout_seconds: u64,
+        #[arg(long, env = "RGNIX_CONTROLLER_NAME")]
+        controller_name: Option<String>,
     },
     Rollback {
         #[command(flatten)]
@@ -690,12 +728,24 @@ pub enum DefenseTaintCommand {
         route_hash: Option<u64>,
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
 /// Runs the standard open-source `rgnix` CLI command.
 pub fn run(cli: Cli) -> Result<()> {
     run_with_extensions(cli, crate::ext::RuntimeExtensions::default(), None)
+}
+
+/// Runs any `rgnix` CLI command with [`crate::ext::RuntimeExtensions`] (including `mcp_hook` and
+/// `operator_mutator` attached directly on `extensions`).
+pub fn run_with_runtime_extensions(
+    cli: Cli,
+    extensions: crate::ext::RuntimeExtensions,
+) -> Result<()> {
+    let mcp_hook = extensions.mcp_hook.clone();
+    run_with_extensions(cli, extensions, mcp_hook)
 }
 
 /// Runs any `rgnix` CLI command with injected [`crate::ext::RuntimeExtensions`] and optional
@@ -706,10 +756,13 @@ pub fn run_with_extensions(
     extensions: crate::ext::RuntimeExtensions,
     mcp_hook: Option<Arc<dyn crate::ext::McpGovernanceHook>>,
 ) -> Result<()> {
+    let mcp_hook = mcp_hook.or_else(|| extensions.mcp_hook.clone());
     match cli.command {
         Command::Wait(options) => options.run(),
-        Command::Xdp { command } => crate::xdp::run(command),
-        Command::Migrate { command } => crate::migration::run(command),
+        Command::Xdp { command } => crate::xdp::run_with_extensions(command, extensions),
+        Command::Migrate { command } => {
+            crate::migration::run_with_extensions(command, extensions.history_cipher.as_deref())
+        }
         Command::History { command } => match command {
             HistoryCommand::PurgeSecrets {
                 history_dir,
@@ -741,6 +794,8 @@ pub fn run_with_extensions(
             identity,
             isolate_data_plane_namespace,
             secret_label_selector,
+            allowed_secret_names,
+            data_plane_binary_name,
             controller_name,
             field_manager,
         } => {
@@ -767,6 +822,8 @@ pub fn run_with_extensions(
                 identity,
                 isolate_data_plane_namespace,
                 secret_label_selector,
+                allowed_secret_names,
+                data_plane_binary_name,
                 controller_name,
                 field_manager,
                 ..Default::default()
@@ -800,7 +857,7 @@ pub fn run_with_extensions(
                     }
                     let _ = shut_tx.send(true);
                 });
-                crate::gateway::operator::run(opts, shut_rx).await
+                crate::gateway::operator::run_with_extensions(opts, extensions, shut_rx).await
             })
         }
         Command::Gateway {
@@ -809,6 +866,7 @@ pub fn run_with_extensions(
             https_port,
             extra_ports,
             controller_name,
+            no_gateway_class_status,
             common,
         } => {
             let (namespace, name) = gateway
@@ -856,7 +914,10 @@ pub fn run_with_extensions(
                     ..crate::script::artifact::ArtifactPolicy::default()
                 },
                 secret_label_selector: common.secret_label_selector,
+                allowed_secret_names: common.allowed_secret_names,
                 controller_name,
+                field_manager: common.field_manager,
+                manage_gateway_class_status: !no_gateway_class_status,
             };
             let mut initial = RuntimeSnapshot::empty(listeners);
             initial.gateway_ports = gateway_ports;
@@ -1021,7 +1082,12 @@ pub fn run_with_extensions(
             admin_token_file,
             admin_ca_file,
             read_root,
+            controller_name,
+            defense_field_manager,
         } => {
+            if let Some(cn) = controller_name.as_deref() {
+                crate::gateway::validate_controller_name(cn)?;
+            }
             let guard = crate::defense::cli::WriteGuard {
                 enabled: enable_defense_write,
                 enforce_namespace_allowlist: true,
@@ -1033,6 +1099,8 @@ pub fn run_with_extensions(
                 history_dir: defense_history_dir,
                 history_cipher: extensions.history_cipher.clone(),
                 audit_sink: extensions.audit_sink.clone(),
+                field_manager: defense_field_manager,
+                actor: Some("mcp".into()),
             };
             let policy = script::agent::McpPolicy {
                 guard,
@@ -1042,6 +1110,7 @@ pub fn run_with_extensions(
                 admin_token_file: admin_token_file.filter(|p| !p.as_os_str().is_empty()),
                 admin_ca_file: admin_ca_file.filter(|p| !p.as_os_str().is_empty()),
                 read_root: read_root.filter(|p| !p.as_os_str().is_empty()),
+                controller_name,
             };
             if let Some(hook) = mcp_hook {
                 let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
@@ -1163,13 +1232,20 @@ pub fn run_with_extensions(
                 expected_sha256,
                 replicas,
                 timeout_seconds,
+                controller_name,
             } => {
-                let res = script::agent::wait_ready_from_k8s(
+                if let Some(cn) = controller_name.as_deref() {
+                    crate::gateway::validate_controller_name(cn)?;
+                }
+                let res = script::agent::wait_ready_from_k8s_for_controller(
                     &k8s_namespace,
                     &route_policy,
                     &expected_sha256,
                     replicas,
                     timeout_seconds,
+                    controller_name
+                        .as_deref()
+                        .unwrap_or(crate::gateway::CONTROLLER),
                 )?;
                 print_json(&res)
             }
@@ -1271,7 +1347,9 @@ pub fn run_with_extensions(
                 cache_zone,
                 upload_temp_dir: common.upload_temp_dir,
                 secret_label_selector: common.secret_label_selector,
+                allowed_secret_names: common.allowed_secret_names,
                 controller_name,
+                field_manager: common.field_manager,
             };
             runtime::serve_with_extensions(
                 RuntimeSnapshot::empty(listeners),
@@ -1371,9 +1449,13 @@ fn run_defense_command(
             timeout_seconds,
         } => {
             let manifest = cli::load_policy_manifest(&file)?;
+            if let Some(cn) = t.controller_name.as_deref() {
+                crate::gateway::validate_controller_name(cn)?;
+            }
             let g = WriteGuard::cli_default(t.allow_downgrade, t.history_dir)
                 .with_history_cipher(history_cipher.clone())
-                .with_audit_sink(audit_sink.clone());
+                .with_audit_sink(audit_sink.clone())
+                .with_field_manager(t.field_manager.clone());
             let (exp, dry, down, pid) = (
                 t.expected_sha256.as_deref(),
                 t.dry_run,
@@ -1432,12 +1514,15 @@ fn run_defense_command(
                     serde_json::from_value(doc["spec"].clone())?;
                 let res = cli::apply_to_k8s(&ns, &nm, &spec, &g, exp, &t.reason, dry, down)?;
                 if wait && !dry {
-                    let conv = cli::wait_declared_k8s(
+                    let conv = cli::wait_declared_k8s_for_controller(
                         &ns,
                         &nm,
                         &res.new_sha256,
                         replicas,
                         timeout_seconds,
+                        t.controller_name
+                            .as_deref()
+                            .unwrap_or(crate::gateway::CONTROLLER),
                     )?;
                     results.push(serde_json::json!({"apply": res, "convergence": conv}));
                 } else {
@@ -1462,14 +1547,55 @@ fn run_defense_command(
                     ip,
                     route_hash,
                     all,
-                } => cli::admin_taint_clear(
-                    &admin.admin_url,
-                    admin.token_file.as_deref(),
-                    admin.ca_file.as_deref(),
-                    ip.as_deref(),
-                    route_hash,
-                    all,
-                )?,
+                    reason,
+                } => {
+                    let g =
+                        WriteGuard::cli_default(false, None).with_audit_sink(audit_sink.clone());
+                    let target = if all {
+                        "all".to_owned()
+                    } else {
+                        ip.clone().unwrap_or_else(|| "unknown".into())
+                    };
+                    let detail = reason.as_deref().unwrap_or("cli-taint-clear");
+                    let _ = cli::record_defense_audit(
+                        &g,
+                        "taint_clear",
+                        &target,
+                        "attempt",
+                        Some(detail),
+                    );
+                    let res = cli::admin_taint_clear_with_reason(
+                        &admin.admin_url,
+                        admin.token_file.as_deref(),
+                        admin.ca_file.as_deref(),
+                        ip.as_deref(),
+                        route_hash,
+                        all,
+                        reason.as_deref(),
+                    );
+                    match &res {
+                        Ok(_) => {
+                            let _ = cli::record_defense_audit(
+                                &g,
+                                "taint_clear",
+                                &target,
+                                "committed",
+                                Some(detail),
+                            );
+                        }
+                        Err(err) => {
+                            let err_msg = err.to_string();
+                            let _ = cli::record_defense_audit(
+                                &g,
+                                "taint_clear",
+                                &target,
+                                "error",
+                                Some(&err_msg),
+                            );
+                        }
+                    }
+                    res?
+                }
             };
             return out(&v);
         }
@@ -1496,8 +1622,21 @@ fn run_defense_command(
             expected_sha256: sha,
             replicas: r,
             timeout_seconds: ts,
+            controller_name,
         } => {
-            return out(&cli::wait_k8s(&ns, &nm, &sha, r, ts)?);
+            if let Some(cn) = controller_name.as_deref() {
+                crate::gateway::validate_controller_name(cn)?;
+            }
+            return out(&cli::wait_k8s_for_controller(
+                &ns,
+                &nm,
+                &sha,
+                r,
+                ts,
+                controller_name
+                    .as_deref()
+                    .unwrap_or(crate::gateway::CONTROLLER),
+            )?);
         }
         DefenseCommand::Rollback {
             t,
@@ -1506,7 +1645,8 @@ fn run_defense_command(
         } => {
             let g = WriteGuard::cli_default(true, t.history_dir.clone())
                 .with_history_cipher(history_cipher.clone())
-                .with_audit_sink(audit_sink.clone());
+                .with_audit_sink(audit_sink.clone())
+                .with_field_manager(t.field_manager.clone());
             let sha = sha.as_deref();
             let res = if let Some(dest) = t.target_file {
                 let hd = t.history_dir.context("--history-dir required")?;
@@ -1668,7 +1808,8 @@ fn run_defense_command(
     };
     let g = WriteGuard::cli_default(t.allow_downgrade, t.history_dir)
         .with_history_cipher(history_cipher.clone())
-        .with_audit_sink(audit_sink.clone());
+        .with_audit_sink(audit_sink.clone())
+        .with_field_manager(t.field_manager.clone());
     let (ops, exp) = ([op], t.expected_sha256.as_deref());
     let res = if let Some(p) = t.target_file {
         cli::patch_file(

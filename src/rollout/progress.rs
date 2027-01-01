@@ -192,7 +192,7 @@ impl State {
             {
                 return None;
             }
-            if rule.max_p95_ms.is_some() && samples.slow > samples.count / 20 {
+            if rule.exceeds_latency_slo(samples) {
                 return None;
             }
         }

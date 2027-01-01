@@ -11,11 +11,11 @@ description: >-
 # rgnix Production Traffic Experiment SOP
 
 You are operating a production Kubernetes Gateway managed by `rgnix`.
-Your role is **AutoLoop strategy and verification**. `rgnix` routes traffic, tags requests by version, and mirrors them within policy limits. It discards mirrored response bodies. Use **your observability platform** to evaluate the results. The **independent Release Controller** owns real-traffic canary promotion and rollback.
+Your role is **traffic experiment strategy and verification**. `rgnix` routes traffic, tags requests by version, and mirrors them within policy limits. It discards mirrored response bodies. Use **your observability platform** to evaluate the results. The **independent Release Controller** owns real-traffic canary promotion and rollback.
 
 ---
 
-## 1. Mandatory 6-Step AutoLoop SOP
+## 1. Mandatory 6-Step Traffic Experiment SOP
 
 Never skip a step or invert the order.
 
@@ -49,20 +49,20 @@ Declarative `params.json` template:
   "enabled": true,
   "expires_at": "2026-12-25T01:00:00Z",
   "warmup_until": "2026-12-24T23:35:00Z",
-  "experiment_id": "observability-query-opt-001",
+  "experiment_id": "orders-api-shadow-001",
   "rules": [
     {
-      "name": "readonly-query-shadow",
+      "name": "readonly-orders-shadow",
       "match": {
         "methods": ["POST"],
-        "path_prefix": "/api/v1/query",
-        "json_eq": { "/query_type": "dql_readonly" }
+        "path_prefix": "/api/v1/orders",
+        "json_eq": { "/mode": "readonly" }
       },
       "sampling": "request",
       "mirror_bps": 500,
-      "mirrors": ["query-v2:8080"],
+      "mirrors": ["orders-v2:8080"],
       "require_healthy": true,
-      "reason": "dql_readonly_shadow"
+      "reason": "readonly_orders_shadow"
     }
   ]
 }

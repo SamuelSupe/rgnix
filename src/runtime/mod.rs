@@ -18,6 +18,6 @@ pub(crate) use limits::{
     env_parse_clamped, env_parse_opt_clamped, max_admission_concurrency, max_concurrent_simulations,
 };
 pub use serve::{check, serve, serve_with_extensions};
-pub use service::{BackgroundService, ShutdownWatch};
+pub use service::{BackgroundContext, BackgroundService, ShutdownWatch};
 pub use shared::Shared;
 pub(crate) use shared::WorkerSnapshot;

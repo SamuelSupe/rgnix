@@ -484,6 +484,22 @@ fn check_policy_generation(
     min_replicas: usize,
     generation: Option<i64>,
 ) -> Result<bool> {
+    check_policy_generation_for_controller(
+        status,
+        expected_sha256,
+        min_replicas,
+        generation,
+        crate::gateway::CONTROLLER,
+    )
+}
+
+fn check_policy_generation_for_controller(
+    status: &Value,
+    expected_sha256: &str,
+    min_replicas: usize,
+    generation: Option<i64>,
+    controller_name: &str,
+) -> Result<bool> {
     ensure!(
         !expected_sha256.is_empty()
             && expected_sha256.len() <= 128
@@ -494,7 +510,7 @@ fn check_policy_generation(
     for ancestor in status["ancestors"].as_array().into_iter().flatten() {
         if ancestor["controllerName"]
             .as_str()
-            .is_some_and(|n| n != crate::gateway::CONTROLLER)
+            .is_some_and(|n| n != controller_name)
         {
             continue;
         }
@@ -620,7 +636,12 @@ pub fn inspect_route_from_k8s(namespace: &str, route_name: &str) -> Result<Route
     let route_name = route_name.to_owned();
     crate::defense::cli::run_k8s_blocking(async move {
         use kube::{Api, Client, api::ListParams, core::DynamicObject};
-        let call_timeout = std::time::Duration::from_secs(15);
+        let call_timeout = std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
+            "RGNIX_K8S_CALL_TIMEOUT_SECS",
+            15u64,
+            1,
+            300,
+        ));
         let client = tokio::time::timeout(call_timeout, Client::try_default())
             .await
             .context("timed out connecting to Kubernetes API")?
@@ -726,6 +747,24 @@ pub fn wait_ready_from_k8s(
     min_replicas: usize,
     timeout_seconds: u64,
 ) -> Result<Value> {
+    wait_ready_from_k8s_for_controller(
+        namespace,
+        route_policy,
+        expected_sha256,
+        min_replicas,
+        timeout_seconds,
+        crate::gateway::CONTROLLER,
+    )
+}
+
+pub fn wait_ready_from_k8s_for_controller(
+    namespace: &str,
+    route_policy: &str,
+    expected_sha256: &str,
+    min_replicas: usize,
+    timeout_seconds: u64,
+    controller_name: &str,
+) -> Result<Value> {
     ensure!(
         crate::tenancy::namespace_name(namespace),
         "invalid Kubernetes namespace {namespace:?}"
@@ -749,6 +788,13 @@ pub fn wait_ready_from_k8s(
     let namespace = namespace.to_owned();
     let route_policy = route_policy.to_owned();
     let expected_sha256 = expected_sha256.to_owned();
+    let controller_name = controller_name.to_owned();
+    let call_timeout = std::time::Duration::from_secs(crate::runtime::env_parse_clamped(
+        "RGNIX_K8S_CALL_TIMEOUT_SECS",
+        15u64,
+        1,
+        300,
+    ));
     crate::defense::cli::run_k8s_blocking(async move {
         use kube::{Api, Client, core::DynamicObject};
         let deadline = std::time::Instant::now()
@@ -757,7 +803,7 @@ pub fn wait_ready_from_k8s(
         let remaining = || {
             deadline
                 .saturating_duration_since(std::time::Instant::now())
-                .min(std::time::Duration::from_secs(10))
+                .min(call_timeout)
         };
         let client = tokio::time::timeout(
             remaining().max(std::time::Duration::from_secs(1)),
@@ -784,11 +830,12 @@ pub fn wait_ready_from_k8s(
                 if let Ok(Ok(obj)) = tokio::time::timeout(rem, api.get(&route_policy)).await {
                     let val = serde_json::to_value(&obj)?;
                     last_status = val["status"].clone();
-                    if check_policy_generation(
+                    if check_policy_generation_for_controller(
                         &last_status,
                         &expected_sha256,
                         min_replicas,
                         obj.metadata.generation,
+                        &controller_name,
                     )? {
                         return Ok(json!({
                             "converged": true,
@@ -1141,7 +1188,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
                 allowed_set.as_ref(),
                 capabilities.as_ref(),
                 fuel_budget,
-                input.fuzz_cases.min(mcp_max_fuzz_cases()),
+                input.fuzz_cases.min(100_000),
             )
         });
         let diff = if let (Some(before_params), Some(corpus)) =
@@ -1279,7 +1326,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
             allowed_set.as_ref(),
             capabilities.as_ref(),
             fuel_budget,
-            input.fuzz_cases.min(mcp_max_fuzz_cases()),
+            input.fuzz_cases.min(100_000),
         )
     });
 
@@ -2124,11 +2171,13 @@ fn run_gateway_preflight(
             )
         })
         .collect();
+    let timeout_secs =
+        crate::runtime::env_parse_clamped("RGNIX_ADMIN_CLIENT_TIMEOUT_SECS", 15u64, 1, 300);
     crate::defense::cli::with_admin_http(
         admin_url,
         token_file,
         ca_file,
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(timeout_secs),
         move |client, base, token| {
             let mut results = Vec::new();
             let mut all_valid = true;
@@ -2173,6 +2222,8 @@ pub struct McpPolicy {
     /// When `None`, arbitrary local file-path arguments are rejected (defense tools still allow
     /// exact matches to `guard.allowed_files`; inline YAML/JSON/RGL payloads always work).
     pub read_root: Option<PathBuf>,
+    /// Optional GatewayClass `spec.controllerName` override (`RGNIX_CONTROLLER_NAME`).
+    pub controller_name: Option<String>,
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -2198,6 +2249,7 @@ impl McpPolicy {
             admin_token_file: None,
             admin_ca_file: None,
             read_root: None,
+            controller_name: None,
         }
     }
 
@@ -2208,7 +2260,15 @@ impl McpPolicy {
             admin_token_file: env_non_empty("RGNIX_MCP_ADMIN_TOKEN_FILE").map(PathBuf::from),
             admin_ca_file: env_non_empty("RGNIX_MCP_ADMIN_CA_FILE").map(PathBuf::from),
             read_root: env_non_empty("RGNIX_MCP_READ_ROOT").map(PathBuf::from),
+            controller_name: env_non_empty("RGNIX_CONTROLLER_NAME"),
         }
+    }
+
+    pub fn effective_controller_name(&self) -> &str {
+        self.controller_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(crate::gateway::CONTROLLER)
     }
 
     fn resolve_admin_target(
@@ -2376,16 +2436,22 @@ const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MCP_HEADER_LINES: usize = 16;
 
 fn mcp_max_message_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_MCP_MAX_MESSAGE_BYTES",
-        MAX_MCP_MESSAGE_BYTES,
-        64 * 1024,
-        64 * 1024 * 1024,
-    )
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_MCP_MAX_MESSAGE_BYTES",
+            MAX_MCP_MESSAGE_BYTES,
+            64 * 1024,
+            64 * 1024 * 1024,
+        )
+    })
 }
 
 fn mcp_max_fuzz_cases() -> usize {
-    crate::runtime::env_parse_clamped("RGNIX_MCP_MAX_FUZZ_CASES", 1000usize, 1, 100_000)
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_MCP_MAX_FUZZ_CASES", 1000usize, 1, 100_000)
+    })
 }
 
 enum McpReadError {
@@ -3186,7 +3252,14 @@ fn dispatch_mcp_tool(name: &str, args: &Value, policy: &McpPolicy) -> Result<(Va
                     .as_str()
                     .context("route_policy is required when using k8s_namespace")?;
                 let min_replicas = args["replicas"].as_u64().unwrap_or(1) as usize;
-                let res = wait_ready_from_k8s(ns, policy_name, expected, min_replicas, timeout)?;
+                let res = wait_ready_from_k8s_for_controller(
+                    ns,
+                    policy_name,
+                    expected,
+                    min_replicas,
+                    timeout,
+                    policy.effective_controller_name(),
+                )?;
                 return Ok((res, true));
             }
             let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
@@ -3345,31 +3418,60 @@ fn dispatch_defense_mcp_tool(
             ))
         }
         "rgnix_defense_taint_clear" => {
-            let _rsn = req_write()?;
+            let reason = req_write()?;
             let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
                 args["admin_url"].as_str(),
                 args["token_file"].as_str(),
                 args["ca_file"].as_str(),
             )?;
-            Ok((
-                cli::admin_taint_clear(
-                    &admin_url,
-                    token_file.as_deref(),
-                    ca_file.as_deref(),
-                    args["ip"].as_str(),
-                    args["route_hash"].as_u64(),
-                    args["all"].as_bool().unwrap_or(false),
-                )?,
-                true,
-            ))
+            let ip = args["ip"].as_str();
+            let route_hash = args["route_hash"].as_u64();
+            let all = args["all"].as_bool().unwrap_or(false);
+            let target = if all {
+                "all".to_owned()
+            } else {
+                format!(
+                    "{}{}",
+                    ip.unwrap_or(""),
+                    route_hash.map(|r| format!(":{r}")).unwrap_or_default()
+                )
+            };
+            let detail = format!("reason={reason}");
+            cli::record_defense_audit(
+                &policy.guard,
+                "defense/taint-clear",
+                &target,
+                "attempt",
+                Some(&detail),
+            )?;
+            let cleared = cli::admin_taint_clear_with_reason(
+                &admin_url,
+                token_file.as_deref(),
+                ca_file.as_deref(),
+                ip,
+                route_hash,
+                all,
+                Some(reason),
+            )?;
+            if let Err(e) = cli::record_defense_audit(
+                &policy.guard,
+                "defense/taint-clear",
+                &target,
+                "committed",
+                Some(&detail),
+            ) {
+                log::error!("defense taint-clear audit: {e}");
+            }
+            Ok((cleared, true))
         }
         "rgnix_defense_wait" => Ok((
-            cli::wait_k8s(
+            cli::wait_k8s_for_controller(
                 req_s("k8s_namespace")?,
                 req_s("policy")?,
                 req_s("expected_sha256")?,
                 args["replicas"].as_u64().unwrap_or(1) as usize,
                 args["timeout_seconds"].as_u64().unwrap_or(60),
+                policy.effective_controller_name(),
             )?,
             true,
         )),

@@ -244,7 +244,10 @@ pub(crate) fn k8s_options(namespace: &str, name: &str, http_port: u16) -> Option
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        allowed_secret_names: vec![],
         controller_name: None,
+        field_manager: None,
+        manage_gateway_class_status: true,
     }
 }
 

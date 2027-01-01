@@ -248,6 +248,12 @@ pub struct ServiceConfigSpec {
     pub load_balancer_class: Option<String>,
     pub allocate_load_balancer_node_ports: Option<bool>,
     pub external_traffic_policy: Option<String>,
+    pub internal_traffic_policy: Option<String>,
+    pub session_affinity: Option<String>,
+    pub health_check_node_port: Option<u16>,
+    pub load_balancer_source_ranges: Vec<String>,
+    #[serde(rename = "externalIPs")]
+    pub external_ips: Vec<String>,
     pub ip_family_policy: Option<String>,
     pub ip_families: Vec<String>,
 }
@@ -265,6 +271,38 @@ impl ServiceConfigSpec {
                 matches!(etp.as_str(), "Cluster" | "Local"),
                 "service.externalTrafficPolicy must be Cluster or Local"
             );
+        }
+        if let Some(itp) = &self.internal_traffic_policy {
+            ensure!(
+                matches!(itp.as_str(), "Cluster" | "Local"),
+                "service.internalTrafficPolicy must be Cluster or Local"
+            );
+        }
+        if let Some(sa) = &self.session_affinity {
+            ensure!(
+                matches!(sa.as_str(), "None" | "ClientIP"),
+                "service.sessionAffinity must be None or ClientIP"
+            );
+        }
+        if let Some(port) = self.health_check_node_port {
+            ensure!(port > 0, "service.healthCheckNodePort must be 1..=65535");
+        }
+        ensure!(
+            self.load_balancer_source_ranges.len() <= 64,
+            "service.loadBalancerSourceRanges supports at most 64 CIDRs"
+        );
+        for cidr in &self.load_balancer_source_ranges {
+            cidr.parse::<ipnet::IpNet>().with_context(|| {
+                format!("invalid service.loadBalancerSourceRanges CIDR {cidr:?}")
+            })?;
+        }
+        ensure!(
+            self.external_ips.len() <= 16,
+            "service.externalIPs supports at most 16 IP addresses"
+        );
+        for ip in &self.external_ips {
+            ip.parse::<std::net::IpAddr>()
+                .with_context(|| format!("invalid service.externalIPs address {ip:?}"))?;
         }
         if let Some(pol) = &self.ip_family_policy {
             ensure!(
@@ -306,6 +344,25 @@ impl ServiceConfigSpec {
                 .external_traffic_policy
                 .clone()
                 .or_else(|| self.external_traffic_policy.clone()),
+            internal_traffic_policy: ov
+                .internal_traffic_policy
+                .clone()
+                .or_else(|| self.internal_traffic_policy.clone()),
+            session_affinity: ov
+                .session_affinity
+                .clone()
+                .or_else(|| self.session_affinity.clone()),
+            health_check_node_port: ov.health_check_node_port.or(self.health_check_node_port),
+            load_balancer_source_ranges: if ov.load_balancer_source_ranges.is_empty() {
+                self.load_balancer_source_ranges.clone()
+            } else {
+                ov.load_balancer_source_ranges.clone()
+            },
+            external_ips: if ov.external_ips.is_empty() {
+                self.external_ips.clone()
+            } else {
+                ov.external_ips.clone()
+            },
             ip_family_policy: ov
                 .ip_family_policy
                 .clone()
@@ -556,18 +613,30 @@ fn is_forbidden_env_name(name: &str) -> bool {
         || upper.starts_with("DYLD_")
 }
 
-fn validate_env_entry(entry: &Value) -> Result<()> {
+fn validate_env_entry_scoped(entry: &Value, allow_class_admin: bool) -> Result<()> {
     let map = entry.as_object().context("env entry must be an object")?;
     let name = map
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 256 && !s.bytes().any(|b| b < b'!' || b == 0x7f))
         .context("env entry requires a valid name")?;
+    let upper = name.to_ascii_uppercase();
+    let class_admin_ok = allow_class_admin
+        && matches!(
+            upper.as_str(),
+            "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "NO_PROXY"
+                | "KUBERNETES_CLUSTER_DOMAIN"
+                | "RGNIX_K8S_CLUSTER_DOMAIN"
+        );
     ensure!(
-        !is_forbidden_env_name(name),
+        class_admin_ok || !is_forbidden_env_name(name),
         "env variable {name:?} is reserved or forbidden in GatewayProxyConfig"
     );
-    if let Some(vf) = map.get("valueFrom") {
+    if !allow_class_admin && let Some(vf) = map.get("valueFrom") {
         let vf_map = vf.as_object().context("env.valueFrom must be an object")?;
         ensure!(
             !vf_map.contains_key("secretKeyRef"),
@@ -577,7 +646,7 @@ fn validate_env_entry(entry: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_volume_entry(entry: &Value) -> Result<()> {
+fn validate_volume_entry_scoped(entry: &Value, allow_class_admin: bool) -> Result<()> {
     let map = entry
         .as_object()
         .context("volume entry must be an object")?;
@@ -597,6 +666,9 @@ fn validate_volume_entry(entry: &Value) -> Result<()> {
             "configMap" | "emptyDir" | "downwardAPI" => {
                 ensure!(v.is_object(), "volume.{k} must be an object");
             }
+            "secret" if allow_class_admin => {
+                ensure!(v.is_object(), "volume.secret must be an object");
+            }
             "projected" => {
                 let pm = v
                     .as_object()
@@ -611,7 +683,8 @@ fn validate_volume_entry(entry: &Value) -> Result<()> {
                             .context("volume.projected.sources entry must be an object")?;
                         for sk in sm.keys() {
                             ensure!(
-                                matches!(sk.as_str(), "configMap" | "downwardAPI"),
+                                matches!(sk.as_str(), "configMap" | "downwardAPI")
+                                    || (allow_class_admin && sk == "secret"),
                                 "volume.projected source {sk:?} is forbidden in GatewayProxyConfig"
                             );
                         }
@@ -754,9 +827,29 @@ impl ProxyConfigSpec {
         Ok(spec)
     }
 
+    /// Parses and validates a cluster-admin `GatewayClass.spec.parametersRef`
+    /// `GatewayProxyConfig`, permitting Secret volumes, `secretKeyRef` env entries,
+    /// and trusted TLS/proxy/DNS environment overrides that remain forbidden on
+    /// namespace-scoped tenant `Gateway` overrides.
+    pub fn from_dynamic_for_class(obj: &DynamicObject) -> Result<Self> {
+        let spec_val = obj
+            .data
+            .get("spec")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let spec: Self =
+            serde_json::from_value(spec_val).context("invalid GatewayProxyConfig spec")?;
+        spec.validate_scoped(true)?;
+        Ok(spec)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.validate_scoped(false)
+    }
+
+    fn validate_scoped(&self, allow_class_admin: bool) -> Result<()> {
         if let Some(r) = self.replicas {
-            ensure!((1..=1000).contains(&r), "replicas must be 1..=1000");
+            ensure!((0..=1000).contains(&r), "replicas must be 0..=1000");
         }
         if let Some(img) = &self.image {
             ensure!(
@@ -801,14 +894,14 @@ impl ProxyConfigSpec {
             "env must contain at most 128 EnvVar objects"
         );
         for e in &self.env {
-            validate_env_entry(e)?;
+            validate_env_entry_scoped(e, allow_class_admin)?;
         }
         ensure!(
             self.volumes.len() <= 64,
             "volumes must contain at most 64 Volume objects"
         );
         for v in &self.volumes {
-            validate_volume_entry(v)?;
+            validate_volume_entry_scoped(v, allow_class_admin)?;
         }
         ensure!(
             self.volume_mounts.len() <= 64,

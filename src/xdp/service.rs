@@ -11,7 +11,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::net::TcpListener;
 
@@ -71,11 +71,9 @@ impl State {
         log::error!("XDP update rejected; active policy retained: {error:#}");
     }
 }
+#[inline]
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::controls::now_unix_secs().max(0) as u64
 }
 fn verify_syncookie_sysctl_value(enabled: bool, raw: &str) -> Result<()> {
     if enabled {
@@ -96,7 +94,10 @@ fn verify_syncookie_sysctl(config: &super::config::Config) -> Result<()> {
     verify_syncookie_sysctl_value(true, &val)
 }
 
-pub fn run(options: Options) -> Result<()> {
+pub fn run_with_extensions(
+    options: Options,
+    extensions: crate::ext::RuntimeExtensions,
+) -> Result<()> {
     let initial =
         Inputs::read(&options.source, options.config.as_deref())?.prepare(&options.clang, None)?;
     anyhow::ensure!(
@@ -118,6 +119,11 @@ pub fn run(options: Options) -> Result<()> {
         .worker_threads(xdp_workers)
         .enable_all()
         .build()?;
+    let history_cipher = extensions.history_cipher.clone();
+    let audit_sink = extensions.audit_sink.clone();
+    let auth_verifier = extensions.auth_verifier.clone();
+    let admin_tls_source = extensions.admin_tls_source.clone();
+    let bg_services = extensions.background_services;
     runtime.block_on(async move {
         let listener = TcpListener::bind(options.admin).await.context("bind XDP management listener")?;
         let ban_listener = options
@@ -134,10 +140,33 @@ pub fn run(options: Options) -> Result<()> {
         let mut state = State { desired: loaded.candidate.input_digest.clone(), loaded, previous: [0; 32], previous_rules: BTreeMap::new(), generation: 1, reload_failures: 0,
             last_error: None, history_error: None, applied_at: now(), interface: options.interface.clone(), mode: options.mode, persistent: options.persist, rate_entries: 0, dynamic_ban_entries: 0, dynamic_ban_rejected: 0, registry };
         let attachment = pins.attach(&mut state.loaded, &options.interface, options.mode, options.persist)?;
-        save_history(&mut state, &options);
+        save_history(&mut state, &options, history_cipher.as_deref());
+        if let Some(sink) = &audit_sink {
+            let detail = format!("interface={} digest={}", options.interface, state.loaded.candidate.digest);
+            let rec = crate::audit::AuditRecord::new("xdp-agent", "xdp/attach", state.generation, "committed", false).with_detail(Some(&detail));
+            if let Err(e) = sink.record_event(&rec) {
+                log::error!("XDP attach audit: {e}");
+            }
+        }
         let state = Arc::new(Mutex::new(state));
         let admin_state = state.clone();
-        let mut management = tokio::spawn(async move { super::management::serve(listener, admin_state).await });
+        let mut management = tokio::spawn(async move {
+            super::management::serve_with_extensions(listener, admin_state, auth_verifier, admin_tls_source).await
+        });
+        let (bg_shut_tx, bg_shut_rx) = tokio::sync::watch::channel(false);
+        let bg_handles: Vec<_> = bg_services
+            .into_iter()
+            .map(|(_name, svc)| {
+                let rx = bg_shut_rx.clone();
+                tokio::spawn(async move {
+                    svc.start_with_context(crate::runtime::BackgroundContext {
+                        shutdown: rx,
+                        shared: None,
+                    })
+                    .await;
+                })
+            })
+            .collect();
         let ban_task = ban_listener.map(|sock| {
             let ban_state = state.clone();
             let gid = options.ban_socket_gid;
@@ -271,11 +300,29 @@ pub fn run(options: Options) -> Result<()> {
                 if options.persist && let Err(error) = pins.prune_programs(&active.loaded) { log::warn!("XDP program pin cleanup: {error:#}"); }
                 active.generation += 1; active.applied_at = now(); active.last_error = None;
                 if let Err(error) = active.loaded.prune_rates() { log::warn!("XDP old limiter state cleanup: {error:#}"); }
-                save_history(&mut active, &options);
+                save_history(&mut active, &options, history_cipher.as_deref());
+                if let Some(sink) = &audit_sink {
+                    let detail = format!("interface={} digest={}", options.interface, active.loaded.candidate.digest);
+                    let rec = crate::audit::AuditRecord::new("xdp-agent", "xdp/reload", active.generation, "committed", false).with_detail(Some(&detail));
+                    if let Err(e) = sink.record_event(&rec) {
+                        log::error!("XDP reload audit: {e}");
+                    }
+                }
                 log::info!("XDP policy published generation={} revision={}", active.generation, active.loaded.candidate.digest);
                 Ok(())
             });
-            if let Err(error) = result { active.failed(error); }
+            if let Err(error) = result {
+                if let Some(sink) = &audit_sink {
+                    let detail = format!("interface={} error={error:#}", options.interface);
+                    let rec = crate::audit::AuditRecord::new("xdp-agent", "xdp/reload", active.generation, "rejected", false).with_detail(Some(&detail));
+                    let _ = sink.record_event(&rec);
+                }
+                active.failed(error);
+            }
+        }
+        let _ = bg_shut_tx.send(true);
+        for handle in bg_handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
         management.abort();
         if let Some(task) = ban_task {
@@ -292,11 +339,16 @@ pub fn run(options: Options) -> Result<()> {
         Ok(())
     })
 }
-fn save_history(state: &mut State, options: &Options) {
+fn save_history(
+    state: &mut State,
+    options: &Options,
+    cipher: Option<&dyn crate::history::HistoryCipher>,
+) {
     if let Some(path) = &options.history_dir {
-        state.history_error = super::history::save(path, &state.loaded.candidate)
-            .err()
-            .map(|e| format!("{e:#}"));
+        state.history_error =
+            super::history::save_with_cipher(path, &state.loaded.candidate, cipher)
+                .err()
+                .map(|e| format!("{e:#}"));
         if let Some(error) = &state.history_error {
             log::error!("XDP history persistence failed: {error}");
         }

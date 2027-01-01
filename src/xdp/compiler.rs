@@ -480,16 +480,30 @@ pub fn compile_with_config(
         .unwrap_or_else(|| "v3".to_owned());
     let compile_timeout_secs =
         crate::runtime::env_parse_clamped("RGNIX_XDP_COMPILE_TIMEOUT_SECS", 30u64, 5, 600);
+    let bpf_target = if cfg!(target_endian = "big") {
+        "bpfeb"
+    } else {
+        "bpfel"
+    };
     let mut cmd = std::process::Command::new(clang);
     cmd.args([
         "-target",
-        "bpfel",
+        bpf_target,
         &format!("-mcpu={bpf_cpu}"),
         "-O2",
         "-g",
         "-fdebug-compilation-dir=.",
         "-Wall",
     ]);
+    if let Ok(extra) = std::env::var("RGNIX_XDP_CLANG_ARGS") {
+        for arg in extra.split_whitespace() {
+            ensure!(
+                !arg.chars().any(char::is_control),
+                "RGNIX_XDP_CLANG_ARGS contains control characters"
+            );
+            cmd.arg(arg);
+        }
+    }
     #[cfg(test)]
     cmd.arg("-Werror");
     let mut child = cmd

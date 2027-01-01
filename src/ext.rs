@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+pub use crate::acme::{AcmeStorage, FileAcmeStorage};
 pub use crate::admission::{
     AdmissionContext, AdmissionDecision, AdmissionHook,
     tls::{CertificatePemBundle, CertificateSource},
@@ -15,17 +16,22 @@ pub use crate::admission::{
 pub use crate::audit::{Audit, AuditRecord, AuditSink};
 pub use crate::cli::{
     Cli, Command, run as run_cli, run_with_extensions as run_cli_with_extensions,
+    run_with_runtime_extensions as run_cli_with_runtime_extensions,
 };
 pub use crate::diagnostics::{
     AdminExtension, AdminRequest, AdminResponse,
     auth::{AuthDecision, AuthIdentity, AuthVerifier, Principal, Role},
 };
+pub use crate::gateway::operator::{DesiredGatewayResources, ManifestMutator};
 pub use crate::history::{
     ENCRYPTED_HISTORY_FORMAT, EncryptedEnvelope, HISTORY_JOURNAL_AAD_PURPOSE, HistoryCipher,
     HistoryContext, HistoryKeyRing, HistoryOptions, migrate_with_cipher, purge_secrets_with_cipher,
     rewrap_journal,
 };
-pub use crate::runtime::{BackgroundService, ShutdownWatch, serve_with_extensions};
+pub use crate::rollout::metrics::MetricProvider;
+pub use crate::runtime::{
+    BackgroundContext, BackgroundService, ShutdownWatch, serve_with_extensions,
+};
 pub use crate::script::agent::{
     McpBeforeDecision, McpCallContext, McpCallOutcome, McpGovernanceHook, McpPolicy, McpToolSpec,
     builtin_mcp_tools, handle_mcp_message_async, handle_mcp_message_with_hook,
@@ -47,6 +53,10 @@ pub struct RuntimeExtensions {
     pub admission_hook: Option<Arc<dyn AdmissionHook>>,
     pub admin_tls_source: Option<Arc<dyn CertificateSource>>,
     pub admission_tls_source: Option<Arc<dyn CertificateSource>>,
+    pub mcp_hook: Option<Arc<dyn McpGovernanceHook>>,
+    pub operator_mutator: Option<Arc<dyn ManifestMutator>>,
+    pub acme_storage: Option<Arc<dyn AcmeStorage>>,
+    pub metric_provider: Option<Arc<dyn MetricProvider>>,
     pub background_services: Vec<(String, Arc<dyn BackgroundService>)>,
 }
 
@@ -87,6 +97,26 @@ impl RuntimeExtensions {
 
     pub fn with_admission_tls_source(mut self, source: Arc<dyn CertificateSource>) -> Self {
         self.admission_tls_source = Some(source);
+        self
+    }
+
+    pub fn with_mcp_hook(mut self, hook: Arc<dyn McpGovernanceHook>) -> Self {
+        self.mcp_hook = Some(hook);
+        self
+    }
+
+    pub fn with_operator_mutator(mut self, mutator: Arc<dyn ManifestMutator>) -> Self {
+        self.operator_mutator = Some(mutator);
+        self
+    }
+
+    pub fn with_acme_storage(mut self, storage: Arc<dyn AcmeStorage>) -> Self {
+        self.acme_storage = Some(storage);
+        self
+    }
+
+    pub fn with_metric_provider(mut self, provider: Arc<dyn MetricProvider>) -> Self {
+        self.metric_provider = Some(provider);
         self
     }
 
@@ -732,6 +762,167 @@ mod tests {
                 .count()
                 >= 3
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_extension_handles_authenticated_non_v1_paths_and_background_context_passes_shared()
+    -> anyhow::Result<()> {
+        struct NonV1Ext;
+        #[async_trait::async_trait]
+        impl AdminExtension for NonV1Ext {
+            fn handles_path(&self, path: &str) -> bool {
+                path == "/v2/enterprise/status" || path == "/healthz"
+            }
+            async fn handle(
+                &self,
+                req: &AdminRequest<'_>,
+                _shared: &Arc<crate::runtime::Shared>,
+            ) -> AdminResponse {
+                AdminResponse::json(
+                    200,
+                    &serde_json::json!({ "ok": true, "actor": req.identity.principal.name }),
+                )
+            }
+        }
+
+        struct StaticVerifier;
+        impl AuthVerifier for StaticVerifier {
+            fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {
+                if headers
+                    .get("x-enterprise-user")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("ops")
+                {
+                    AuthDecision::Authenticated(AuthIdentity {
+                        principal: Principal {
+                            name: "ops".into(),
+                            role: Role::Writer,
+                            namespaces: None,
+                        },
+                        agent_id: None,
+                        human_sponsor: None,
+                        auth_method: Some("enterprise_header".into()),
+                        groups: vec![],
+                    })
+                } else {
+                    AuthDecision::Abstain
+                }
+            }
+        }
+
+        struct NoopAudit;
+        impl AuditSink for NoopAudit {
+            fn record_with_sync(
+                &self,
+                _actor: &str,
+                _operation: &str,
+                _version: u64,
+                _result: &str,
+                _sync: bool,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let snap = crate::model::RuntimeSnapshot::empty(vec![crate::model::Listener::for_test(
+            "127.0.0.1:18098",
+            false,
+        )]);
+        let limits = crate::runtime::Limits::for_test();
+        let controls = Arc::new(crate::controls::Controls::new_with_verifier(
+            crate::diagnostics::Options::default(),
+            limits,
+            Some(Arc::new(StaticVerifier)),
+        )?);
+        let audit = Arc::new(Audit::from_sink(Arc::new(NoopAudit)));
+        let shared =
+            crate::runtime::Shared::for_test_with_extensions(snap, controls, audit.clone());
+        let admin = Arc::new(crate::diagnostics::Admin {
+            shared: shared.clone(),
+            audit,
+            extension: Some(Arc::new(NonV1Ext)),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let admin = admin.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let admin = admin.clone();
+                            async move {
+                                let mut session = ServerSession::from_request(req);
+                                let (parts, body) = admin.response(&mut session).await.into_parts();
+                                Ok::<_, std::convert::Infallible>(http::Response::from_parts(
+                                    parts,
+                                    http_body_util::Full::new(bytes::Bytes::from(body)),
+                                ))
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+
+        // 1. Built-in /healthz is NEVER shadowed by AdminExtension.
+        let r_health = client.get(format!("http://{addr}/healthz")).send().await?;
+        assert_eq!(r_health.status(), 200);
+        assert_eq!(r_health.text().await?, "ok\n");
+
+        // 2. Unauthenticated non-/v1 extension path fails closed with 401.
+        let r_unauth = client
+            .get(format!("http://{addr}/v2/enterprise/status"))
+            .send()
+            .await?;
+        assert_eq!(r_unauth.status(), 401);
+
+        // 3. Authenticated non-/v1 extension path succeeds with verified identity.
+        let r_ok = client
+            .get(format!("http://{addr}/v2/enterprise/status"))
+            .header("x-enterprise-user", "ops")
+            .send()
+            .await?;
+        assert_eq!(r_ok.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(&r_ok.bytes().await?)?;
+        assert_eq!(body["actor"], "ops");
+        srv.abort();
+
+        // 4. BackgroundContext passes Arc<Shared> to BackgroundService::start_with_context.
+        let saw_shared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct CtxCheck(Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl BackgroundService for CtxCheck {
+            async fn start(&self, mut shutdown: ShutdownWatch) {
+                let _ = shutdown.changed().await;
+            }
+            async fn start_with_context(&self, mut ctx: BackgroundContext) {
+                if ctx.shared.is_some() {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let _ = ctx.shutdown.changed().await;
+            }
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let svc = CtxCheck(saw_shared.clone());
+        let task = tokio::spawn(async move {
+            svc.start_with_context(BackgroundContext {
+                shutdown: rx,
+                shared: Some(shared),
+            })
+            .await;
+        });
+        tokio::task::yield_now().await;
+        let _ = tx.send(true);
+        task.await?;
+        assert!(saw_shared.load(std::sync::atomic::Ordering::Acquire));
         Ok(())
     }
 }

@@ -35,6 +35,8 @@ struct Validation {
         alias = "wellKnownCaCertificates"
     )]
     well_known_ca_certificates: Option<String>,
+    #[serde(default)]
+    subject_alt_names: Vec<serde_json::Value>,
 }
 fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Transport> {
     ensure!(
@@ -53,6 +55,10 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
         !spec.validation.hostname.starts_with('*')
             && super::routes::valid_hostname(&spec.validation.hostname),
         "invalid backend TLS hostname"
+    );
+    ensure!(
+        spec.validation.subject_alt_names.len() <= 32,
+        "BackendTLSPolicy supports at most 32 subjectAltNames"
     );
     let mut transport = Transport::default();
     transport.server_name = Some(spec.validation.hostname.clone());
@@ -84,10 +90,18 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
             let object = find(resources, kind, namespace, &reference.name)
                 .context("InvalidCACertificateRef: CA object is missing")?;
             let ca = match kind {
-                "ConfigMap" => object.data["data"]["ca.crt"]
-                    .as_str()
-                    .context("InvalidCACertificateRef: ca.crt missing")?
-                    .to_owned(),
+                "ConfigMap" => {
+                    if let Some(s) = object.data["data"]["ca.crt"].as_str() {
+                        s.to_owned()
+                    } else if let Some(b64_raw) = object.data["binaryData"]["ca.crt"].as_str() {
+                        let decoded = openssl::base64::decode_block(b64_raw.trim())
+                            .context("InvalidCACertificateRef: binaryData ca.crt base64")?;
+                        String::from_utf8(decoded)
+                            .context("InvalidCACertificateRef: binaryData ca.crt must be UTF-8")?
+                    } else {
+                        anyhow::bail!("InvalidCACertificateRef: ca.crt missing");
+                    }
+                }
                 "Secret" => {
                     let secret: k8s_openapi::api::core::v1::Secret =
                         serde_json::from_value(serde_json::to_value(object)?)?;

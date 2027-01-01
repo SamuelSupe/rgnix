@@ -156,6 +156,8 @@ pub struct TrafficRollback {
     pub window_seconds: u64,
     #[serde(default)]
     pub max_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub latency_percentile: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -484,6 +486,7 @@ pub(super) fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
                 error_percent: r.error_percent,
                 window_seconds: r.window_seconds,
                 max_p95_ms: r.max_p95_ms,
+                latency_percentile: r.latency_percentile,
             }),
             steps: t
                 .steps

@@ -82,8 +82,8 @@ pub(super) fn apply(
                 s.settings.security.external = None;
             } else {
                 ensure!(
-                    (1..=3).contains(&n.args.len()),
-                    "auth request expects URL [timeout=3s] [headers=x-user,x-tenant]"
+                    (1..=5).contains(&n.args.len()),
+                    "auth request expects URL [timeout=3s] [headers=x-user,x-tenant] [method=GET|POST|HEAD] [forward_headers=x-api-key]"
                 );
                 let mut auth = crate::security::External {
                     url: n.args[0].clone(),
@@ -95,7 +95,19 @@ pub(super) fn apply(
                     if let Some(v) = arg.strip_prefix("timeout=") {
                         auth.timeout = duration(v)?;
                     } else if let Some(v) = arg.strip_prefix("headers=") {
-                        auth.response_headers = v.split(',').map(str::to_ascii_lowercase).collect();
+                        auth.response_headers = v
+                            .split(',')
+                            .map(|h| h.trim().to_ascii_lowercase())
+                            .filter(|h| !h.is_empty())
+                            .collect();
+                    } else if let Some(v) = arg.strip_prefix("method=") {
+                        auth.method = Some(v.to_ascii_uppercase());
+                    } else if let Some(v) = arg.strip_prefix("forward_headers=") {
+                        auth.forward_headers = v
+                            .split(',')
+                            .map(|h| h.trim().to_ascii_lowercase())
+                            .filter(|h| !h.is_empty())
+                            .collect();
                     } else {
                         bail!("unknown auth option {arg}");
                     }

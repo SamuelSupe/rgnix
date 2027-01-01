@@ -103,8 +103,10 @@ fn min_remaining_secs_verified(
             check(cert);
         }
     }
-    let max_secs =
-        crate::runtime::env_parse_clamped("RGNIX_MTLS_VERIFY_CACHE_MAX_SECS", 60i64, 0, 86_400);
+    static MAX_SECS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let max_secs = *MAX_SECS.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_MTLS_VERIFY_CACHE_MAX_SECS", 60i64, 0, 86_400)
+    });
     min_secs.clamp(0, max_secs)
 }
 fn set_verify_store_shared(ssl: &mut SslRef, store: &X509StoreRef) -> Result<()> {

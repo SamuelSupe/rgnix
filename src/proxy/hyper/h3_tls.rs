@@ -398,21 +398,25 @@ pub(super) fn config(
     let crypto = ServerCrypto::new(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    let max_bidi =
-        crate::runtime::env_parse_clamped("RGNIX_H3_MAX_BIDI_STREAMS", 128u32, 1, 65_536);
-    let max_uni = crate::runtime::env_parse_clamped("RGNIX_H3_MAX_UNI_STREAMS", 16u32, 1, 65_536);
-    let stream_win = crate::runtime::env_parse_clamped(
-        "RGNIX_H3_STREAM_WINDOW_BYTES",
-        1024 * 1024u32,
-        64 * 1024,
-        64 * 1024 * 1024,
-    );
-    let conn_win = crate::runtime::env_parse_clamped(
-        "RGNIX_H3_CONN_WINDOW_BYTES",
-        8 * 1024 * 1024u32,
-        256 * 1024,
-        256 * 1024 * 1024,
-    );
+    static H3_LIMITS: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
+    let &(max_bidi, max_uni, stream_win, conn_win) = H3_LIMITS.get_or_init(|| {
+        (
+            crate::runtime::env_parse_clamped("RGNIX_H3_MAX_BIDI_STREAMS", 128u32, 1, 65_536),
+            crate::runtime::env_parse_clamped("RGNIX_H3_MAX_UNI_STREAMS", 16u32, 1, 65_536),
+            crate::runtime::env_parse_clamped(
+                "RGNIX_H3_STREAM_WINDOW_BYTES",
+                1024 * 1024u32,
+                64 * 1024,
+                64 * 1024 * 1024,
+            ),
+            crate::runtime::env_parse_clamped(
+                "RGNIX_H3_CONN_WINDOW_BYTES",
+                8 * 1024 * 1024u32,
+                256 * 1024,
+                256 * 1024 * 1024,
+            ),
+        )
+    });
     transport.max_concurrent_bidi_streams(max_bidi.into());
     transport.max_concurrent_uni_streams(max_uni.into());
     transport.stream_receive_window(stream_win.into());

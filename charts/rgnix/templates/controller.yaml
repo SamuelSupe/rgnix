@@ -61,9 +61,23 @@
 {{- if and .Values.requireMultipleNodes (lt (int .Values.replicaCount) 2) }}
 {{- fail "requireMultipleNodes requires at least two replicas" }}
 {{- end }}
-{{- $opDp := mergeOverwrite (dict "replicas" 2 "createDefaultConfig" false "image" "" "imagePullPolicy" "" "imagePullSecrets" (list) "serviceAccountName" "" "serviceAccountAnnotations" (dict) "listenHost" "" "resources" (dict) "podSecurityContext" (dict) "env" (list) "volumes" (list) "volumeMounts" (list) "strategy" (dict) "minReadySeconds" nil "probes" (dict) "nodeSelector" (dict) "tolerations" (list) "affinity" (dict) "topologySpreadConstraints" (list) "priorityClassName" "" "podAnnotations" (dict) "autoscaling" (dict) "pdb" (dict) "shutdown" (dict) "service" (dict) "runtime" (dict)) (dig "dataPlane" (dict) (default dict .Values.operator)) }}
+{{- $opDp := mergeOverwrite (dict "replicas" 2 "createDefaultConfig" false "adminPort" nil "serviceAccountNamespaces" (list) "image" "" "imagePullPolicy" "" "imagePullSecrets" (list) "serviceAccountName" "" "serviceAccountAnnotations" (dict) "listenHost" "" "resources" (dict) "podSecurityContext" (dict) "env" (list) "volumes" (list) "volumeMounts" (list) "strategy" (dict) "minReadySeconds" nil "probes" (dict) "nodeSelector" (dict) "tolerations" (list) "affinity" (dict) "topologySpreadConstraints" (list) "priorityClassName" "" "podAnnotations" (dict) "autoscaling" (dict) "pdb" (dict) "shutdown" (dict) "service" (dict) "runtime" (dict)) (dig "dataPlane" (dict) (default dict .Values.operator)) }}
 {{- $dpServiceAccount := default (printf "%s-dataplane" .Release.Name) $opDp.serviceAccountName }}
+{{- $opDpAdminPort := default $adminContainerPort $opDp.adminPort }}
+{{- $opDpSaNamespaces := default (list) $opDp.serviceAccountNamespaces }}
+{{- $controllerName := default "" .Values.controllerName }}
+{{- $fieldManager := default "" .Values.fieldManager }}
+{{- $binaryName := default "rgnix" .Values.binaryName }}
+{{- $clusterDomain := default "" .Values.clusterDomain }}
+{{- $createIngressClass := true }}
+{{- if hasKey .Values "createIngressClass" }}
+{{- $createIngressClass = .Values.createIngressClass }}
+{{- end }}
 {{- $watchNamespaces := default (list) .Values.watchNamespaces | uniq }}
+{{- $rbacCreate := true }}
+{{- if hasKey (default dict .Values.rbac) "create" }}
+{{- $rbacCreate = .Values.rbac.create }}
+{{- end }}
 {{- $allowClusterWideWatch := true }}
 {{- if hasKey (default dict .Values.rbac) "allowClusterWideWatch" }}
 {{- $allowClusterWideWatch = .Values.rbac.allowClusterWideWatch }}
@@ -78,7 +92,7 @@
 {{- end }}
 {{- $splitNamedSecrets := gt (len $allowedSecretNames) 0 }}
 {{- $pluginTrustCm := dig "pluginTrustConfigMap" (dict "name" "" "key" "plugin-trust.json") $tenancy }}
-{{- $dpNamespaces := ternary $watchNamespaces (list .Release.Namespace) (gt (len $watchNamespaces) 0) }}
+{{- $dpNamespaces := ternary $watchNamespaces (concat (list .Release.Namespace) $opDpSaNamespaces | uniq) (gt (len $watchNamespaces) 0) }}
 {{- $operatorCrossNs := dig "operatorCrossNamespaceWatch" false (default dict .Values.rbac) }}
 {{- $isolateDpNs := and (eq .Values.mode "operator") (gt (len $watchNamespaces) 0) (not $operatorCrossNs) }}
 {{- $opDpHasOverrides := or $opDp.createDefaultConfig (ne $opDp.image "") (ne $opDp.imagePullPolicy "") (gt (len $opDp.imagePullSecrets) 0) (gt (len $opDp.resources) 0) (gt (len $opDp.podSecurityContext) 0) (gt (len $opDp.env) 0) (gt (len $opDp.volumes) 0) (gt (len $opDp.volumeMounts) 0) (gt (len $opDp.strategy) 0) (ne $opDp.minReadySeconds nil) (gt (len $opDp.probes) 0) (gt (len $opDp.nodeSelector) 0) (gt (len $opDp.tolerations) 0) (gt (len $opDp.affinity) 0) (gt (len $opDp.topologySpreadConstraints) 0) (ne $opDp.priorityClassName "") (gt (len $opDp.podAnnotations) 0) (gt (len $opDp.autoscaling) 0) (gt (len $opDp.pdb) 0) (gt (len $opDp.shutdown) 0) (gt (len $opDp.service) 0) (gt (len $opDp.runtime) 0) }}
@@ -107,6 +121,7 @@ automountServiceAccountToken: {{ $sa.automountServiceAccountToken }}
 {{- end }}
 ---
 {{- end }}
+{{- if $rbacCreate }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -226,7 +241,9 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
+{{- end }}
 {{- if eq .Values.mode "operator" }}
+{{- if $rbacCreate }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -259,7 +276,9 @@ subjects:
   - kind: ServiceAccount
     name: {{ $saName }}
     namespace: {{ .Release.Namespace | quote }}
+{{- end }}
 {{- range $dpNamespaces }}
+{{- if $sa.create }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -270,6 +289,8 @@ metadata:
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+{{- end }}
+{{- if $rbacCreate }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -351,6 +372,8 @@ subjects:
     namespace: {{ . | quote }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- if $rbacCreate }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -360,9 +383,6 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gatewayclasses]
     verbs: [get, list, watch]
-  - apiGroups: [gateway.networking.k8s.io]
-    resources: [gatewayclasses/status]
-    verbs: [get, patch]
   - apiGroups: [""]
     resources: [namespaces]
     verbs: [get, list, watch]
@@ -418,7 +438,9 @@ subjects:
   {{- end }}
 {{- end }}
 {{- end }}
+{{- end }}
 {{- else }}
+{{- if $rbacCreate }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -467,8 +489,10 @@ subjects:
     name: {{ $saName }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
+{{- end }}
 ---
 {{- if eq .Values.mode "ingress" }}
+{{- if $createIngressClass }}
 apiVersion: networking.k8s.io/v1
 kind: IngressClass
 metadata:
@@ -476,7 +500,8 @@ metadata:
   annotations:
     ingressclass.kubernetes.io/is-default-class: {{ .Values.defaultIngressClass | quote }}
 spec:
-  controller: rgnix.io/ingress-controller
+  controller: {{ default "rgnix.io/ingress-controller" $controllerName | quote }}
+{{- end }}
 {{- else }}
 {{- if $gateway.createClass }}
 apiVersion: gateway.networking.k8s.io/v1
@@ -484,7 +509,7 @@ kind: GatewayClass
 metadata:
   name: {{ default "rgnix" $gateway.className | quote }}
 spec:
-  controllerName: rgnix.io/gateway-controller
+  controllerName: {{ default "rgnix.io/gateway-controller" $controllerName | quote }}
   {{- if and (eq .Values.mode "operator") $opDpHasOverrides }}
   parametersRef:
     group: rgnix.io
@@ -720,7 +745,7 @@ spec:
             - {{ printf "--service-account=%s" $dpServiceAccount | quote }}
             - {{ printf "--replicas=%.0f" (float64 $opDp.replicas) | quote }}
             - {{ printf "--service-type=%s" (default "LoadBalancer" $service.type) | quote }}
-            - {{ printf "--admin-port=%.0f" (float64 $adminContainerPort) | quote }}
+            - {{ printf "--admin-port=%.0f" (float64 $opDpAdminPort) | quote }}
             - {{ printf "--admin-listen=%s" $adminListen | quote }}
             - {{ printf "--report-replicas=%v" .Values.reportReplicas | quote }}
             - {{ printf "--lease-namespace=%s" .Release.Namespace | quote }}
@@ -730,6 +755,18 @@ spec:
             {{- end }}
             {{- if ne $secretLabelSelector "" }}
             - {{ printf "--secret-label-selector=%s" $secretLabelSelector | quote }}
+            {{- end }}
+            {{- range $allowedSecretNames }}
+            - {{ printf "--allowed-secret-name=%s" . | quote }}
+            {{- end }}
+            {{- if ne $controllerName "" }}
+            - {{ printf "--controller-name=%s" $controllerName | quote }}
+            {{- end }}
+            {{- if ne $fieldManager "" }}
+            - {{ printf "--field-manager=%s" $fieldManager | quote }}
+            {{- end }}
+            {{- if ne $binaryName "rgnix" }}
+            - {{ printf "--data-plane-binary-name=%s" $binaryName | quote }}
             {{- end }}
             {{- range $watchNamespaces }}
             - {{ printf "--watch-namespace=%s" . | quote }}
@@ -747,6 +784,12 @@ spec:
             - ingress
             - {{ printf "--ingress-class=%s" .Values.ingressClass | quote }}
             {{- end }}
+            {{- if ne $controllerName "" }}
+            - {{ printf "--controller-name=%s" $controllerName | quote }}
+            {{- end }}
+            {{- if ne $fieldManager "" }}
+            - {{ printf "--field-manager=%s" $fieldManager | quote }}
+            {{- end }}
             - {{ printf "--http-listen=%s" $httpListen | quote }}
             - {{ printf "--https-listen=%s" $httpsListen | quote }}
             - {{ printf "--admin=%s" $adminListen | quote }}
@@ -755,6 +798,9 @@ spec:
             {{- end }}
             {{- if ne $secretLabelSelector "" }}
             - {{ printf "--secret-label-selector=%s" $secretLabelSelector | quote }}
+            {{- end }}
+            {{- range $allowedSecretNames }}
+            - {{ printf "--allowed-secret-name=%s" . | quote }}
             {{- end }}
             - {{ printf "--publish-service=%s/%s" .Release.Namespace .Release.Name | quote }}
             {{- if $rolloutMetricsSecret.name }}
@@ -894,6 +940,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if ne $clusterDomain "" }}
+            - name: RGNIX_K8S_CLUSTER_DOMAIN
+              value: {{ $clusterDomain | quote }}
+            {{- end }}
             {{- with $experiments := $metrics.experiments }}
             {{- if and (hasKey . "enabled") (not (kindIs "bool" .enabled)) }}
             {{- fail "metrics.experiments.enabled must be a boolean" }}
@@ -1039,9 +1089,9 @@ spec:
             preStop:
               exec:
                 {{- if and (ne .Values.mode "operator") $shutdown.enabled }}
-                command: ["rgnix", "drain-wait", "--file", {{ $drainFile | quote }}, "--sleep", {{ printf "%v" $shutdown.preStopSeconds | quote }}]
+                command: [{{ $binaryName | quote }}, "drain-wait", "--file", {{ $drainFile | quote }}, "--sleep", {{ printf "%v" $shutdown.preStopSeconds | quote }}]
                 {{- else }}
-                command: ["rgnix", "drain-wait", "--sleep", {{ printf "%v" $shutdown.defaultPreStopSeconds | quote }}]
+                command: [{{ $binaryName | quote }}, "drain-wait", "--sleep", {{ printf "%v" $shutdown.defaultPreStopSeconds | quote }}]
                 {{- end }}
           {{- if ne .Values.mode "operator" }}
           volumeMounts:
@@ -1345,7 +1395,8 @@ webhooks:
         expression: >-
           {{- if eq .Values.mode "gateway" }}
           [object, oldObject].exists(o, o != null &&
-            (request.kind.group == 'rgnix.io' && request.kind.kind in ['RoutePolicy', 'SecurityPolicy'] ?
+            ((request.kind.group == 'rgnix.io' && request.kind.kind in ['RoutePolicy', 'SecurityPolicy', 'GatewayProxyConfig']) ||
+              request.kind.kind in ['BackendTLSPolicy', 'ReferenceGrant'] ?
               true :
               request.kind.kind == 'Gateway' ?
                 o.metadata.namespace == {{ .Release.Namespace | squote }} && o.metadata.name == {{ default .Release.Name $gateway.name | squote }} :
@@ -1387,12 +1438,17 @@ webhooks:
       - apiGroups: [gateway.networking.k8s.io]
         apiVersions: [v1, v1alpha2]
         operations: [CREATE, UPDATE]
-        resources: [grpcroutes]
+        resources: [grpcroutes, tlsroutes, tcproutes]
+        scope: Namespaced
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: [v1, v1beta1, v1alpha3]
+        operations: [CREATE, UPDATE]
+        resources: [backendtlspolicies, referencegrants]
         scope: Namespaced
       - apiGroups: [rgnix.io]
         apiVersions: [v1beta1, v1alpha1]
         operations: [CREATE, UPDATE]
-        resources: [routepolicies, securitypolicies]
+        resources: [routepolicies, securitypolicies, gatewayproxyconfigs]
         scope: Namespaced
       {{- else }}
       - apiGroups: [networking.k8s.io]

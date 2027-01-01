@@ -1,5 +1,6 @@
 {{- $xdp := default dict .Values.xdp }}
 {{- if $xdp.enabled }}
+{{- $binaryName := default "rgnix" .Values.binaryName }}
 {{- $xdpBan := mergeOverwrite (dict "enabled" false "hostPath" "/run/rgnix-xdp-bans" "filename" "ban.sock") (dig "banSocket" (dict) $xdp) }}
 {{- $xdpHostPaths := mergeOverwrite (dict "bpf" "/sys/fs/bpf" "locks" "/run/rgnix-xdp" "history" "/var/lib/rgnix-xdp") (dig "hostPaths" (dict) $xdp) }}
 {{- $xdpProbes := mergeOverwrite (dict "readiness" (dict "periodSeconds" 5) "liveness" (dict "periodSeconds" 10)) (dig "probes" (dict) $xdp) }}
@@ -150,14 +151,14 @@ spec:
             {{- toYaml .Values.xdp.resources | nindent 12 }}
           readinessProbe:
             exec:
-              command: [rgnix, xdp, status, --ready, --admin, {{ .Values.xdp.admin | quote }}]
+              command: [{{ $binaryName | quote }}, xdp, status, --ready, --admin, {{ .Values.xdp.admin | quote }}]
             periodSeconds: {{ dig "readiness" "periodSeconds" 5 $xdpProbes }}
             {{- with (dig "readiness" "timeoutSeconds" nil $xdpProbes) }}
             timeoutSeconds: {{ . }}
             {{- end }}
           livenessProbe:
             exec:
-              command: [rgnix, xdp, status, --health, --admin, {{ .Values.xdp.admin | quote }}]
+              command: [{{ $binaryName | quote }}, xdp, status, --health, --admin, {{ .Values.xdp.admin | quote }}]
             periodSeconds: {{ dig "liveness" "periodSeconds" 10 $xdpProbes }}
             {{- with (dig "liveness" "timeoutSeconds" nil $xdpProbes) }}
             timeoutSeconds: {{ . }}

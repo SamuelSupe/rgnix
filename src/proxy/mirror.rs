@@ -7,8 +7,9 @@ use http::header::{HeaderName, HeaderValue};
 use std::{sync::OnceLock, time::Duration};
 
 pub(crate) const MIRROR_LOOP_HEADER: &str = "x-rgnix-mirror-hop";
+pub(crate) const MAX_MIRROR_TIMEOUT_MS: u64 = 60_000;
 
-fn max_mirror_body_bytes() -> usize {
+pub(crate) fn max_mirror_body_bytes() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
         crate::runtime::env_parse_clamped(
@@ -365,14 +366,27 @@ impl Proxy {
             return inc(&self.shared.telemetry, "skipped");
         }
         if grpc {
-            // Untrusted `Content-Type: application/grpc` must never suppress Active Defense
-            // forensic mirroring; only skip non-forensic shadow/rollout targets.
-            sel.retain(|t| {
-                dropped(&t.0, t.4, "protocol");
-                t.4
+            static ALLOW_UNARY_GRPC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_grpc = *ALLOW_UNARY_GRPC.get_or_init(|| {
+                std::env::var("RGNIX_MIRROR_ALLOW_UNARY_GRPC")
+                    .ok()
+                    .is_some_and(|v| {
+                        matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
             });
-            if sel.is_empty() {
-                return inc(&self.shared.telemetry, "skipped");
+            if !allow_grpc {
+                // Untrusted `Content-Type: application/grpc` must never suppress Active Defense
+                // forensic mirroring; only skip non-forensic shadow/rollout targets by default.
+                sel.retain(|t| {
+                    dropped(&t.0, t.4, "protocol");
+                    t.4
+                });
+                if sel.is_empty() {
+                    return inc(&self.shared.telemetry, "skipped");
+                }
             }
         }
         let global = self.shared.mirrors.clone().try_acquire_owned();

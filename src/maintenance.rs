@@ -187,12 +187,18 @@ impl Maintenance {
                         let offset = health_cursor % due_health.len();
                         due_health.rotate_left(offset);
                         health_cursor = health_cursor.wrapping_add(health_limit);
-                        let per_backend_cap = crate::runtime::env_parse_clamped(
-                            "RGNIX_MAX_CONCURRENT_HEALTH_PROBES_PER_BACKEND",
-                            health_limit,
-                            1,
-                            health_limit,
-                        );
+                        static PER_BACKEND_CAP: std::sync::OnceLock<usize> =
+                            std::sync::OnceLock::new();
+                        let per_backend_cap = *PER_BACKEND_CAP
+                            .get_or_init(|| {
+                                crate::runtime::env_parse_clamped(
+                                    "RGNIX_MAX_CONCURRENT_HEALTH_PROBES_PER_BACKEND",
+                                    health_limit,
+                                    1,
+                                    health_limit,
+                                )
+                            })
+                            .min(&health_limit);
                         let per_backend = (health_limit / due_health.len().max(1))
                             .clamp(1, per_backend_cap);
                         for (ptr, backend) in due_health {
@@ -296,6 +302,7 @@ mod tests {
             interval: Duration::from_secs(1),
             timeout: Duration::from_millis(500),
             status: 200,
+            ..Default::default()
         });
         let fast_hc = Arc::new(fast_hc);
 
@@ -406,6 +413,7 @@ mod tests {
                 interval: Duration::from_secs(10),
                 timeout: Duration::from_secs(2),
                 status: 200,
+                ..Default::default()
             });
             let backend = Arc::new(backend);
             snapshot.backends.insert(format!("up-{i}"), backend.clone());

@@ -22,6 +22,10 @@ let extensions = RuntimeExtensions::new()
     .with_admin_extension(Arc::new(my_admin_routes))
     .with_admission_hook(Arc::new(my_admission_policy))
     .with_admin_tls_source(Arc::new(my_spiffe_cert_source))
+    .with_mcp_hook(Arc::new(my_mcp_governance))
+    .with_operator_mutator(Arc::new(my_gateway_manifest_mutator))
+    .with_acme_storage(Arc::new(my_shared_acme_storage))
+    .with_metric_provider(Arc::new(my_prometheus_provider))
     .with_background_service("kms-rotator", Arc::new(my_bg_task));
 
 serve_with_extensions(
@@ -40,9 +44,9 @@ serve_with_extensions(
 
 ### 复用内置 CLI（`rgnix::cli`）
 
-下游二进制无需复制 `src/main.rs`：可直接解析 `rgnix::ext::Cli`（或嵌入 `rgnix::ext::Command`），并通过 `rgnix::ext::run_cli_with_extensions(cli, extensions, mcp_hook)` 执行，自动将 `RuntimeExtensions` 与 `McpGovernanceHook` 透传至 `serve`、`gateway`、`ingress`、`mcp`、`defense` 与 `history` 子命令。
+下游二进制无需复制 `src/main.rs`：可直接解析 `rgnix::ext::Cli`（或嵌入 `rgnix::ext::Command`），并通过 `rgnix::ext::run_cli_with_runtime_extensions(cli, extensions)`（或 `run_cli_with_extensions(cli, extensions, mcp_hook)`）执行，自动将 `RuntimeExtensions` 透传至所有有状态子命令：`serve`、`gateway`、`ingress`、`operator`、`xdp`、`migrate`、`mcp`、`defense` 与 `history`。
 
-若需与开源 `rgnix` 在同一 Kubernetes 集群共存，`rgnix operator`、`rgnix gateway` 与 `rgnix ingress` 支持通过 `--controller-name`（`RGNIX_CONTROLLER_NAME` / `RGNIX_INGRESS_CONTROLLER_NAME`）与 `--field-manager`（`RGNIX_OPERATOR_FIELD_MANAGER`）自定义控制器标识与 SSA 归属。
+为支持多发行版 Kubernetes 共存与最小权限 RBAC，`rgnix operator`、`rgnix gateway`、`rgnix ingress`、`rgnix mcp`、`rgnix rgl wait` 与 `rgnix defense` 均支持 `--controller-name`（`RGNIX_CONTROLLER_NAME` / `RGNIX_INGRESS_CONTROLLER_NAME`）、`--field-manager`（`RGNIX_FIELD_MANAGER` / `RGNIX_OPERATOR_FIELD_MANAGER` / `RGNIX_DEFENSE_FIELD_MANAGER`）、`--allowed-secret-name`（`RGNIX_ALLOWED_SECRET_NAMES`，按具名 `GET` 轮询而非集合 `LIST`/`WATCH`）及 `--no-gateway-class-status`（Operator 自动下发至数据面 Pod）。
 
 ## 扩展接缝一览
 
@@ -82,14 +86,16 @@ serve_with_extensions(
 
 ### 5. 自定义 Admin 路由与控制台（`AdminExtension`）
 
-通过 `RuntimeExtensions::with_admin_extension(...)` 在既有 Admin 监听上挂载自定义 `/v1/*` 路由（如审批单、审计链校验等），自动继承身份认证、请求/响应体上限与 `AuditSink` 审计闭环，并支持以相同的 hash-pinned CSP 安全头替换 `/ui` 控制台页面。内置 `/v1/*` 路由始终优先于扩展路由。
+通过 `RuntimeExtensions::with_admin_extension(...)` 在既有 Admin 监听上挂载自定义认证路由（支持 `/v1/*` 及非内置前缀如 `/v2/*`、`/api/*`），自动继承身份认证、请求/响应体上限与 `AuditSink` 审计闭环，并支持以相同的 hash-pinned CSP 安全头替换 `/ui` 控制台页面（自动为所有内联 `<script>` / `<script type="module">` 块计算 SHA-256 哈希）。内置 `/healthz`、`/readyz`、`/metrics`、`/ui` 与 `/v1/*` 路由始终优先于扩展路由。
 
-### 6. 准入校验、动态证书源与后台服务（`AdmissionHook`、`CertificateSource`、`BackgroundService`）
+### 6. 准入校验、动态证书源与控制面扩展（`AdmissionHook`、`CertificateSource`、`BackgroundService`、`ManifestMutator`、`AcmeStorage`、`MetricProvider`）
 
-- **`AdmissionHook`**：在内置 Gateway/Ingress 准入校验通过后执行追加策略检查，支持合并警告或返回自定义拒绝码，且所有准入放行/拒绝决策都会自动写入 `AuditSink`。
-- **`CertificateSource`**：为 Admin 与 Admission 监听提供无落盘证书/私钥热加载（如 Vault PKI、SPIFFE Workload API 或 KMS）。
-- **`BackgroundService`**：通过 `with_background_service(name, svc)` 注册自定义异步控制面任务，直接并入 `ControlGroup` 并共享 `ShutdownWatch` 优雅退出。
-- **独立模式 Defense 历史加固**：`defense::cli::WriteGuard` 支持 `with_history_cipher(...)` 与 `with_audit_sink(...)`，并配备 `flock` 互斥锁，让独立模式 WAF 策略备份与回滚享有同等加密与审计保障。
+- **`AdmissionHook`**：覆盖 `Gateway`、`HTTPRoute`、`GRPCRoute`、`TLSRoute`、`TCPRoute`、`BackendTLSPolicy`、`ReferenceGrant`、`RoutePolicy`、`SecurityPolicy`、`GatewayProxyConfig` 与 `Ingress` 的 `CREATE`/`UPDATE`/`DELETE` 请求，支持合并警告或返回自定义拒绝码，且所有准入放行/拒绝决策都会自动写入 `AuditSink`。
+- **`CertificateSource`**：为 Admin、Admission、Operator 与 XDP 管理监听提供无落盘证书/私钥热加载（如 Vault PKI、SPIFFE Workload API 或 KMS）。
+- **`BackgroundService` 与 `BackgroundContext`**：通过 `with_background_service(name, svc)` 注册自定义异步控制面任务，共享 `ControlGroup` 与 `ShutdownWatch` 优雅退出；覆写 `start_with_context(ctx)` 即可通过 `ctx.shared`（`Option<Arc<Shared>>`）读取运行态快照与指标。
+- **`ManifestMutator` 与 `DesiredGatewayResources`**：通过 `with_operator_mutator(...)` 在 Operator 执行 Server-Side Apply 之前自定义数据面 Deployment/Service/HPA/PDB 清单。
+- **`AcmeStorage` 与 `MetricProvider`**：分别支持分布式/加密 ACME 账户与证书存储（`with_acme_storage(...)`，默认 `FileAcmeStorage`）及自定义发布指标门禁评估器（`with_metric_provider(...)`）。
+- **独立模式 Defense 与 XDP 历史加固**：`defense::cli::WriteGuard` 与 `xdp` 历史日志均支持 `HistoryCipher`、`AuditSink`、`flock` 互斥锁与 `0o600` 原子落盘。
 
 ## 环境变量注册表与 `GatewayProxyConfig` 安全边界
 

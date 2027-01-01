@@ -112,7 +112,10 @@ fn base_options() -> controller::Options {
         upload_temp_dir: None,
         artifact_policy: Default::default(),
         secret_label_selector: None,
+        allowed_secret_names: vec![],
         controller_name: None,
+        field_manager: None,
+        manage_gateway_class_status: true,
     }
 }
 
@@ -709,6 +712,7 @@ async fn ce22_h3_rejects_conflicting_content_length_and_ext_auth_preserves_split
         pool: None,
         timeout: Duration::from_secs(2),
         response_headers: vec![],
+        ..Default::default()
     };
     let rdata = RequestData {
         method: "GET".into(),

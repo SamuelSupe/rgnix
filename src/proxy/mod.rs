@@ -1,7 +1,7 @@
 mod completion;
 pub(crate) mod hyper;
 pub mod l4;
-mod mirror;
+pub(crate) mod mirror;
 pub(crate) mod planning;
 mod policy;
 pub(crate) mod static_files;

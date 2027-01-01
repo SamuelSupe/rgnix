@@ -93,6 +93,7 @@ fn prop_b50_b53_rollout_window_matches_exact_sorted_p95_oracle() {
                     error_percent: case.error_percent,
                     window_seconds: 600,
                     max_p95_ms: Some(case.max_p95_ms),
+                    latency_percentile: None,
                 }),
                 steps: vec![],
                 cohort: None,
@@ -492,6 +493,7 @@ fn prop_formal_rollout_fleet_quorum_freshness_state_machine() {
             error_percent,
             window_seconds,
             max_p95_ms: Some(100),
+            latency_percentile: None,
         }),
         steps: vec![
             Step {

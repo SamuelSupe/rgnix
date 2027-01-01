@@ -234,6 +234,7 @@ pub(super) fn apply_spec_fields(
                 interval,
                 timeout,
                 status,
+                ..Default::default()
             });
         } else if up.health_interval.is_some()
             || up.health_timeout.is_some()

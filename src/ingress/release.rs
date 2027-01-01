@@ -341,11 +341,15 @@ async fn reconcile_with_states<'a>(
         )
     };
     let patch = serde_json::json!({"metadata":{"resourceVersion":current.resource_version(),"annotations":{key:value}}});
+    let pp = kube::api::PatchParams {
+        field_manager: Some("rgnix-rollout".into()),
+        ..Default::default()
+    };
     tokio::time::timeout(
-        Duration::from_secs(3),
+        super::k8s::k8s_api_timeout(),
         api_with_version(client.clone(), &namespace, kind, version)?.patch(
             &name,
-            &Default::default(),
+            &pp,
             &kube::api::Patch::Merge(&patch),
         ),
     )

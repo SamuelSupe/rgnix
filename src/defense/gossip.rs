@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::Path,
     sync::{Arc, RwLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::{net::UdpSocket, sync::mpsc};
 
@@ -33,7 +33,7 @@ const MAX_INVALID_PER_SRC_PER_SEC: u32 = 200;
 const MAX_GLOBAL_INVALID_PER_SEC: u32 = 2_000;
 const MAX_TRACKED_INVALID_SRCS: usize = 128;
 
-fn max_clock_skew_secs() -> u64 {
+pub(crate) fn max_clock_skew_secs() -> u64 {
     static SKEW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SKEW.get_or_init(|| {
         crate::runtime::env_parse_clamped(
@@ -133,10 +133,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[inline]
 pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::controls::now_unix_secs().max(0) as u64
 }
 
 /// Loads a shared defense cluster secret file (32..=4096 bytes) and hashes it to a 32B key.
@@ -1087,21 +1084,16 @@ pub async fn run_gossip_loop_with_rate_limiter(
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let flush_ms = std::env::var("RGNIX_RATELIMIT_GOSSIP_FLUSH_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|v| v.clamp(20, 2000))
-        .unwrap_or(100);
-    let heartbeat_ms = std::env::var("RGNIX_GOSSIP_HEARTBEAT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|v| v.clamp(50, 60_000))
-        .unwrap_or(5_000);
-    let peer_ttl_ms = std::env::var("RGNIX_GOSSIP_PEER_TTL_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|v| v.clamp(150, 300_000))
-        .unwrap_or(DEFAULT_PEER_LIVENESS_TTL.as_millis() as u64);
+    let flush_ms =
+        crate::runtime::env_parse_clamped("RGNIX_RATELIMIT_GOSSIP_FLUSH_MS", 100u64, 20, 2000);
+    let heartbeat_ms =
+        crate::runtime::env_parse_clamped("RGNIX_GOSSIP_HEARTBEAT_MS", 5_000u64, 50, 60_000);
+    let peer_ttl_ms = crate::runtime::env_parse_clamped(
+        "RGNIX_GOSSIP_PEER_TTL_MS",
+        DEFAULT_PEER_LIVENESS_TTL.as_millis() as u64,
+        150,
+        300_000,
+    );
     run_gossip_loop_with_intervals(
         socket,
         secret,

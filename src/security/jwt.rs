@@ -14,7 +14,6 @@ use std::{
         Arc, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const JWT_CACHE_SHARDS: usize = 16;
@@ -74,11 +73,25 @@ const MAX_JWT_CLAIM_VALUE_BYTES_CEILING: usize = 64 * 1024;
 pub const DEFAULT_JWT_LEEWAY_SECS: u64 = 5;
 const MAX_JWT_LEEWAY_SECS: u64 = 300;
 
-pub fn is_supported_algorithm(alg: &str) -> bool {
+fn is_single_supported_algorithm(alg: &str) -> bool {
     matches!(
         alg,
         "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "EdDSA"
     )
+}
+
+pub fn is_supported_algorithm(alg: &str) -> bool {
+    let mut count = 0usize;
+    for part in alg.split(',').map(str::trim) {
+        if !is_single_supported_algorithm(part) {
+            return false;
+        }
+        count += 1;
+        if count > 9 {
+            return false;
+        }
+    }
+    count > 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,9 +187,7 @@ thread_local! {
 
 #[inline]
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    crate::controls::now_unix_secs()
 }
 
 fn parse_numeric_date_claim(val: &serde_json::Value, name: &str, round_up: bool) -> Result<i64> {
@@ -213,6 +224,7 @@ pub struct Jwt {
     id: u64,
     pub spec: Spec,
     ca_pem: Option<String>,
+    ca_client: OnceLock<std::result::Result<reqwest::Client, String>>,
     digest: String,
     limits: JwtLimits,
     max_token_bytes: usize,
@@ -223,9 +235,8 @@ pub struct Jwt {
     last_refreshed_ns: AtomicU64,
 }
 struct Keys {
-    algorithm: Algorithm,
-    validation: Validation,
-    keys: BTreeMap<String, DecodingKey>,
+    validations: HashMap<Algorithm, Validation>,
+    keys: BTreeMap<String, (DecodingKey, Vec<Algorithm>)>,
 }
 impl std::fmt::Debug for Jwt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -317,6 +328,7 @@ impl Jwt {
             id: NEXT_JWT_ID.fetch_add(1, Ordering::Relaxed),
             spec,
             ca_pem,
+            ca_client: OnceLock::new(),
             digest: format!("{:x}", sha2::Sha256::digest(bytes)),
             max_token_bytes: limits.max_token_bytes(),
             limits,
@@ -409,8 +421,11 @@ impl Jwt {
         }
         let header = decode_header(token)?;
         let keys = self.keys.load();
-        ensure!(header.alg == keys.algorithm, "JWT algorithm mismatch");
-        let key = header
+        let validation = keys
+            .validations
+            .get(&header.alg)
+            .context("JWT algorithm mismatch")?;
+        let (key, key_algs) = header
             .kid
             .as_ref()
             .and_then(|kid| keys.keys.get(kid))
@@ -422,7 +437,8 @@ impl Jwt {
                 }
             })
             .context("unknown JWT key")?;
-        let decoded = decode::<BTreeMap<String, serde_json::Value>>(token, key, &keys.validation)?;
+        ensure!(key_algs.contains(&header.alg), "JWT key algorithm mismatch");
+        let decoded = decode::<BTreeMap<String, serde_json::Value>>(token, key, validation)?;
         ensure!(
             decoded.claims.len() <= self.limits.max_claims,
             "too many JWT claims"
@@ -442,7 +458,10 @@ impl Jwt {
                 serde_json::Value::String(s) => s,
                 serde_json::Value::Number(n) => n.to_string(),
                 serde_json::Value::Bool(b) => b.to_string(),
-                _ => continue,
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                    serde_json::to_string(&value)?
+                }
+                serde_json::Value::Null => continue,
             };
             ensure!(
                 key.len() <= 128 && value.len() <= self.limits.max_claim_value_bytes,
@@ -531,14 +550,22 @@ impl Jwt {
         }
         let result = async {
             let client = if let Some(pem) = &self.ca_pem {
-                crate::tls_policy::init_crypto_provider();
-                let mut builder = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(jwks_fetch_timeout());
-                for cert in reqwest::Certificate::from_pem_bundle(pem.as_bytes())? {
-                    builder = builder.add_root_certificate(cert);
-                }
-                builder.build()?
+                self.ca_client
+                    .get_or_init(|| {
+                        crate::tls_policy::init_crypto_provider();
+                        let mut builder = reqwest::Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .timeout(jwks_fetch_timeout());
+                        let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                        for cert in certs {
+                            builder = builder.add_root_certificate(cert);
+                        }
+                        builder.build().map_err(|e| e.to_string())
+                    })
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("build JWKS custom-CA HTTP client: {e}"))?
+                    .clone()
             } else {
                 static JWKS_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
                     OnceLock::new();
@@ -591,32 +618,52 @@ impl Keys {
     fn parse(spec: &Spec, bytes: &[u8], leeway_secs: u64) -> Result<Self> {
         ensure!(bytes.len() <= 1024 * 1024, "JWKS exceeds 1 MiB");
         ensure!(
-            !spec.issuer.is_empty()
-                && spec.issuer.len() <= 1024
-                && !spec.audience.is_empty()
-                && spec.audience.len() <= 1024,
-            "JWT requires bounded issuer and audience"
+            !spec.issuer.is_empty() && spec.issuer.len() <= 1024,
+            "JWT requires bounded issuer"
         );
-        let algorithm = match spec.algorithm.as_str() {
-            "RS256" => Algorithm::RS256,
-            "RS384" => Algorithm::RS384,
-            "RS512" => Algorithm::RS512,
-            "PS256" => Algorithm::PS256,
-            "PS384" => Algorithm::PS384,
-            "PS512" => Algorithm::PS512,
-            "ES256" => Algorithm::ES256,
-            "ES384" => Algorithm::ES384,
-            "EdDSA" => Algorithm::EdDSA,
-            _ => anyhow::bail!(
-                "JWT algorithm must be RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, or EdDSA"
-            ),
-        };
-        let mut validation = Validation::new(algorithm);
-        validation.set_issuer(&[&spec.issuer]);
-        validation.set_audience(&[&spec.audience]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
-        validation.validate_nbf = true;
-        validation.leeway = leeway_secs;
+        let audiences: Vec<&str> = spec.audience.split(',').map(str::trim).collect();
+        ensure!(
+            !audiences.is_empty()
+                && audiences.len() <= 16
+                && audiences.iter().all(|a| !a.is_empty() && a.len() <= 1024),
+            "JWT requires 1..=16 bounded non-empty audiences"
+        );
+        let mut alg_names: Vec<&str> = Vec::new();
+        let mut algorithms: Vec<Algorithm> = Vec::new();
+        for raw_alg in spec.algorithm.split(',').map(str::trim) {
+            let alg = match raw_alg {
+                "RS256" => Algorithm::RS256,
+                "RS384" => Algorithm::RS384,
+                "RS512" => Algorithm::RS512,
+                "PS256" => Algorithm::PS256,
+                "PS384" => Algorithm::PS384,
+                "PS512" => Algorithm::PS512,
+                "ES256" => Algorithm::ES256,
+                "ES384" => Algorithm::ES384,
+                "EdDSA" => Algorithm::EdDSA,
+                _ => anyhow::bail!(
+                    "JWT algorithm must be RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, or EdDSA"
+                ),
+            };
+            if !algorithms.contains(&alg) {
+                alg_names.push(raw_alg);
+                algorithms.push(alg);
+            }
+        }
+        ensure!(
+            !algorithms.is_empty(),
+            "JWT requires at least one algorithm"
+        );
+        let mut validations = HashMap::with_capacity(algorithms.len());
+        for &alg in &algorithms {
+            let mut validation = Validation::new(alg);
+            validation.set_issuer(&[&spec.issuer]);
+            validation.set_audience(&audiences);
+            validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+            validation.validate_nbf = true;
+            validation.leeway = leeway_secs;
+            validations.insert(alg, validation);
+        }
         #[derive(Deserialize)]
         struct RawJwkSet {
             keys: Vec<serde_json::Value>,
@@ -651,39 +698,52 @@ impl Keys {
             {
                 continue;
             }
-            if let Some(declared) = key.common.key_algorithm
-                && declared.to_string() != spec.algorithm
+            let declared_alg = key.common.key_algorithm.map(|d| d.to_string());
+            if let Some(ref declared_str) = declared_alg
+                && !alg_names.iter().any(|a| *a == declared_str)
             {
                 // Skip keys in a multi-algorithm JWKS published for other algorithms
                 // instead of failing the entire key set.
                 continue;
             }
-            let compatible = match &key.algorithm {
-                AlgorithmParameters::RSA(rsa) => {
-                    matches!(
-                        algorithm,
-                        Algorithm::RS256
-                            | Algorithm::RS384
-                            | Algorithm::RS512
-                            | Algorithm::PS256
-                            | Algorithm::PS384
-                            | Algorithm::PS512
-                    ) && rsa.n.len() >= 342
-                        && rsa.n.len() <= 1368
-                }
-                AlgorithmParameters::EllipticCurve(ec) => {
-                    (algorithm == Algorithm::ES256
-                        && ec.curve == jsonwebtoken::jwk::EllipticCurve::P256)
-                        || (algorithm == Algorithm::ES384
-                            && ec.curve == jsonwebtoken::jwk::EllipticCurve::P384)
-                }
-                AlgorithmParameters::OctetKeyPair(okp) => {
-                    algorithm == Algorithm::EdDSA
-                        && okp.curve == jsonwebtoken::jwk::EllipticCurve::Ed25519
-                }
-                _ => false,
-            };
-            if !compatible {
+            let key_algs: Vec<Algorithm> = algorithms
+                .iter()
+                .zip(alg_names.iter())
+                .filter(|(algorithm, alg_name)| {
+                    if let Some(ref declared_str) = declared_alg
+                        && declared_str != *alg_name
+                    {
+                        return false;
+                    }
+                    match &key.algorithm {
+                        AlgorithmParameters::RSA(rsa) => {
+                            matches!(
+                                algorithm,
+                                Algorithm::RS256
+                                    | Algorithm::RS384
+                                    | Algorithm::RS512
+                                    | Algorithm::PS256
+                                    | Algorithm::PS384
+                                    | Algorithm::PS512
+                            ) && rsa.n.len() >= 342
+                                && rsa.n.len() <= 1368
+                        }
+                        AlgorithmParameters::EllipticCurve(ec) => {
+                            (**algorithm == Algorithm::ES256
+                                && ec.curve == jsonwebtoken::jwk::EllipticCurve::P256)
+                                || (**algorithm == Algorithm::ES384
+                                    && ec.curve == jsonwebtoken::jwk::EllipticCurve::P384)
+                        }
+                        AlgorithmParameters::OctetKeyPair(okp) => {
+                            **algorithm == Algorithm::EdDSA
+                                && okp.curve == jsonwebtoken::jwk::EllipticCurve::Ed25519
+                        }
+                        _ => false,
+                    }
+                })
+                .map(|(&alg, _)| alg)
+                .collect();
+            if key_algs.is_empty() {
                 continue;
             }
             ensure!(
@@ -695,14 +755,10 @@ impl Keys {
                 id.len() <= 256 && !keys.contains_key(&id),
                 "duplicate or oversized JWKS kid"
             );
-            keys.insert(id, DecodingKey::from_jwk(&key)?);
+            keys.insert(id, (DecodingKey::from_jwk(&key)?, key_algs));
         }
         ensure!(!keys.is_empty(), "JWKS has no usable signing keys");
-        Ok(Self {
-            algorithm,
-            validation,
-            keys,
-        })
+        Ok(Self { validations, keys })
     }
 }
 
@@ -1095,10 +1151,7 @@ mod tests {
             algorithm: "EdDSA".into(),
         };
         let jwt = Jwt::from_bytes(spec, jwks.to_string().as_bytes()).unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_unix_secs() as u64;
         let mut hdr = jsonwebtoken::Header::new(Algorithm::EdDSA);
         hdr.kid = Some("ed1".into());
         let enc_key = jsonwebtoken::EncodingKey::from_ed_pem(&pem_priv).unwrap();
@@ -1115,6 +1168,73 @@ mod tests {
         .unwrap();
         let claims = jwt.verify_arc(&token).unwrap();
         assert_eq!(claims.get("sub").map(String::as_str), Some("ed-user"));
+    }
+
+    #[test]
+    fn jwt_preserves_array_object_claims_and_supports_multi_audience_and_multi_algorithm() {
+        let (rsa_enc, rsa_jwk, _) = test_rsa_jwks();
+        let ed_pkey = openssl::pkey::PKey::generate_ed25519().unwrap();
+        let ed_jwk = serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": "ed-multi",
+            "use": "sig",
+            "alg": "EdDSA",
+            "x": base64_url_no_pad(&ed_pkey.raw_public_key().unwrap()),
+        });
+        let jwks = serde_json::json!({ "keys": [rsa_jwk, ed_jwk] });
+        let spec = Spec {
+            source: "inline".into(),
+            issuer: "https://idp.multi.test".into(),
+            audience: "api-v1, api-v2".into(),
+            algorithm: "RS256, EdDSA".into(),
+        };
+        let jwt = Jwt::from_bytes(spec, jwks.to_string().as_bytes()).unwrap();
+        let exp = now_unix_secs() + 300;
+
+        let mut h1 = jsonwebtoken::Header::new(Algorithm::RS256);
+        h1.kid = Some("k1".into());
+        let t1 = jsonwebtoken::encode(
+            &h1,
+            &serde_json::json!({
+                "iss": "https://idp.multi.test",
+                "aud": "api-v1",
+                "sub": "alice",
+                "roles": ["admin", "ops"],
+                "realm_access": {"tier": "gold"},
+                "exp": exp,
+            }),
+            &rsa_enc,
+        )
+        .unwrap();
+        let c1 = jwt.verify_arc(&t1).unwrap();
+        assert_eq!(
+            c1.get("roles").map(String::as_str),
+            Some(r#"["admin","ops"]"#)
+        );
+        assert_eq!(
+            c1.get("realm_access").map(String::as_str),
+            Some(r#"{"tier":"gold"}"#)
+        );
+
+        let mut h2 = jsonwebtoken::Header::new(Algorithm::EdDSA);
+        h2.kid = Some("ed-multi".into());
+        let ed_enc =
+            jsonwebtoken::EncodingKey::from_ed_pem(&ed_pkey.private_key_to_pem_pkcs8().unwrap())
+                .unwrap();
+        let t2 = jsonwebtoken::encode(
+            &h2,
+            &serde_json::json!({
+                "iss": "https://idp.multi.test",
+                "aud": "api-v2",
+                "sub": "bob",
+                "exp": exp,
+            }),
+            &ed_enc,
+        )
+        .unwrap();
+        let c2 = jwt.verify_arc(&t2).unwrap();
+        assert_eq!(c2.get("sub").map(String::as_str), Some("bob"));
     }
 
     fn base64_url_no_pad(bytes: &[u8]) -> String {

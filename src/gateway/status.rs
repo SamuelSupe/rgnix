@@ -305,12 +305,12 @@ async fn publish(
         return Ok(());
     }
     let patch = json!({"metadata":{"resourceVersion":current.resource_version()},"status":status});
-    api.patch_status(
-        &current.name_any(),
-        &PatchParams::default(),
-        &Patch::Merge(&patch),
-    )
-    .await?;
+    let pp = PatchParams {
+        field_manager: Some(options.effective_field_manager().to_owned()),
+        ..Default::default()
+    };
+    api.patch_status(&current.name_any(), &pp, &Patch::Merge(&patch))
+        .await?;
     Ok(())
 }
 

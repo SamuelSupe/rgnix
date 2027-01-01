@@ -54,7 +54,7 @@ func rgnixSupportedFeatures() sets.Set[features.FeatureName] {
 func rgnixImplementation() confv1.Implementation {
 	version := os.Getenv("RGNIX_VERSION")
 	if version == "" {
-		version = "2.3.6"
+		version = "2.3.7"
 	}
 	return confv1.Implementation{
 		Organization: "SamuelSupe",

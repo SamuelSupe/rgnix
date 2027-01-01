@@ -288,8 +288,11 @@ fn open_root_dir(root_path: &Path) -> io::Result<std::sync::Arc<CachedRootDir>> 
     }
     let opened = CachedRootDir::open(root_path)?;
     let mut cache = ROOT_DIR_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= ROOT_DIR_CACHE_CAPACITY && !cache.contains_key(root_path) {
-        cache.clear();
+    if cache.len() >= ROOT_DIR_CACHE_CAPACITY
+        && !cache.contains_key(root_path)
+        && let Some(evict) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict);
     }
     cache.insert(root_path.to_path_buf(), opened.clone());
     Ok(opened)
@@ -537,9 +540,11 @@ fn open_readonly(root: &Dir, path: &Path) -> io::Result<File> {
     // A file can become a FIFO after metadata is read. Avoid waiting for a writer;
     // the caller also checks the opened file's type before reading its contents.
     let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
     root.open_with(path, &options).map(|file| file.into_std())
 }
 

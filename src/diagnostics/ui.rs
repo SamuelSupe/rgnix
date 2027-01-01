@@ -112,9 +112,45 @@ fns! {
         ui_response_with_csp(html, &csp)
     };
     fn ui_csp_header(html: &str) -> String => {
-        let js = html.split_once("<script>").and_then(|(_, r)| r.split_once("</script>")).map_or("", |x| x.0);
-        let h = openssl::base64::encode_block(&Sha256::digest(js.as_bytes()));
-        format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{h}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
+        let mut hashes: Vec<String> = Vec::new();
+        let lower = html.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while let Some(rel_start) = lower[cursor..].find("<script") {
+            let tag_start = cursor + rel_start;
+            let after_name = tag_start + "<script".len();
+            if let Some(&b) = lower.as_bytes().get(after_name)
+                && !matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            {
+                cursor = after_name;
+                continue;
+            }
+            let Some(rel_gt) = lower[after_name..].find('>') else {
+                break;
+            };
+            let tag_end = after_name + rel_gt;
+            let attrs = &lower[after_name..tag_end];
+            let content_start = tag_end + 1;
+            let Some(rel_close) = lower[content_start..].find("</script>") else {
+                break;
+            };
+            let content_end = content_start + rel_close;
+            let has_src = attrs.split_whitespace().any(|tok| {
+                let t = tok.trim_matches(['/', '\'', '"']);
+                t == "src" || t.starts_with("src=")
+            });
+            if !has_src {
+                let body = &html[content_start..content_end];
+                let h = openssl::base64::encode_block(&Sha256::digest(body.as_bytes()));
+                hashes.push(format!("'sha256-{h}'"));
+            }
+            cursor = content_end + "</script>".len();
+        }
+        let script_src = if hashes.is_empty() {
+            "'none'".to_owned()
+        } else {
+            hashes.join(" ")
+        };
+        format!("default-src 'none'; style-src 'unsafe-inline'; script-src {script_src}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
     };
     fn ui_response_with_csp(html: &str, csp: &str) -> http::Response<Vec<u8>> => {
         let hs = "Content-Type=text/html; charset=utf-8|Cache-Control=no-store|Referrer-Policy=no-referrer|X-Content-Type-Options=nosniff|X-Frame-Options=DENY";
@@ -240,6 +276,28 @@ mod tests {
                 && html.contains("/v1/defense/taint")
                 && html.contains("/v1/simulate")
                 && !html.contains("innerHTML")
+        );
+    }
+
+    #[test]
+    fn ui_csp_hashes_multiple_inline_and_module_scripts_and_skips_external_src() {
+        let s1 = "window.a = 1;";
+        let s2 = "export const b = 2;";
+        let html = format!(
+            r#"<!doctype html><html><body><script src="/static/app.js"></script><script>{s1}</script><script type="module">{s2}</script></body></html>"#
+        );
+        let resp = ui_response_for_html(&html);
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let h1 = openssl::base64::encode_block(&Sha256::digest(s1.as_bytes()));
+        let h2 = openssl::base64::encode_block(&Sha256::digest(s2.as_bytes()));
+        assert!(
+            csp.contains(&format!("script-src 'sha256-{h1}' 'sha256-{h2}'")),
+            "expected both inline script hashes in CSP: {csp}"
         );
     }
 }
