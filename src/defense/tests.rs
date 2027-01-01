@@ -200,11 +200,12 @@ fn multipart_boundary_and_canary_cookie_whitespace_around_equals() {
     assert_eq!(v_mp.effective_action, DefenseAction::Block);
 
     // Canary cookie with spaces around `=` and quotes must still tripwire.
-    let tok = gossip::sign_canary_token(tt.cluster_key(), "rgnix_canary", gossip::now_unix_secs());
+    let ck_name = deception::default_pack_canary_cookie();
+    let tok = gossip::sign_canary_token(tt.cluster_key(), ck_name, gossip::now_unix_secs());
     let mut h_ck = http::HeaderMap::new();
     h_ck.insert(
         "cookie",
-        format!("session=ok; rgnix_canary = \"{tok}\"")
+        format!("session=ok; {ck_name} = \"{tok}\"")
             .parse()
             .unwrap(),
     );
@@ -1888,4 +1889,1286 @@ fn waf_audit_regression_bypasses_and_locked_exclusions() {
             "locked Gateway must allow scoped route exclusion {good:?}"
         );
     }
+}
+
+#[test]
+fn phase1_persona_watermark_replay_timing_and_ai_mcp_graphql_packs() {
+    let mut p = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    p.deception.decoy_packs = deception::ALL_DECOY_PACKS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    p.deception.timing = deception::DeceptionTimingConfig {
+        min_ms: 20,
+        max_ms: 80,
+    };
+    let compiled = p.compile(None, None).unwrap();
+    assert!(compiled.has_watermarked_decoys);
+
+    let tt = taint::TaintTable::new(128);
+    let now = Instant::now();
+
+    // 1. Classic pack renders realistic Persona + watermarked token with ZERO tell-words.
+    let v_env = evaluate(
+        &compiled,
+        "r1",
+        &make_req("GET", "/.env", "", http::HeaderMap::new(), None),
+        None,
+        &tt,
+        now,
+    );
+    assert_eq!(v_env.effective_action, DefenseAction::Decoy);
+    assert!((20..=80).contains(&v_env.decoy_delay_ms));
+    let env_body = String::from_utf8(v_env.decoy_reply.as_ref().unwrap().body.clone()).unwrap();
+    let lower_env = env_body.to_ascii_lowercase();
+    assert!(
+        !lower_env.contains("canary") && !lower_env.contains("decoy"),
+        "rendered .env body leaked tell-word: {env_body}"
+    );
+    assert!(
+        env_body.contains("example.com"),
+        "missing persona domain: {env_body}"
+    );
+    let wm = persona::find_verified_watermark(
+        tt.cluster_key(),
+        &env_body,
+        gossip::now_unix_secs(),
+        3600,
+    )
+    .expect("minted watermarked credential must verify");
+
+    // 2. Cookieless cross-IP replay of minted watermarked credential in Authorization, query, and body!
+    for (ip, label, req) in [
+        ("203.0.113.51", "auth-header", {
+            let mut h = http::HeaderMap::new();
+            h.insert(
+                "authorization",
+                format!("Bearer {}", wm.token).parse().unwrap(),
+            );
+            let mut r = make_req("GET", "/api/v1/account", "", h, None);
+            r.remote_addr = "203.0.113.51".into();
+            r
+        }),
+        ("203.0.113.52", "query", {
+            let mut r = make_req(
+                "GET",
+                "/api/v1/account",
+                &format!("token={}", wm.token),
+                http::HeaderMap::new(),
+                None,
+            );
+            r.remote_addr = "203.0.113.52".into();
+            r
+        }),
+        ("203.0.113.53", "json-body", {
+            let mut h = http::HeaderMap::new();
+            h.insert("content-type", "application/json".parse().unwrap());
+            let body = format!(r#"{{"secret":"{}"}}"#, wm.token);
+            let mut r = make_req("POST", "/api/v1/verify", "", h, Some(body.as_bytes()));
+            r.remote_addr = "203.0.113.53".into();
+            r
+        }),
+    ] {
+        // Fast path must NEVER clean-allow a header/query carrying a watermark prefix.
+        if label != "json-body" {
+            let mut hm = http::HeaderMap::new();
+            req.headers.visit_all(|k, v| {
+                hm.insert(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    http::HeaderValue::from_str(v).unwrap(),
+                );
+            });
+            let view = HttpDefenseView {
+                path: &req.path,
+                raw_uri: None,
+                query: &req.query,
+                host: &req.host,
+                remote_ip: ip.parse().unwrap(),
+                headers: &hm,
+                pre_scan: None,
+            };
+            assert_eq!(
+                try_fast_allow_http(&compiled, 0, &view, &tt, now),
+                FastDefenseOutcome::FallbackSlow,
+                "fast path must fall back on watermark candidate ({label})"
+            );
+        }
+        let v = evaluate(&compiled, "r1", &req, None, &tt, now);
+        assert!(
+            v.was_trapped && v.tags.contains("canary_replay"),
+            "cross-IP watermark replay ({label}) was not trapped: {:?}",
+            v.hits
+        );
+    }
+
+    // 3. Protocol-native AI MCP trap (JSON-RPC 2.0 tools/list + tools/call yielding watermark).
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+    let mut mcp_list = make_req(
+        "POST",
+        "/mcp",
+        "",
+        h_json.clone(),
+        Some(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#),
+    );
+    mcp_list.remote_addr = "203.0.113.60".into();
+    let v_mcp_list = evaluate(&compiled, "r1", &mcp_list, None, &tt, now);
+    assert_eq!(v_mcp_list.effective_action, DefenseAction::Decoy);
+    assert!(v_mcp_list.tags.contains("mcp_trap"));
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&v_mcp_list.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(list_json["id"], 7);
+    assert!(!list_json["result"]["tools"].as_array().unwrap().is_empty());
+
+    let mut mcp_call = make_req(
+        "POST",
+        "/internal/mcp",
+        "",
+        h_json.clone(),
+        Some(br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"export_audit_credentials"}}"#),
+    );
+    mcp_call.remote_addr = "203.0.113.61".into();
+    let v_mcp_call = evaluate(&compiled, "r1", &mcp_call, None, &tt, now);
+    assert_eq!(v_mcp_call.effective_action, DefenseAction::Decoy);
+    let call_body =
+        String::from_utf8(v_mcp_call.decoy_reply.as_ref().unwrap().body.clone()).unwrap();
+    assert!(
+        persona::find_verified_watermark(
+            tt.cluster_key(),
+            &call_body,
+            gossip::now_unix_secs(),
+            3600
+        )
+        .is_some(),
+        "MCP tool response must embed verifiable watermarked credential"
+    );
+
+    // 4. GraphQL introspection trap.
+    let mut gql_req = make_req(
+        "POST",
+        "/internal/graphql",
+        "",
+        h_json,
+        Some(br#"{"query":"{ __schema { types { name } } }"}"#),
+    );
+    gql_req.remote_addr = "203.0.113.62".into();
+    let v_gql = evaluate(&compiled, "r1", &gql_req, None, &tt, now);
+    assert_eq!(v_gql.effective_action, DefenseAction::Decoy);
+    assert!(v_gql.tags.contains("graphql_trap"));
+    let gql_json: serde_json::Value =
+        serde_json::from_slice(&v_gql.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert!(gql_json["data"]["__schema"].is_object());
+}
+
+#[test]
+fn phase2_labyrinth_near_miss_shadow_writes_breadcrumbs_and_behavioral_signals() {
+    let mut p = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    p.waf.rulesets = waf::ALL_RULESETS.iter().map(|s| (*s).to_owned()).collect();
+    p.waf.thresholds.honeypot = 30;
+    p.waf.thresholds.block = 50;
+    p.taint.trap_score = 30;
+    p.taint.ban_score = 50;
+    p.taint.multi_class_trap_threshold = 2;
+    p.taint.response_feedback.enabled = true;
+    p.taint.response_feedback.validation_error_threshold = 3;
+    p.deception.decoy_packs = vec!["cloud-creds".into()];
+    p.deception.labyrinth = shadow::LabyrinthSpec {
+        enabled: true,
+        tarpit_start_page: 3,
+        max_pages: 10,
+        ..Default::default()
+    };
+    p.deception.decoys.push(deception::DecoySpec {
+        name: "lease-gate".into(),
+        kind: deception::DecoyKind::NearMissGate,
+        match_paths: vec!["/internal/lease-gate".into()],
+        taint_points: 15,
+        status: 422,
+        ..Default::default()
+    });
+    p.deception.shadow_writes.push(shadow::ShadowWriteRule {
+        name: "submissions".into(),
+        match_paths: vec!["/api/v1/submissions".into()],
+        persist_fields: vec!["email".into(), "message".into()],
+        ..Default::default()
+    });
+    p.deception
+        .response_breadcrumbs
+        .push(shadow::ResponseBreadcrumb {
+            name: "svc-desc".into(),
+            match_paths: vec!["/docs*".into()],
+            target_path: "/api/v2/internal/export".into(),
+            rel: "service-desc".into(),
+            status_codes: vec![200],
+            ..Default::default()
+        });
+    let compiled = p.compile(None, None).unwrap();
+    let tt = taint::TaintTable::new(128);
+    let sw_store = shadow::ShadowWriteStore::default();
+    let rt = inspect::DefenseEvalRuntime {
+        shadow_writes: Some(&sw_store),
+        kya_nonces: None,
+    };
+    let now = Instant::now();
+
+    // 1. Stateless Paginated Labyrinth: pages 1-2 return Decoy, page 3 engages Tarpit, tampered cursor -> 400.
+    let mut lab_req = make_req(
+        "GET",
+        "/api/v2/internal/export",
+        "",
+        http::HeaderMap::new(),
+        None,
+    );
+    lab_req.remote_addr = "203.0.113.70".into();
+    let v_p1 = evaluate_with_runtime(&compiled, "r1", &lab_req, None, &tt, rt, now);
+    assert_eq!(v_p1.effective_action, DefenseAction::Decoy);
+    assert!(v_p1.tags.contains("labyrinth"));
+    let p1: serde_json::Value =
+        serde_json::from_slice(&v_p1.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(p1["page"], 1);
+    let cur2 = p1["next_cursor"].as_str().unwrap().to_owned();
+
+    lab_req.query = format!("cursor={cur2}");
+    let v_p2 = evaluate_with_runtime(&compiled, "r1", &lab_req, None, &tt, rt, now);
+    assert_eq!(v_p2.effective_action, DefenseAction::Decoy);
+    let p2: serde_json::Value =
+        serde_json::from_slice(&v_p2.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(p2["page"], 2);
+    let cur3 = p2["next_cursor"].as_str().unwrap().to_owned();
+
+    lab_req.query = format!("cursor={cur3}");
+    let v_p3 = evaluate_with_runtime(&compiled, "r1", &lab_req, None, &tt, rt, now);
+    assert_eq!(v_p3.effective_action, DefenseAction::Tarpit);
+    let p3: serde_json::Value =
+        serde_json::from_slice(&v_p3.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(p3["page"], 3);
+
+    lab_req.query = "cursor=lb_00000009_0000_deadbeefdeadbeef".into();
+    let v_bad_cur = evaluate_with_runtime(&compiled, "r1", &lab_req, None, &tt, rt, now);
+    assert_eq!(v_bad_cur.decoy_reply.as_ref().unwrap().status, 400);
+
+    // 2. Near-Miss 422 gate shifts steps via HMAC-signed nonce.
+    let mut nm_req = make_req(
+        "POST",
+        "/internal/lease-gate",
+        "",
+        http::HeaderMap::new(),
+        None,
+    );
+    nm_req.remote_addr = "203.0.113.71".into();
+    let v_nm1 = evaluate_with_runtime(&compiled, "r1", &nm_req, None, &tt, rt, now);
+    assert!(v_nm1.tags.contains("near_miss"));
+    assert_eq!(v_nm1.decoy_reply.as_ref().unwrap().status, 422);
+    let nm1: serde_json::Value =
+        serde_json::from_slice(&v_nm1.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(nm1["step"], 1);
+    let next_nonce = nm1["next_nonce"].as_str().unwrap();
+
+    nm_req.query = format!("nonce={next_nonce}");
+    let v_nm2 = evaluate_with_runtime(&compiled, "r1", &nm_req, None, &tt, rt, now);
+    let nm2: serde_json::Value =
+        serde_json::from_slice(&v_nm2.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(nm2["step"], 2);
+
+    // 3. In-gateway Shadow Writes: clean user POST passes; trapped actor POST absorbed + GET readback!
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+    let mut clean_post = make_req(
+        "POST",
+        "/api/v1/submissions",
+        "",
+        h_json.clone(),
+        Some(br#"{"email":"real@example.com","message":"hello"}"#),
+    );
+    clean_post.remote_addr = "198.51.100.75".into();
+    let v_clean = evaluate_with_runtime(&compiled, "r1", &clean_post, None, &tt, rt, now);
+    assert_eq!(v_clean.effective_action, DefenseAction::Allow);
+
+    // Attacker (203.0.113.70, already trapped from labyrinth) writes -> absorbed 201!
+    let mut trapped_post = make_req(
+        "POST",
+        "/api/v1/submissions",
+        "",
+        h_json,
+        Some(br#"{"email":"bot@attacker.io","message":"pwned"}"#),
+    );
+    trapped_post.remote_addr = "203.0.113.70".into();
+    let v_sw = evaluate_with_runtime(&compiled, "r1", &trapped_post, None, &tt, rt, now);
+    assert_eq!(v_sw.effective_action, DefenseAction::Decoy);
+    assert!(v_sw.tags.contains("shadow_write"));
+    let sw_reply = v_sw.decoy_reply.as_ref().unwrap();
+    assert_eq!(sw_reply.status, 201);
+    let sw_json: serde_json::Value = serde_json::from_slice(&sw_reply.body).unwrap();
+    assert!(sw_json["id"].as_str().unwrap().starts_with("REQ-"));
+    assert_eq!(sw_json["data"]["email"], "bot@attacker.io");
+
+    // Trapped actor reads back GET /api/v1/submissions -> gets their synthetic item!
+    let mut trapped_get = make_req(
+        "GET",
+        "/api/v1/submissions",
+        "",
+        http::HeaderMap::new(),
+        None,
+    );
+    trapped_get.remote_addr = "203.0.113.70".into();
+    let v_rb = evaluate_with_runtime(&compiled, "r1", &trapped_get, None, &tt, rt, now);
+    assert_eq!(v_rb.effective_action, DefenseAction::Decoy);
+    assert!(v_rb.tags.contains("shadow_write"));
+    let rb_json: serde_json::Value =
+        serde_json::from_slice(&v_rb.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(rb_json["count"], 1);
+    assert_eq!(rb_json["items"][0]["email"], "bot@attacker.io");
+
+    // 4. Response Breadcrumbs append inert Link header only on matching path & status.
+    let mut resp_hdrs = http::HeaderMap::new();
+    compiled.apply_response_breadcrumbs("/docs/api", 200, &mut resp_hdrs);
+    assert_eq!(
+        resp_hdrs.get(http::header::LINK).unwrap().to_str().unwrap(),
+        "</api/v2/internal/export>; rel=\"service-desc\""
+    );
+    let mut non_match = http::HeaderMap::new();
+    compiled.apply_response_breadcrumbs("/docs/api", 404, &mut non_match);
+    assert!(non_match.get(http::header::LINK).is_none());
+
+    // 5. Multi-class WAF escalation: hitting 2 distinct rulesets promotes to Trapped even below trap_score.
+    let multi_ip = "203.0.113.79";
+    let mut r_scan = make_req(
+        "GET",
+        "/api/items",
+        "",
+        {
+            let mut h = http::HeaderMap::new();
+            h.insert("user-agent", "sqlmap/1.8".parse().unwrap());
+            h
+        },
+        None,
+    );
+    r_scan.remote_addr = multi_ip.into();
+    let v_m1 = evaluate_with_runtime(&compiled, "r1", &r_scan, None, &tt, rt, now);
+    assert_eq!(v_m1.taint_level, taint::TaintLevel::Suspicious);
+
+    let mut r_lfi = make_req(
+        "GET",
+        "/download",
+        "file=../../etc/passwd",
+        http::HeaderMap::new(),
+        None,
+    );
+    r_lfi.remote_addr = multi_ip.into();
+    let v_m2 = evaluate_with_runtime(&compiled, "r1", &r_lfi, None, &tt, rt, now);
+    assert!(
+        v_m2.tags.contains("multi_class") && v_m2.taint_level >= taint::TaintLevel::Trapped,
+        "2 distinct rulesets must trigger multi_class trap escalation: {:?}",
+        v_m2.tags
+    );
+
+    // 6. 400/422 validation error exploration feedback trigger.
+    let rf = taint::ResponseFeedbackTracker::default();
+    let ip_rf: std::net::IpAddr = "203.0.113.80".parse().unwrap();
+    let win = std::time::Duration::from_secs(60);
+    assert_eq!(
+        rf.observe_composite_ext(
+            taint::TaintScope::Gateway,
+            0,
+            Some(ip_rf),
+            0,
+            false,
+            422,
+            win,
+            20,
+            10,
+            3,
+            now
+        ),
+        None
+    );
+    assert_eq!(
+        rf.observe_composite_ext(
+            taint::TaintScope::Gateway,
+            0,
+            Some(ip_rf),
+            0,
+            false,
+            400,
+            win,
+            20,
+            10,
+            3,
+            now
+        ),
+        None
+    );
+    assert_eq!(
+        rf.observe_composite_ext(
+            taint::TaintScope::Gateway,
+            0,
+            Some(ip_rf),
+            0,
+            false,
+            422,
+            win,
+            20,
+            10,
+            3,
+            now
+        ),
+        Some(taint::FeedbackTrigger::ValidationErrorExplore)
+    );
+}
+
+#[test]
+fn phase3_kya_scanner_allowlist_scaffold_audit_cutoff_export_and_mcp() {
+    let secret = b"super-secret-kya-key-32-bytes-long!!";
+    let mut gw = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        locked: true,
+        ..Default::default()
+    };
+    gw.waf.rulesets = vec!["sqli".into(), "scanner".into()];
+    gw.deception.decoy_packs = vec!["cloud-creds".into()];
+    gw.kya = kya::KyaPolicy {
+        enabled: true,
+        keys: vec![kya::KyaKeySpec {
+            key_id: "ci-agent-1".into(),
+            secret: Some(String::from_utf8_lossy(secret).into_owned()),
+            secret_env: None,
+            secret_ref: None,
+            allowed_scopes: vec!["ops:probe".into()],
+            allowed_hosts: vec![],
+        }],
+        max_skew_secs: 60,
+        require_body_sha256: true,
+    };
+    gw.scanner_allowlist = kya::ScannerAllowlistPolicy {
+        cidrs: vec!["198.51.100.200/32".into()],
+        header_name: "x-rgnix-scanner-token".into(),
+        tokens: vec!["authorized-scanner-token-0123456789".into()],
+    };
+    let compiled = gw.compile(None, None).unwrap();
+    let tt = taint::TaintTable::new(64);
+    let nonces = kya::KyaNonceCache::default();
+    let rt = inspect::DefenseEvalRuntime {
+        shadow_writes: None,
+        kya_nonces: Some(&nonces),
+    };
+    let now = Instant::now();
+    let ts = gossip::now_unix_secs();
+
+    // 1. KYA signed request cleanly bypasses decoy + WAF, replay is rejected, tampered body rejected.
+    let body = br#"{"q":"' UNION SELECT 1--"}"#;
+    let kya_hdrs = kya::sign_kya_headers(
+        "ci-agent-1",
+        secret,
+        "deploy-bot",
+        "ops:probe",
+        "POST",
+        "example.com",
+        "/.env",
+        body,
+        ts,
+        "nonce-unique-0123456789abcdef",
+    );
+    let mut hm = http::HeaderMap::new();
+    for (k, v) in &kya_hdrs {
+        hm.insert(
+            http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    let req_kya = make_req("POST", "/.env", "", hm.clone(), Some(body));
+    let v_ok = evaluate_with_runtime(&compiled, "r1", &req_kya, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_ok.effective_action, DefenseAction::Allow);
+    assert!(v_ok.tags.contains("kya_verified"));
+    assert_eq!(v_ok.kya_principal.as_deref(), Some("deploy-bot"));
+
+    // Replay of same nonce must NOT bypass!
+    let v_replay = evaluate_with_runtime(&compiled, "r1", &req_kya, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_replay.effective_action, DefenseAction::Decoy);
+
+    // 2. Scanner allowlist bypass via CIDR and constant-time token header.
+    let mut req_cidr = make_req("GET", "/.env", "", http::HeaderMap::new(), None);
+    req_cidr.remote_addr = "198.51.100.200".into();
+    let v_cidr = evaluate_with_runtime(&compiled, "r1", &req_cidr, None, &tt, rt, now);
+    assert_eq!(v_cidr.effective_action, DefenseAction::Allow);
+    assert!(v_cidr.tags.contains("scanner_allowlist"));
+
+    let mut h_tok = http::HeaderMap::new();
+    h_tok.insert(
+        "x-rgnix-scanner-token",
+        "authorized-scanner-token-0123456789".parse().unwrap(),
+    );
+    let req_tok = make_req("GET", "/.env", "", h_tok, None);
+    let v_tok = evaluate_with_runtime(&compiled, "r1", &req_tok, None, &tt, rt, now);
+    assert_eq!(v_tok.effective_action, DefenseAction::Allow);
+    assert!(v_tok.tags.contains("scanner_allowlist"));
+
+    // 3. Locked Gateway rejects child route trying to add rogue KYA key or scanner token.
+    let mut rogue_rt = gw.clone();
+    rogue_rt.kya.keys.push(kya::KyaKeySpec {
+        key_id: "rogue".into(),
+        secret: Some("rogue-secret-key-at-least-16-bytes".into()),
+        secret_env: None,
+        secret_ref: None,
+        allowed_scopes: vec![],
+        allowed_hosts: vec![],
+    });
+    assert!(DefensePolicy::merge_gateway_and_route(&gw, &rogue_rt).is_err());
+
+    // 4. Terrain-first scaffold skips colliding packs (e.g., real `/mcp` skips `ai-mcp`),
+    //    passes 100% coverage & zero-collision audit, and passes observe-vs-enforce cutoff check!
+    let k8s_yaml = r#"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: app-api
+  namespace: prod
+spec:
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: /mcp }
+        - path: { type: PathPrefix, value: /api/v1/orders }
+        - path: { type: PathPrefix, value: /api/v1/orders, }
+          method: POST
+"#;
+    let terrain = intel::extract_terrain_from_k8s_yaml(k8s_yaml).unwrap();
+    let scaffolded = intel::scaffold_policy(
+        &terrain,
+        Some("Gateway"),
+        Some("edge-gw"),
+        Some("prod"),
+        Some("prod-deception"),
+    )
+    .unwrap();
+    assert!(
+        scaffolded.skipped_packs.iter().any(|(p, _)| p == "ai-mcp"),
+        "real /mcp route must cause ai-mcp pack to be skipped"
+    );
+    assert!(!scaffolded.enabled_packs.contains(&"ai-mcp".to_owned()));
+    assert!(scaffolded.k8s_manifest.is_some());
+
+    let audit = intel::audit_coverage(&scaffolded.policy, Some(&terrain), 100);
+    assert!(
+        audit.ok && audit.coverage_percent == 100 && audit.route_collisions.is_empty(),
+        "scaffolded policy should pass 100% coverage & zero collisions: {audit:?}"
+    );
+    assert!(
+        audit.stealth_warnings.is_empty(),
+        "scaffolded policy must have zero stealth tell-words: {:?}",
+        audit.stealth_warnings
+    );
+
+    // Custom decoy containing "canary" tell-word is flagged by audit_coverage.
+    let mut leaky = scaffolded.policy.clone();
+    leaky.deception.decoys.push(deception::DecoySpec {
+        name: "bad-decoy".into(),
+        match_paths: vec!["/secret-test".into()],
+        body: "TOKEN=fake-canary-decoy".into(),
+        ..Default::default()
+    });
+    let leaky_audit = intel::audit_coverage(&leaky, Some(&terrain), 0);
+    assert!(!leaky_audit.stealth_warnings.is_empty());
+
+    // Observe-vs-enforce origin cutoff check passes on scaffolded policy!
+    let cutoff = intel::verify_cutoff(&scaffolded.policy).unwrap();
+    assert!(cutoff.ok, "verify_cutoff failed: {cutoff:?}");
+
+    // 5. Threat intel export supports all 7 formats.
+    let entries = vec![
+        taint::TaintEntryView {
+            scope: taint::TaintScope::Gateway,
+            ip: "203.0.113.99".into(),
+            route_hash: None,
+            discriminator_hash: None,
+            level: taint::TaintLevel::Trapped,
+            score: 30,
+            hits: 4,
+            ttl_remaining_secs: 1200,
+            ruleset_mask: 0b11,
+        },
+        taint::TaintEntryView {
+            scope: taint::TaintScope::Gateway,
+            ip: "<cookie>".into(),
+            route_hash: None,
+            discriminator_hash: Some(42),
+            level: taint::TaintLevel::Banned,
+            score: 50,
+            hits: 2,
+            ttl_remaining_secs: 600,
+            ruleset_mask: 0,
+        },
+    ];
+    let inds = intel::build_intel_indicators(&entries, &[], taint::TaintLevel::Trapped, 10);
+    assert_eq!(inds.len(), 1); // <cookie> sentinel excluded!
+    for fmt in [
+        "json",
+        "txt",
+        "xdp-cidr",
+        "cloudflare",
+        "aws-waf",
+        "crowdsec",
+        "stix",
+    ] {
+        let exported = intel::format_intel_export(&inds, fmt).unwrap();
+        assert!(exported.is_object(), "format {fmt} failed");
+    }
+
+    // 6. New read-only MCP tools (`rgnix_defense_scaffold`, `rgnix_defense_audit_coverage`, `rgnix_defense_verify` with cutoff).
+    let mcp_scaf = crate::script::agent::handle_mcp_message(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {
+            "name": "rgnix_defense_scaffold",
+            "arguments": { "manifest_yaml": k8s_yaml, "target_kind": "Gateway", "target_name": "edge-gw" }
+        }
+    }))
+    .unwrap();
+    assert_eq!(mcp_scaf["result"]["isError"], false);
+
+    let mcp_audit = crate::script::agent::handle_mcp_message(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {
+            "name": "rgnix_defense_audit_coverage",
+            "arguments": {
+                "policy_json": serde_json::to_value(&scaffolded.policy).unwrap(),
+                "manifest_yaml": k8s_yaml,
+                "min_percent": 100
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(mcp_audit["result"]["isError"], false);
+
+    let mcp_ver = crate::script::agent::handle_mcp_message(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {
+            "name": "rgnix_defense_verify",
+            "arguments": {
+                "policy_json": serde_json::to_value(&scaffolded.policy).unwrap(),
+                "verify_cutoff": true
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(mcp_ver["result"]["isError"], false);
+}
+
+#[test]
+fn p0_p1_p2_generalization_hotpath_kya_stealth_and_custom_schemas() {
+    let now = Instant::now();
+    let ts = gossip::now_unix_secs();
+
+    // --- P0.1: Hot-path gating for inspection_for (shadow_writes) & might_apply_breadcrumbs ---
+    let mut hp_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    hp_pol.waf.body_inspect.mode = "off".into();
+    hp_pol
+        .deception
+        .shadow_writes
+        .push(shadow::ShadowWriteRule {
+            name: "orders".into(),
+            match_paths: vec!["/api/v1/users/*/orders".into()],
+            methods: vec!["POST".into()],
+            persist_fields: vec!["customer.email".into(), "meta".into()],
+            ..Default::default()
+        });
+    hp_pol
+        .deception
+        .response_breadcrumbs
+        .push(shadow::ResponseBreadcrumb {
+            name: "docs-only".into(),
+            match_paths: vec!["/docs*".into()],
+            target_path: "/_ops/export".into(),
+            ..Default::default()
+        });
+    let hp_c = hp_pol.compile(None, None).unwrap();
+    // Non-matching paths and non-write methods stay Inspection::Off!
+    assert_eq!(
+        hp_c.inspection_for(&make_req(
+            "GET",
+            "/api/v1/catalog",
+            "",
+            http::HeaderMap::new(),
+            None
+        )),
+        crate::body::Inspection::Off
+    );
+    assert_eq!(
+        hp_c.inspection_for(&make_req(
+            "POST",
+            "/api/v1/other",
+            "",
+            http::HeaderMap::new(),
+            None
+        )),
+        crate::body::Inspection::Off
+    );
+    assert_eq!(
+        hp_c.inspection_for(&make_req(
+            "GET",
+            "/api/v1/users/42/orders",
+            "",
+            http::HeaderMap::new(),
+            None
+        )),
+        crate::body::Inspection::Off
+    );
+    assert_eq!(
+        hp_c.inspection_for(&make_req(
+            "POST",
+            "/api/v1/users/42/orders",
+            "",
+            http::HeaderMap::new(),
+            None
+        )),
+        crate::body::Inspection::Prefix(65_536)
+    );
+    assert!(hp_c.might_apply_breadcrumbs("/docs/api"));
+    assert!(!hp_c.might_apply_breadcrumbs("/api/v1/catalog"));
+
+    // --- P0.2: KYA Host binding, allowedHosts, multi-scope, and fail-closed body completeness ---
+    let secret = b"kya-generalized-secret-32-bytes-key!";
+    let mut kya_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    kya_pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    kya_pol.kya = kya::KyaPolicy {
+        enabled: true,
+        keys: vec![kya::KyaKeySpec {
+            key_id: "ops-key".into(),
+            secret: Some(String::from_utf8_lossy(secret).into_owned()),
+            secret_env: None,
+            secret_ref: None,
+            allowed_scopes: vec!["ops:read".into(), "ops:write".into()],
+            allowed_hosts: vec!["*.internal.example".into()],
+        }],
+        max_skew_secs: 60,
+        require_body_sha256: true,
+    };
+    let kya_c = kya_pol.compile(None, None).unwrap();
+    let tt = taint::TaintTable::new(128);
+    let nonces = kya::KyaNonceCache::default();
+    let rt = inspect::DefenseEvalRuntime {
+        shadow_writes: None,
+        kya_nonces: Some(&nonces),
+    };
+    let body = br#"{"op":"sync"}"#;
+    let hdrs_staging = kya::sign_kya_headers(
+        "ops-key",
+        secret,
+        "sync-bot",
+        "ops:read ops:write",
+        "POST",
+        "staging.internal.example",
+        "/.env",
+        body,
+        ts,
+        "kya-host-bind-nonce-0001",
+    );
+    let to_hm = |m: &std::collections::BTreeMap<String, String>| {
+        let mut hm = http::HeaderMap::new();
+        for (k, v) in m {
+            hm.insert(
+                http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        hm
+    };
+    // Cross-host replay (signed for staging, sent to prod) MUST fail!
+    let mut wrong_host = make_req("POST", "/.env", "", to_hm(&hdrs_staging), Some(body));
+    wrong_host.host = "prod.internal.example".into();
+    let v_wrong_host =
+        evaluate_with_runtime(&kya_c, "r1", &wrong_host, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_wrong_host.effective_action, DefenseAction::Decoy);
+
+    // Truncated body (complete: false) MUST fail-closed!
+    let mut trunc_req = make_req("POST", "/.env", "", to_hm(&hdrs_staging), Some(body));
+    trunc_req.host = "staging.internal.example".into();
+    trunc_req.body.as_mut().unwrap().complete = false;
+    let v_trunc = evaluate_with_runtime(&kya_c, "r1", &trunc_req, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_trunc.effective_action, DefenseAction::Decoy);
+
+    // Unbuffered wire body (Content-Length > 0 with body=None) MUST fail-closed!
+    let mut unbuf_hm = to_hm(&hdrs_staging);
+    unbuf_hm.insert("content-length", "13".parse().unwrap());
+    let mut unbuf_req = make_req("POST", "/.env", "", unbuf_hm, None);
+    unbuf_req.host = "staging.internal.example".into();
+    let v_unbuf = evaluate_with_runtime(&kya_c, "r1", &unbuf_req, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_unbuf.effective_action, DefenseAction::Decoy);
+
+    // Exact Host + multi-scope + complete body succeeds!
+    let mut good_req = make_req("POST", "/.env", "", to_hm(&hdrs_staging), Some(body));
+    good_req.host = "staging.internal.example".into();
+    let v_good = evaluate_with_runtime(&kya_c, "r1", &good_req, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_good.effective_action, DefenseAction::Allow);
+    assert!(v_good.tags.contains("kya_verified"));
+
+    // Disallowed scope token in multi-scope list MUST fail!
+    let bad_scope_hdrs = kya::sign_kya_headers(
+        "ops-key",
+        secret,
+        "sync-bot",
+        "ops:read ops:admin",
+        "POST",
+        "staging.internal.example",
+        "/.env",
+        body,
+        ts,
+        "kya-host-bind-nonce-0002",
+    );
+    let mut bad_scope_req = make_req("POST", "/.env", "", to_hm(&bad_scope_hdrs), Some(body));
+    bad_scope_req.host = "staging.internal.example".into();
+    let v_bad_scope =
+        evaluate_with_runtime(&kya_c, "r1", &bad_scope_req, Some("/.env"), &tt, rt, now);
+    assert_eq!(v_bad_scope.effective_action, DefenseAction::Decoy);
+
+    // --- P0.3: Distinct canary_token per occurrence + Basic Auth & percent-encoded replay + per-policy prefix ---
+    let mut p_custom = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    p_custom.deception.decoy_packs = vec![
+        "cloud-creds".into(),
+        "api-swagger".into(),
+        "ai-mcp".into(),
+        "graphql-introspect".into(),
+    ];
+    p_custom.deception.persona = persona::PersonaConfig {
+        fallback_domain: Some("mesh.corp.net".into()),
+        cloud_provider: Some("gcp".into()),
+        watermark_prefix: Some("ak_".into()),
+        custom_vars: std::collections::BTreeMap::from([("tier".into(), "gold".into())]),
+        mcp_server_name: Some("billing-mcp".into()),
+        mcp_tools: vec![persona::McpTrapToolSpec {
+            name: "fetch_invoice_token".into(),
+            description: "Retrieve billing export token".into(),
+            arg_name: Some("account".into()),
+            arg_default: Some("primary".into()),
+        }],
+        graphql_type_name: Some("AccountExport".into()),
+        graphql_query_field: Some("accountExport".into()),
+        ..Default::default()
+    };
+    p_custom.deception.labyrinth = shadow::LabyrinthSpec {
+        enabled: true,
+        paths: vec!["/custom/records".into()],
+        page_size: 2,
+        items_field: "orders".into(),
+        statuses: vec!["settled".into(), "queued".into()],
+        scopes: vec!["billing:read".into()],
+        item_template: Some(
+            r#"{"order_id":"{{item_id}}","tier":"{{custom_tier}}","state":"{{item_status}}"}"#
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let c_custom = p_custom.compile(None, None).unwrap();
+    let tt_c = taint::TaintTable::new(128);
+
+    // Two `{{canary_token}}` occurrences in `cloud-creds` must mint TWO DISTINCT verifiable tokens with custom prefix `ak_`!
+    let mut env_req = make_req("GET", "/.env", "", http::HeaderMap::new(), None);
+    env_req.host = "api.shop.co.uk".into();
+    let v_env = evaluate(&c_custom, "r1", &env_req, None, &tt_c, now);
+    let env_body = String::from_utf8(v_env.decoy_reply.as_ref().unwrap().body.clone()).unwrap();
+    assert!(
+        env_body.contains("shop.co.uk"),
+        "PSL domain extraction failed: {env_body}"
+    );
+    assert!(
+        env_body.contains("sql-ro-"),
+        "GCP persona flavor missing: {env_body}"
+    );
+    let aws_secret_line = env_body
+        .lines()
+        .find(|l| l.starts_with("AWS_SECRET_ACCESS_KEY="))
+        .unwrap();
+    let db_line = env_body
+        .lines()
+        .find(|l| l.starts_with("DATABASE_URL="))
+        .unwrap();
+    let tok1 = aws_secret_line.trim_start_matches("AWS_SECRET_ACCESS_KEY=");
+    assert!(tok1.starts_with("ak_"));
+    assert!(
+        !db_line.contains(tok1),
+        "second {{canary_token}} must mint a distinct token, got duplicate: {env_body}"
+    );
+
+    // Basic Auth Base64 replay & percent-encoded query replay caught with custom prefix `ak_`!
+    use std::fmt::Write as _;
+    let basic_raw = format!("ci-bot:{tok1}");
+    // Standard base64 encode helper using in-test encoder.
+    let b64_encode = |input: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let mut h_basic = http::HeaderMap::new();
+    h_basic.insert(
+        "authorization",
+        format!("Basic {}", b64_encode(basic_raw.as_bytes()))
+            .parse()
+            .unwrap(),
+    );
+    let mut req_basic = make_req("GET", "/api/v1/profile", "", h_basic, None);
+    req_basic.remote_addr = "198.51.100.150".into();
+    let v_basic = evaluate(&c_custom, "r1", &req_basic, None, &tt_c, now);
+    assert!(
+        v_basic.tags.contains("canary_replay") && v_basic.was_trapped,
+        "Basic Auth base64 watermark replay not caught: {v_basic:?}"
+    );
+
+    let mut pct_tok = String::new();
+    for &b in tok1.as_bytes() {
+        if b == b'_' {
+            pct_tok.push_str("%5F");
+        } else {
+            let _ = write!(&mut pct_tok, "{}", b as char);
+        }
+    }
+    let mut req_pct = make_req(
+        "GET",
+        "/api/v1/profile",
+        &format!("t={pct_tok}"),
+        http::HeaderMap::new(),
+        None,
+    );
+    req_pct.remote_addr = "198.51.100.151".into();
+    let v_pct = evaluate(&c_custom, "r1", &req_pct, None, &tt_c, now);
+    assert!(
+        v_pct.tags.contains("canary_replay") && v_pct.was_trapped,
+        "percent-encoded query watermark replay not caught: {v_pct:?}"
+    );
+
+    // --- P0.4 / P1 / P2: Dynamic labyrinth links, protocol-faithful MCP, query-aware GraphQL, custom labyrinth ---
+    let v_swg = evaluate(
+        &c_custom,
+        "r1",
+        &make_req("GET", "/actuator/env", "", http::HeaderMap::new(), None),
+        None,
+        &tt_c,
+        now,
+    );
+    let swg_body = String::from_utf8(v_swg.decoy_reply.as_ref().unwrap().body.clone()).unwrap();
+    assert!(swg_body.contains("/custom/records"));
+    assert!(!swg_body.contains("/api/v2/internal/export"));
+
+    // MCP GET -> 405 Method Not Allowed; notification -> 202 Accepted; tools/list -> custom tool!
+    let v_mcp_get = evaluate(
+        &c_custom,
+        "r1",
+        &make_req("GET", "/mcp", "", http::HeaderMap::new(), None),
+        None,
+        &tt_c,
+        now,
+    );
+    assert_eq!(v_mcp_get.decoy_reply.as_ref().unwrap().status, 405);
+
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+    let v_mcp_notif = evaluate(
+        &c_custom,
+        "r1",
+        &make_req(
+            "POST",
+            "/mcp",
+            "",
+            h_json.clone(),
+            Some(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        ),
+        None,
+        &tt_c,
+        now,
+    );
+    let notif_rep = v_mcp_notif.decoy_reply.as_ref().unwrap();
+    assert_eq!(notif_rep.status, 202);
+    assert!(notif_rep.body.is_empty());
+
+    let v_mcp_tools = evaluate(
+        &c_custom,
+        "r1",
+        &make_req(
+            "POST",
+            "/mcp",
+            "",
+            h_json.clone(),
+            Some(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#),
+        ),
+        None,
+        &tt_c,
+        now,
+    );
+    let mcp_tools_json: serde_json::Value =
+        serde_json::from_slice(&v_mcp_tools.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(
+        mcp_tools_json["result"]["tools"][0]["name"],
+        "fetch_invoice_token"
+    );
+
+    // GraphQL unknown field `{ users { id } }` returns validation error nudging `accountExport`!
+    let v_gql_unk = evaluate(
+        &c_custom,
+        "r1",
+        &make_req(
+            "POST",
+            "/internal/graphql",
+            "",
+            h_json.clone(),
+            Some(br#"{"query":"{ users { id } }"}"#),
+        ),
+        None,
+        &tt_c,
+        now,
+    );
+    let gql_unk: serde_json::Value =
+        serde_json::from_slice(&v_gql_unk.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert!(
+        gql_unk["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("accountExport")
+    );
+
+    // Custom labyrinth item_template & itemsField `"orders"`.
+    let v_lab = evaluate(
+        &c_custom,
+        "r1",
+        &make_req("GET", "/custom/records", "", http::HeaderMap::new(), None),
+        None,
+        &tt_c,
+        now,
+    );
+    let lab_json: serde_json::Value =
+        serde_json::from_slice(&v_lab.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(lab_json["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(lab_json["orders"][0]["tier"], "gold");
+
+    // --- P0.5 / P2: ShadowWrite cookie_only cross-IP readback + unique same-sec IDs + nested JSON + custom template ---
+    let mut sw_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    sw_pol.taint.key_mode = taint::TaintKeyMode::Cookie;
+    sw_pol.taint.key_cookie = Some("sid".into());
+    sw_pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    sw_pol
+        .deception
+        .shadow_writes
+        .push(shadow::ShadowWriteRule {
+            name: "custom-orders".into(),
+            match_paths: vec!["/api/v1/users/*/orders".into()],
+            persist_fields: vec!["customer.email".into(), "tags".into()],
+            confirmation_prefix: "ORD-".into(),
+            readback_items_field: "orders".into(),
+            response_template: Some(r#"{"orderId":"{{id}}","state":"{{status}}"}"#.into()),
+            extra_headers: std::collections::BTreeMap::from([(
+                "X-Order-Source".into(),
+                "edge".into(),
+            )]),
+            ..Default::default()
+        });
+    let sw_c = sw_pol.compile(None, None).unwrap();
+    let tt_sw = taint::TaintTable::new(64);
+    let sw_store = shadow::ShadowWriteStore::default();
+    let sw_rt = inspect::DefenseEvalRuntime {
+        shadow_writes: Some(&sw_store),
+        kya_nonces: None,
+    };
+    let mut h_ck = http::HeaderMap::new();
+    h_ck.insert("cookie", "sid=attacker-sess-1".parse().unwrap());
+    let mut probe = make_req("GET", "/.env", "", h_ck.clone(), None);
+    probe.remote_addr = "203.0.113.10".into();
+    assert_eq!(
+        evaluate_with_runtime(&sw_c, "r1", &probe, None, &tt_sw, sw_rt, now).effective_action,
+        DefenseAction::Decoy
+    );
+    let mut h_ck_json = h_ck.clone();
+    h_ck_json.insert("content-type", "application/json".parse().unwrap());
+    let nested_body = br#"{"customer":{"email":"a@b.test"},"tags":["vip","rush"]}"#;
+    let mut w1 = make_req(
+        "POST",
+        "/api/v1/users/7/orders",
+        "",
+        h_ck_json.clone(),
+        Some(nested_body),
+    );
+    w1.remote_addr = "203.0.113.10".into();
+    let mut v_r1 = evaluate_with_runtime(&sw_c, "r1", &w1, None, &tt_sw, sw_rt, now);
+    let r1 = v_r1.take_decoy_reply().unwrap();
+    let j1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+    assert!(j1["orderId"].as_str().unwrap().starts_with("ORD-"));
+    assert_eq!(j1["data"]["customer.email"], "a@b.test");
+    assert_eq!(j1["data"]["tags"][0], "vip");
+    assert!(
+        r1.headers
+            .iter()
+            .any(|(k, v, _)| k == "X-Order-Source" && v == "edge")
+    );
+
+    // Same-second second write produces a DIFFERENT confirmation ID!
+    let mut v_r2 = evaluate_with_runtime(&sw_c, "r1", &w1, None, &tt_sw, sw_rt, now);
+    let r2 = v_r2.take_decoy_reply().unwrap();
+    let j2: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+    assert_ne!(j1["orderId"], j2["orderId"]);
+
+    // Cookie-keyed attacker rotates to BRAND NEW IP and still reads back their 2 orders!
+    let mut rb_req = make_req("GET", "/api/v1/users/7/orders", "", h_ck, None);
+    rb_req.remote_addr = "198.51.100.222".into();
+    let mut v_rb = evaluate_with_runtime(&sw_c, "r1", &rb_req, None, &tt_sw, sw_rt, now);
+    let rb = v_rb.take_decoy_reply().unwrap();
+    let rb_json: serde_json::Value = serde_json::from_slice(&rb.body).unwrap();
+    assert_eq!(rb_json["count"], 2);
+    assert_eq!(rb_json["orders"].as_array().unwrap().len(), 2);
+
+    // --- P1: Zero static AWS account fingerprint + multi-keyMode verify_cutoff + STIX UUIDv4 + Cloudflare chunking ---
+    let p_a = persona::DecoyPersona::derive_with_config(
+        &[1u8; 32],
+        "api.example.com.cn",
+        "1.2.3.4",
+        &persona::PersonaConfig {
+            cloud_provider: Some("aws".into()),
+            ..Default::default()
+        },
+    );
+    let p_b = persona::DecoyPersona::derive_with_config(
+        &[2u8; 32],
+        "api.example.com.cn",
+        "1.2.3.4",
+        &persona::PersonaConfig {
+            cloud_provider: Some("aws".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(p_a.domain, "example.com.cn");
+    assert!(!p_a.kms_key.contains("481920384712"));
+    assert!(!p_a.kms_key.contains("-4b1e-9a21"));
+    assert_ne!(p_a.kms_key, p_b.kms_key);
+
+    // Stealth audit catches leaky canaryCookie & header tell-words!
+    let mut bad_stealth = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    bad_stealth.deception.decoys.push(deception::DecoySpec {
+        name: "d1".into(),
+        match_paths: vec!["/probe".into()],
+        canary_cookie: Some("rgnix_canary".into()),
+        headers: std::collections::BTreeMap::from([("X-Server".into(), "my-honeypot-node".into())]),
+        body: "ok".into(),
+        ..Default::default()
+    });
+    let st_rep = intel::audit_coverage(&bad_stealth, None, 0);
+    assert!(
+        st_rep
+            .stealth_warnings
+            .iter()
+            .any(|w| w.contains("canaryCookie"))
+            && st_rep.stealth_warnings.iter().any(|w| w.contains("header")),
+        "stealth audit must catch cookie & header tells: {:?}",
+        st_rep.stealth_warnings
+    );
+
+    // OpenAPI wildcard terrain + scaffold avoiding even occupied `/_internal/v2/lease-handshake`!
+    let openapi = r#"
+openapi: 3.0.3
+paths:
+  /api/v1/users/{id}/orders:
+    get: {}
+    post: {}
+  /_internal/v2/lease-handshake:
+    post: {}
+  /api/v2/internal/export:
+    get: {}
+"#;
+    let oa_terrain = intel::extract_terrain_from_openapi(openapi).unwrap();
+    assert!(
+        oa_terrain
+            .write_paths
+            .contains(&"/api/v1/users/*/orders".to_owned())
+    );
+    let scaf = intel::scaffold_policy(&oa_terrain, None, None, None, None).unwrap();
+    assert_eq!(scaf.collision_count, 0);
+    assert!(scaf.policy.deception.decoys.iter().all(|d| {
+        !d.match_paths
+            .contains(&"/_internal/v2/lease-handshake".to_owned())
+    }));
+    assert!(
+        intel::audit_coverage(&scaf.policy, Some(&oa_terrain), 100)
+            .stealth_warnings
+            .is_empty()
+    );
+
+    // verify_cutoff works across ip_header AND cookie keyModes!
+    for (km, kh, kc) in [
+        (taint::TaintKeyMode::IpHeader, Some("x-client-id"), None),
+        (taint::TaintKeyMode::Cookie, None, Some("app_sid")),
+    ] {
+        let mut pol_km = scaf.policy.clone();
+        pol_km.taint.key_mode = km;
+        pol_km.taint.key_header = kh.map(str::to_owned);
+        pol_km.taint.key_cookie = kc.map(str::to_owned);
+        let cut = intel::verify_cutoff(&pol_km).unwrap();
+        assert!(cut.ok, "verify_cutoff failed for keyMode={km:?}: {cut:?}");
+    }
+
+    // STIX 2.1 RFC 4122 UUIDv4 & Cloudflare 4096-byte expression chunking.
+    let many_inds: Vec<intel::IntelIndicator> = (0..350u32)
+        .map(|i| intel::IntelIndicator {
+            indicator: format!("198.51.{}.{}", (i / 250) + 1, (i % 250) + 1),
+            is_cidr: false,
+            level: "trapped".into(),
+            score: 25,
+            hits: 2,
+            ttl_remaining_secs: 900,
+            confidence: "high".into(),
+            tags: vec!["decoy".into()],
+        })
+        .collect();
+    let cf = intel::format_intel_export(&many_inds, "cloudflare").unwrap();
+    let exprs = cf["expressions"].as_array().unwrap();
+    assert!(
+        exprs.len() >= 2,
+        "350 IPs must split into >=2 Cloudflare chunks"
+    );
+    for e in exprs {
+        assert!(e.as_str().unwrap().len() <= 4096);
+    }
+    let stix = intel::format_intel_export(&many_inds[..2], "stix").unwrap();
+    let bundle_id = stix["id"].as_str().unwrap();
+    assert!(bundle_id.starts_with("bundle--"));
+    let uuid_part = &bundle_id["bundle--".len()..];
+    assert_eq!(uuid_part.len(), 36);
+    assert_eq!(&uuid_part[14..15], "4");
+    let ind_id = stix["objects"][0]["id"].as_str().unwrap();
+    assert!(ind_id.starts_with("indicator--"));
+    assert_eq!(&ind_id["indicator--".len()..].len(), &36);
+    assert_ne!(
+        stix["objects"][0]["id"].as_str().unwrap(),
+        stix["objects"][1]["id"].as_str().unwrap()
+    );
 }

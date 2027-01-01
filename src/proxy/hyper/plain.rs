@@ -1039,6 +1039,9 @@ pub(super) fn select(
         {
             return None;
         }
+        if defense.might_apply_breadcrumbs(path.as_ref()) {
+            return None;
+        }
         if defense.policy.freshness.on_stale == crate::defense::StaleAction::FailClosed {
             let now_unix = super::io::coarse_unix_secs();
             if listener
@@ -1314,7 +1317,7 @@ impl Guard {
             );
         }
         if let Some(fb) = &self.feedback
-            && matches!(self.status, 401 | 403 | 404)
+            && matches!(self.status, 400 | 401 | 403 | 404 | 422)
             && let Some(defense) = route.settings.defense.as_deref().filter(|d| d.is_active())
         {
             crate::proxy::completion::record_defense_response_feedback(

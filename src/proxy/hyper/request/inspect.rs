@@ -84,12 +84,16 @@ pub(super) async fn run_defense(
     }
 
     let t0 = Instant::now();
-    let mut v = crate::defense::evaluate(
+    let mut v = crate::defense::evaluate_with_runtime(
         defense,
         &route.id,
         &ctx.request,
         Some(&ctx.original_uri),
         &listener.shared.taint,
+        crate::defense::inspect::DefenseEvalRuntime {
+            shadow_writes: Some(&listener.shared.shadow_writes),
+            kya_nonces: Some(&listener.shared.kya_nonces),
+        },
         t0,
     );
 
@@ -212,6 +216,12 @@ pub(super) async fn run_defense(
         }
         DA::Decoy => {
             (ctx.defense_exempt, ctx.staining.traffic_type) = (true, "decoy");
+            let delay_ms = v.decoy_delay_ms;
+            if delay_ms > 0
+                && let Ok(_permit) = listener.shared.deception_delays.try_acquire()
+            {
+                tokio::time::sleep(Duration::from_millis(u64::from(delay_ms))).await;
+            }
             let d = v.take_decoy_reply().unwrap_or_else(|| DecoyReply {
                 status: 200,
                 headers: vec![],

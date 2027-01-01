@@ -726,6 +726,9 @@ pub struct VerifyReport {
     /// Per-policy verification results when verifying a multi-document Kubernetes YAML manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies_verified: Vec<PolicyVerifySummary>,
+    /// Optional observe-vs-enforce origin write-cutoff verification report (`--verify-cutoff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<super::intel::CutoffCheckReport>,
 }
 
 fn suggest_minimal_exclusions(
@@ -852,6 +855,7 @@ pub fn verify_policy(
         sample_results: results,
         suggested_exclusions: suggest_minimal_exclusions(&fp_map),
         policies_verified: vec![],
+        cutoff: None,
     }
 }
 
@@ -2243,6 +2247,84 @@ pub fn admin_taint_clear_with_reason(
         ca_file,
         reason,
     )
+}
+
+/// Verifies a manifest and optionally runs the observe-vs-enforce origin-cutoff check.
+pub fn verify_manifest_with_cutoff(
+    manifest: &ParsedManifest,
+    explicit_gw: Option<&DefensePolicy>,
+    benign: &[CorpusSample],
+    attacks: &[CorpusSample],
+    run_cutoff: bool,
+) -> VerifyReport {
+    let mut rep = verify_manifest(manifest, explicit_gw, benign, attacks);
+    if !run_cutoff || manifest.policies.is_empty() {
+        return rep;
+    }
+    let bundled_gw = manifest
+        .policies
+        .iter()
+        .find(|e| e.target_kind.as_deref() == Some("Gateway"))
+        .map(|e| &e.policy);
+    let gw = explicit_gw.or(bundled_gw);
+    let candidate = manifest
+        .policies
+        .iter()
+        .find(|e| e.target_kind.as_deref() != Some("Gateway"))
+        .map(|e| &e.policy)
+        .unwrap_or(&manifest.policies[0].policy);
+    let eff = match gw {
+        Some(g) if !std::ptr::eq(g, candidate) => {
+            DefensePolicy::merge_gateway_and_route(g, candidate)
+        }
+        _ => Ok(candidate.clone()),
+    };
+    match eff.and_then(|p| super::intel::verify_cutoff(&p)) {
+        Ok(cut) => {
+            if !cut.ok {
+                for d in &cut.diagnostics {
+                    rep.diagnostics.push(format!("cutoff: {d}"));
+                }
+                rep.ok = false;
+            }
+            rep.cutoff = Some(cut);
+        }
+        Err(e) => {
+            rep.diagnostics.push(format!("cutoff: {e:#}"));
+            rep.ok = false;
+        }
+    }
+    rep
+}
+
+/// Fetches live taint + recent forensic events from the Admin API and exports high-confidence
+/// attacker threat intelligence in the requested format.
+pub fn admin_export_intel(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    format: &str,
+    min_level: super::taint::TaintLevel,
+    min_score: u32,
+    limit: usize,
+) -> Result<Value> {
+    let taint_val = admin_taint_list(admin_url, token_file, ca_file, limit)?;
+    let entries: Vec<super::taint::TaintEntryView> =
+        serde_json::from_value(taint_val["entries"].clone()).unwrap_or_default();
+    let events: Vec<super::forensic::ForensicEvent> = admin_defense_events(
+        admin_url,
+        token_file,
+        ca_file,
+        limit.min(500),
+        None,
+        None,
+        None,
+    )
+    .ok()
+    .and_then(|v| serde_json::from_value(v["events"].clone()).ok())
+    .unwrap_or_default();
+    let indicators = super::intel::build_intel_indicators(&entries, &events, min_level, min_score);
+    super::intel::format_intel_export(&indicators, format)
 }
 
 pub fn admin_defense_events(

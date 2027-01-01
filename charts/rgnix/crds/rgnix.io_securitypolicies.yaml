@@ -94,6 +94,75 @@ spec:
                   maxItems: 64
                   items:
                     type: string
+                kya:
+                  type: object
+                  description: Audience-bound HMAC-SHA256 Know Your Agent (X-KYA-*) cryptographic bypass for authorized AI agents and CI jobs.
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                    maxSkewSecs:
+                      type: integer
+                      minimum: 5
+                      maximum: 300
+                      default: 60
+                    requireBodySha256:
+                      type: boolean
+                      default: true
+                    keys:
+                      type: array
+                      maxItems: 32
+                      items:
+                        type: object
+                        required: [keyId]
+                        properties:
+                          keyId:
+                            type: string
+                            minLength: 1
+                            maxLength: 64
+                          secret:
+                            type: string
+                          secretEnv:
+                            type: string
+                          secretRef:
+                            type: object
+                            required: [name, key]
+                            properties:
+                              name:
+                                type: string
+                                minLength: 1
+                              namespace:
+                                type: string
+                              key:
+                                type: string
+                                minLength: 1
+                          allowedScopes:
+                            type: array
+                            maxItems: 32
+                            items:
+                              type: string
+                          allowedHosts:
+                            type: array
+                            maxItems: 32
+                            items:
+                              type: string
+                scannerAllowlist:
+                  type: object
+                  description: Authorized scanner bypass using verified CIDRs or constant-time header tokens.
+                  properties:
+                    cidrs:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    headerName:
+                      type: string
+                      default: x-rgnix-scanner-token
+                    tokens:
+                      type: array
+                      maxItems: 32
+                      items:
+                        type: string
                 taint:
                   type: object
                   properties:
@@ -126,6 +195,11 @@ spec:
                       type: integer
                       minimum: 0
                       default: 25
+                    multiClassTrapThreshold:
+                      type: integer
+                      minimum: 0
+                      maximum: 8
+                      default: 0
                     noXdpBanCidrs:
                       type: array
                       maxItems: 64
@@ -161,6 +235,11 @@ spec:
                           minimum: 0
                           maximum: 10000
                           default: 10
+                        validationErrorThreshold:
+                          type: integer
+                          minimum: 0
+                          maximum: 10000
+                          default: 0
                         taintPoints:
                           type: integer
                           minimum: 1
@@ -348,12 +427,74 @@ spec:
                           minimum: 1
                           maximum: 64
                           default: 4
+                    timing:
+                      type: object
+                      description: Bounded entry-hop latency jitter on decoy responses to eliminate sub-millisecond timing tells.
+                      properties:
+                        minMs:
+                          type: integer
+                          minimum: 0
+                          maximum: 5000
+                          default: 0
+                        maxMs:
+                          type: integer
+                          minimum: 0
+                          maximum: 5000
+                          default: 0
+                    persona:
+                      type: object
+                      description: Optional per-policy customization for synthesized deception personas, watermark prefixes, and synthetic MCP/GraphQL schemas.
+                      properties:
+                        domain:
+                          type: string
+                        fallbackDomain:
+                          type: string
+                        cloudProvider:
+                          type: string
+                          enum: [generic, aws, gcp, azure]
+                        regions:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: string
+                        watermarkPrefix:
+                          type: string
+                          minLength: 2
+                          maxLength: 16
+                        customVars:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        mcpServerName:
+                          type: string
+                        mcpTools:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: object
+                            required: [name, description]
+                            properties:
+                              name:
+                                type: string
+                              description:
+                                type: string
+                              argName:
+                                type: string
+                              argDefault:
+                                type: string
+                        graphqlTypeName:
+                          type: string
+                        graphqlQueryField:
+                          type: string
+                    watermarkCredentials:
+                      type: boolean
+                      default: false
                     decoyPacks:
                       type: array
-                      maxItems: 5
+                      maxItems: 7
                       items:
                         type: string
-                        enum: [cloud-creds, k8s-secrets, git-devops, cms-admin, api-swagger]
+                        enum: [cloud-creds, k8s-secrets, git-devops, cms-admin, api-swagger, ai-mcp, graphql-introspect]
                     decoys:
                       type: array
                       maxItems: 64
@@ -365,6 +506,10 @@ spec:
                             type: string
                             minLength: 1
                             maxLength: 64
+                          kind:
+                            type: string
+                            enum: [template, synthetic_mcp, synthetic_graphql, near_miss_gate]
+                            default: template
                           matchPaths:
                             type: array
                             items:
@@ -409,6 +554,136 @@ spec:
                           captureCredentials:
                             type: boolean
                             default: false
+                          nearMissSteps:
+                            type: array
+                            maxItems: 16
+                            items:
+                              type: string
+                    labyrinth:
+                      type: object
+                      description: Stateless HMAC-signed paginated labyrinth with progressive tarpit activation.
+                      properties:
+                        enabled:
+                          type: boolean
+                          default: false
+                        paths:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: string
+                        pageSize:
+                          type: integer
+                          minimum: 1
+                          maximum: 20
+                          default: 5
+                        maxPages:
+                          type: integer
+                          minimum: 1
+                          maximum: 100000
+                          default: 500
+                        tarpitStartPage:
+                          type: integer
+                          minimum: 0
+                          default: 3
+                        taintPoints:
+                          type: integer
+                          minimum: 0
+                          default: 15
+                        idPrefix:
+                          type: string
+                          default: rec_
+                        shardPrefix:
+                          type: string
+                          default: prod-shard-
+                        canaryCookie:
+                          type: string
+                        itemsField:
+                          type: string
+                          default: items
+                        statuses:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: string
+                        scopes:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: string
+                        itemTemplate:
+                          type: string
+                    shadowWrites:
+                      type: array
+                      maxItems: 32
+                      description: In-gateway simulated write rules (Shadow CRUD) absorbing writes from trapped actors without touching origin.
+                      items:
+                        type: object
+                        required: [name, matchPaths]
+                        properties:
+                          name:
+                            type: string
+                          matchPaths:
+                            type: array
+                            items:
+                              type: string
+                          methods:
+                            type: array
+                            items:
+                              type: string
+                              enum: [POST, PUT, PATCH, DELETE]
+                          successStatus:
+                            type: integer
+                            minimum: 200
+                            maximum: 299
+                            default: 201
+                          confirmationPrefix:
+                            type: string
+                            default: REQ-
+                          successMessage:
+                            type: string
+                          persistFields:
+                            type: array
+                            items:
+                              type: string
+                          allowGetReadback:
+                            type: boolean
+                            default: true
+                          responseTemplate:
+                            type: string
+                          readbackItemsField:
+                            type: string
+                            default: items
+                          extraHeaders:
+                            type: object
+                            additionalProperties:
+                              type: string
+                    responseBreadcrumbs:
+                      type: array
+                      maxItems: 32
+                      description: Browser-inert Link response headers injected on benign 200 OK responses to steer autonomous recon agents into decoys.
+                      items:
+                        type: object
+                        required: [name, matchPaths, targetPath]
+                        properties:
+                          name:
+                            type: string
+                          matchPaths:
+                            type: array
+                            items:
+                              type: string
+                          targetPath:
+                            type: string
+                          rel:
+                            type: string
+                            default: service-desc
+                          statusCodes:
+                            type: array
+                            items:
+                              type: integer
+                          extraHeaders:
+                            type: object
+                            additionalProperties:
+                              type: string
                 forensic:
                   type: object
                   properties:

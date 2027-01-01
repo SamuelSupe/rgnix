@@ -194,6 +194,11 @@ fn append_route_response_headers(
             crate::cors::append_vary_dedup(response.headers_mut(), t);
         }
     }
+    if !ctx.defense_exempt
+        && let Some(defense) = route.settings.defense.as_deref()
+    {
+        defense.apply_response_breadcrumbs(&ctx.request.path, status, response.headers_mut());
+    }
     Ok(())
 }
 

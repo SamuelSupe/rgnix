@@ -528,6 +528,80 @@ pub enum DefenseCommand {
         corpus: Option<PathBuf>,
         #[arg(long)]
         attacks: Option<PathBuf>,
+        /// Also verify observe-vs-enforce origin write cutoff, cross-IP watermark replay, and shared-NAT safety.
+        #[arg(long, default_value_t = false)]
+        verify_cutoff: bool,
+    },
+    /// Generate a collision-free AI deception SecurityPolicy from K8s HTTPRoute/GRPCRoute manifests or OpenAPI specs.
+    Scaffold {
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        openapi: Option<PathBuf>,
+        #[arg(long)]
+        target_kind: Option<String>,
+        #[arg(long)]
+        target_name: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long, default_value = "ai-deception-policy")]
+        policy_name: String,
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Audit AI-agent loop coverage, decoy stealth tells, and real-route path collisions.
+    AuditCoverage {
+        #[arg(short = 'f', long)]
+        file: PathBuf,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        openapi: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        min_percent: u8,
+    },
+    /// Export high-confidence trapped/banned attacker intel (json|txt|stix|cloudflare|aws-waf|crowdsec|xdp-cidr).
+    ExportIntel {
+        #[command(flatten)]
+        admin: AdminClientArgs,
+        /// Optional offline taint JSON snapshot instead of querying --admin-url.
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, default_value = "json")]
+        format: String,
+        #[arg(long, default_value = "trapped")]
+        min_level: String,
+        #[arg(long, default_value_t = 10)]
+        min_score: u32,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Mint signed X-KYA-* headers for authorized AI agents and CI jobs.
+    KyaSign {
+        #[arg(long)]
+        key_id: String,
+        #[arg(long, env = "RGNIX_KYA_SECRET")]
+        secret: Option<String>,
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        #[arg(long, default_value = "authorized-agent")]
+        principal: String,
+        #[arg(long, default_value = "read:api")]
+        scope: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        #[arg(long, default_value = "/")]
+        path: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        timestamp: Option<u64>,
+        #[arg(long)]
+        nonce: Option<String>,
+        #[arg(long, default_value = "json")]
+        format: String,
     },
     Apply {
         #[arg(long)]
@@ -1414,6 +1488,7 @@ fn run_defense_command(
             gateway_policy,
             corpus,
             attacks,
+            verify_cutoff,
         } => {
             let manifest = cli::load_policy_manifest(&file)?;
             let gw = gateway_policy
@@ -1431,15 +1506,185 @@ fn run_defense_command(
                 .transpose()
                 .map(Option::unwrap_or_default)
             };
-            let rep = cli::verify_manifest(
+            let rep = cli::verify_manifest_with_cutoff(
                 &manifest,
                 gw.as_ref(),
                 &rd(corpus.as_deref())?,
                 &rd(attacks.as_deref())?,
+                verify_cutoff,
             );
             out(&rep)?;
             anyhow::ensure!(rep.ok, "defense policy verification failed");
             return Ok(());
+        }
+        DefenseCommand::Scaffold {
+            manifest,
+            openapi,
+            target_kind,
+            target_name,
+            namespace,
+            policy_name,
+            output,
+        } => {
+            let mut terrain = crate::defense::intel::RouteTerrain::default();
+            if let Some(mpath) = manifest.as_deref() {
+                let raw = String::from_utf8(script::agent::read_bounded(mpath, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_k8s_yaml(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+            }
+            if let Some(opath) = openapi.as_deref() {
+                let raw = String::from_utf8(script::agent::read_bounded(opath, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_openapi(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+            }
+            let report = crate::defense::intel::scaffold_policy(
+                &terrain,
+                target_kind.as_deref(),
+                target_name.as_deref(),
+                Some(&namespace),
+                Some(&policy_name),
+            )?;
+            if let Some(out_path) = output.as_deref() {
+                let yaml = match &report.k8s_manifest {
+                    Some(doc) => serde_yaml_ng::to_string(doc)?,
+                    None => serde_yaml_ng::to_string(&report.policy)?,
+                };
+                std::fs::write(out_path, yaml)?;
+            }
+            return out(&report);
+        }
+        DefenseCommand::AuditCoverage {
+            file,
+            manifest,
+            openapi,
+            min_percent,
+        } => {
+            let (pol, _) = cli::load_policy_file(&file)?;
+            let mut terrain = crate::defense::intel::RouteTerrain::default();
+            let mut has_terrain = false;
+            if let Some(mpath) = manifest.as_deref() {
+                let raw = String::from_utf8(script::agent::read_bounded(mpath, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_k8s_yaml(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+                has_terrain = true;
+            }
+            if let Some(opath) = openapi.as_deref() {
+                let raw = String::from_utf8(script::agent::read_bounded(opath, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_openapi(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+                has_terrain = true;
+            }
+            let rep = crate::defense::intel::audit_coverage(
+                &pol,
+                has_terrain.then_some(&terrain),
+                min_percent,
+            );
+            out(&rep)?;
+            anyhow::ensure!(rep.ok, "defense coverage audit failed");
+            return Ok(());
+        }
+        DefenseCommand::ExportIntel {
+            admin,
+            input,
+            format,
+            min_level,
+            min_score,
+            limit,
+        } => {
+            let lvl = match min_level.trim().to_ascii_lowercase().as_str() {
+                "suspicious" => crate::defense::taint::TaintLevel::Suspicious,
+                "trapped" => crate::defense::taint::TaintLevel::Trapped,
+                "banned" => crate::defense::taint::TaintLevel::Banned,
+                other => anyhow::bail!(
+                    "invalid --min-level {other:?} (expected suspicious|trapped|banned)"
+                ),
+            };
+            let exported = if let Some(in_path) = input.as_deref() {
+                let val: serde_json::Value = serde_json::from_slice(&script::agent::read_bounded(
+                    in_path,
+                    8 * 1024 * 1024,
+                )?)?;
+                let entries: Vec<crate::defense::taint::TaintEntryView> =
+                    serde_json::from_value(val["entries"].clone()).unwrap_or_default();
+                let events: Vec<crate::defense::forensic::ForensicEvent> =
+                    serde_json::from_value(val["events"].clone()).unwrap_or_default();
+                let inds = crate::defense::intel::build_intel_indicators(
+                    &entries, &events, lvl, min_score,
+                );
+                crate::defense::intel::format_intel_export(&inds, &format)?
+            } else {
+                cli::admin_export_intel(
+                    &admin.admin_url,
+                    admin.token_file.as_deref(),
+                    admin.ca_file.as_deref(),
+                    &format,
+                    lvl,
+                    min_score,
+                    limit,
+                )?
+            };
+            return out(&exported);
+        }
+        DefenseCommand::KyaSign {
+            key_id,
+            secret,
+            secret_file,
+            principal,
+            scope,
+            method,
+            host,
+            path,
+            body,
+            timestamp,
+            nonce,
+            format,
+        } => {
+            let secret_bytes = if let Some(sf) = secret_file.as_deref() {
+                let raw = String::from_utf8(crate::controls::read_bounded(sf, 4098)?)?;
+                raw.trim().as_bytes().to_vec()
+            } else if let Some(s) = secret.as_deref().filter(|s| !s.is_empty()) {
+                s.as_bytes().to_vec()
+            } else {
+                anyhow::bail!("provide --secret, --secret-file, or RGNIX_KYA_SECRET");
+            };
+            let ts = timestamp.unwrap_or_else(crate::defense::gossip::now_unix_secs);
+            let nonce_val = nonce.unwrap_or_else(|| {
+                let a: u64 = rand::random();
+                let b: u64 = rand::random();
+                format!("{a:016x}{b:016x}")
+            });
+            let headers = crate::defense::kya::sign_kya_headers(
+                &key_id,
+                &secret_bytes,
+                &principal,
+                &scope,
+                &method,
+                &host,
+                &path,
+                body.as_bytes(),
+                ts,
+                &nonce_val,
+            );
+            if format.eq_ignore_ascii_case("curl") {
+                let flags: Vec<String> = headers
+                    .iter()
+                    .map(|(k, v)| format!("-H '{k}: {v}'"))
+                    .collect();
+                println!("{}", flags.join(" "));
+                return Ok(());
+            }
+            return out(&serde_json::json!({
+                "key_id": key_id,
+                "principal": principal,
+                "scope": scope,
+                "host": host,
+                "timestamp": ts,
+                "headers": headers
+            }));
         }
         DefenseCommand::Apply {
             file,

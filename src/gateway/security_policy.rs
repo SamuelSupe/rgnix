@@ -38,6 +38,10 @@ pub struct Spec {
     pub allow_route_exclusions: bool,
     pub allow_route_taint_isolation: bool,
     pub bypass_cidrs: Vec<String>,
+    #[serde(default)]
+    pub kya: crate::defense::kya::KyaPolicy,
+    #[serde(default)]
+    pub scanner_allowlist: crate::defense::kya::ScannerAllowlistPolicy,
     pub taint: TaintPolicy,
     pub waf: WafPolicy,
     pub deception: DeceptionPolicy,
@@ -61,6 +65,8 @@ impl Spec {
             allow_route_exclusions: self.allow_route_exclusions,
             allow_route_taint_isolation: self.allow_route_taint_isolation,
             bypass_cidrs: self.bypass_cidrs.clone(),
+            kya: self.kya.clone(),
+            scanner_allowlist: self.scanner_allowlist.clone(),
             taint: self.taint.clone(),
             waf: self.waf.clone(),
             deception: self.deception.clone(),
@@ -76,6 +82,8 @@ impl Spec {
             allow_route_exclusions: p.allow_route_exclusions,
             allow_route_taint_isolation: p.allow_route_taint_isolation,
             bypass_cidrs: p.bypass_cidrs,
+            kya: p.kya,
+            scanner_allowlist: p.scanner_allowlist,
             taint: p.taint,
             waf: p.waf,
             deception: p.deception,
@@ -157,6 +165,52 @@ fn prepare(
                 "decoy ConfigMap body exceeds 64 KiB"
             );
             d.body = txt.to_owned();
+        }
+    }
+    for k in &mut p.kya.keys {
+        if let Some(sref) = &mut k.secret_ref {
+            sref.validate()?;
+            let tns = sref.namespace.get_or_insert_with(|| ns.to_owned()).clone();
+            if tns != ns {
+                let ok = permitted_from_group(
+                    res,
+                    SECURITY_POLICY_GROUP,
+                    ns,
+                    SECURITY_POLICY_KIND,
+                    &tns,
+                    "Secret",
+                    &sref.name,
+                );
+                ensure!(
+                    ok,
+                    "RefNotPermitted: kya.keys[].secretRef {tns}/{} requires ReferenceGrant",
+                    sref.name
+                );
+            }
+            let sec = bidx.secret(&tns, &sref.name).with_context(|| {
+                format!("kya.keys[].secretRef Secret {tns}/{} not found", sref.name)
+            })?;
+            let bytes = sec
+                .data
+                .as_ref()
+                .and_then(|d| d.get(&sref.key))
+                .map(|b| b.0.as_slice())
+                .with_context(|| {
+                    format!(
+                        "kya.keys[].secretRef Secret {tns}/{} missing key {:?}",
+                        sref.name, sref.key
+                    )
+                })?;
+            let raw = std::str::from_utf8(bytes)
+                .context("kya.keys[].secretRef Secret value must be valid UTF-8")?
+                .trim();
+            ensure!(
+                (16..=4096).contains(&raw.len()),
+                "kya.keys[].secretRef Secret {tns}/{}:{} must be 16..=4096 bytes",
+                sref.name,
+                sref.key
+            );
+            k.secret = Some(raw.to_owned());
         }
     }
     // Materialize owning namespace BEFORE Gateway+Route merge (BUG-1) and verify ReferenceGrant.

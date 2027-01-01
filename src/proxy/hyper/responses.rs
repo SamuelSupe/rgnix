@@ -172,6 +172,15 @@ pub(crate) fn prepare(
                 }
             }
         }
+        if !ctx.defense_exempt
+            && let Some(defense) = route.settings.defense.as_deref()
+        {
+            defense.apply_response_breadcrumbs(
+                &ctx.request.path,
+                ctx.status,
+                response.headers_mut(),
+            );
+        }
         return Ok(());
     }
     let empty = Response::new(Payload::Full(Full::new(Bytes::new())));

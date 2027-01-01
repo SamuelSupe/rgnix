@@ -8,8 +8,8 @@
 
 1. **Zero-allocation SIMD clean-traffic prefilter:** On aarch64 (NEON) and x86-64, clean requests without suspicious bytes, digrams, or scanner User-Agents bypass full normalization, regexes, and lexers entirely (~59–61 ns/op for clean API `GET`, ~131 ns/op for 512 B JSON `POST`). Any field exceeding `8 KiB` automatically falls back to overlapping 8 KiB / 512 B sliding-window inspection (bounded by a 768 KiB total budget), and non-`identity` `Content-Encoding` (`gzip`/`deflate`/`br`/`zstd`) runs bounded decompression with 32× bomb-ratio protection (`WAF-PROTO-001`) so padding or compressed bodies cannot bypass detection.
 2. **Bounded linear-time anti-evasion normalizer & OWASP Top 10 engine:** Runs 2-pass bounded percent decoding, HTML entity decoding (named + numeric + zero-padded), null-byte stripping, SQL inline-comment folding (including arbitrary non-empty `/*...*/` splits), stack-only SQLi lexical fingerprinting, zero-allocation XSS scanning (including backtick/vertical-tab separators and `data:text/javascript`), and 8 linear-time OWASP rulesets (`sqli`, `xss`, `path-traversal`, `rce`, `ssrf`, `java-rce`, `xxe-ssti`, `scanner`), plus JSON key/depth (`PL2`), `multipart/form-data` text fields & dangerous upload filenames (`WAF-UPLOAD-001`), form-urlencoded keys, and gRPC binary body skipping.
-3. **Active deception & cache/tunnel isolation:** Built-in decoy packs (`cloud-creds`, `k8s-secrets`, `git-devops`, `cms-admin`, `api-swagger`), custom decoys (inline or `ConfigMap` `bodyConfigMapRef`), stateless HMAC-SHA256 signed **canary cookie tripwires** (`cnry_<ts>_<nonce>_<mac>`) that track attackers across proxy/IP hops, independent-budget async **tarpits** (`TarpitBudget` with per-IP and global caps), and transparent **honeypot backend diversion**. Trapped traffic diverted to a honeypot **never** reads, populates, or invalidates the shared production HTTP cache, **never** opens raw `CONNECT`/`WebSocket` tunnels to the honeypot, and **never** contaminates canary rollout error budgets (`ctx.defense_exempt`).
-4. **Dual-scope TTL taint table & multi-replica UDP gossip:** Bounded 64-shard TTL taint table with lock-free atomic filters (`gateway`-shared by default, optional `route`-isolated with Gateway inheritance), NAT-friendly composite keys (`ip`, `ip_ua`, `ip_header`, `cookie`) + `noXdpBanCidrs`, response-phase taint feedback (404 scan & 401/403 auth brute-force bursts), and authenticated HMAC-SHA256 UDP gossip (`--defense-gossip-bind`, `--defense-gossip-secret-file`) with per-source/global flood rate-limiting.
+3. **Active deception, AI-agent containment & cache/tunnel isolation:** 7 built-in stealth decoy packs (`cloud-creds`, `k8s-secrets`, `git-devops`, `cms-admin`, `api-swagger`, `ai-mcp`, `graphql-introspect`), zero-state deterministic **Persona rendering** (`deception.persona` with cloud-neutral/`aws`/`gcp`/`azure` flavors, public-suffix domain extraction, `customVars`, custom MCP/GraphQL schemas, and per-policy `watermarkPrefix`), stateless HMAC-SHA256 **body-embedded watermarked credentials** (`{{canary_token}}`, minting distinct tokens per occurrence) catching cookieless cross-IP credential replay across headers (including `Authorization: Basic` base64), percent-decoded queries, and bodies, neutral **canary cookie tripwires** (`sid_ctx=cnry_<ts>_<nonce>_<mac>`), bounded entry-hop latency parity (`deception.timing`), stateless HMAC-signed **paginated labyrinth** (`deception.labyrinth` with progressive `tarpitStartPage` and customizable `itemTemplate`/`itemsField`), `422` near-miss validation gates (`near_miss_gate`), bounded in-gateway **Shadow Writes** (`deception.shadowWrites` absorbing nested JSON mutations from trapped actors with per-actor `GET` read-back and custom `responseTemplate`), browser-inert `Link` **response breadcrumbs** (`deception.responseBreadcrumbs`, path-gated so non-matching paths stay on the zero-copy fast path), independent-budget async **tarpits** (`TarpitBudget`), and transparent **honeypot backend diversion**. Trapped or absorbed deception traffic **never** reads, populates, or invalidates the shared production HTTP cache, **never** opens raw `CONNECT`/`WebSocket` tunnels, and **never** contaminates canary rollout error budgets (`ctx.defense_exempt`).
+4. **Dual-scope TTL taint table, behavioral escalation, KYA bypass & UDP gossip:** Bounded 64-shard TTL taint table with lock-free atomic filters (`gateway`-shared by default, optional `route`-isolated with Gateway inheritance), NAT-friendly composite keys (`ip`, `ip_ua`, `ip_header`, `cookie`) + `noXdpBanCidrs`, multi-class cross-ruleset trap escalation (`taint.multiClassTrapThreshold`), response-phase taint feedback (404 scans, 401/403 auth brute-force, and 400/422 validation exploration via `validationErrorThreshold`), Host/audience-bound cryptographic **KYA (`X-KYA-*`)** authorization bypass (supporting Kubernetes `secretRef` + `ReferenceGrant`, `allowedHosts`, multi-scope tokens, and fail-closed body SHA-256 verification) + `scannerAllowlist`, and authenticated HMAC-SHA256 UDP gossip (`--defense-gossip-bind`, `--defense-gossip-secret-file`) with per-source/global flood rate-limiting.
 5. **Independent `SecurityPolicy` CRD & SecOps guardrails:** Owned by platform security teams separately from developer `HTTPRoute`/`RoutePolicy` resources (`rgnix.io/v1beta1`, kind `SecurityPolicy`). Gateway baselines with `locked: true` enforce strict non-weakening merges across mode, rulesets, thresholds, exclusions, taint TTL/key mode, forensics, and honeypot targets. Under `locked: true`, enabling `taint.xdpBan.enabled: true` forbids child routes from switching to `taint.scope: route`, and permitted route taint isolation on a Gateway-scoped baseline enforces `inheritGatewayTaint: true`.
 
 ---
@@ -174,7 +174,7 @@ RGL scripts (`route.rgl`) can inspect the L1 defense verdict without re-running 
 
 - `sec.score()` — effective request + taint score (`i64`)
 - `sec.trapped()` — whether the source is currently trapped (`bool`)
-- `sec.has_tag("sqli")` — check whether a specific rule/evasion tag fired (`sqli`, `xss`, `rce`, `decoy`, `canary`, `upload`, `trapped`, etc.)
+- `sec.has_tag("sqli")` — check whether a specific rule/evasion tag fired (`sqli`, `xss`, `rce`, `decoy`, `canary`, `canary_replay`, `labyrinth`, `shadow_write`, `mcp_trap`, `graphql_trap`, `near_miss`, `kya_verified`, `multi_class`, `upload`, `trapped`, etc.)
 - `sec.action()` — effective action string (`allow`, `observe`, `forensic_mirror`, `decoy`, `tarpit`, `honeypot`, `block`)
 - `route.reply_with(status, content_type, body)` — emit custom synthetic deception responses directly from RGL
 
@@ -187,9 +187,21 @@ rgnix provides a unified CLI (`rgnix defense`) and zero-dependency stdio MCP ser
 ### CLI commands
 
 ```sh
-# Offline / multi-document verification gate (schema, ReDoS bounds, locked merge, ReferenceGrant, corpora)
+# Offline / multi-document verification gate (schema, ReDoS bounds, locked merge, ReferenceGrant, corpora, optional cutoff check)
 rgnix defense verify -f examples/security-policy-waf-honeypot.yaml \
-  --corpus benign.json --attacks attacks.json
+  --corpus benign.json --attacks attacks.json --verify-cutoff
+
+# Terrain-first collision-free AI deception policy scaffold from HTTPRoute/GRPCRoute or OpenAPI
+rgnix defense scaffold --manifest gateway.yaml --target-kind Gateway --target-name edge-gw --namespace edge -o policy.yaml
+
+# Audit AI-agent loop coverage, decoy stealth tells, and real-route path collisions
+rgnix defense audit-coverage -f policy.yaml --manifest gateway.yaml --min-percent 80
+
+# Export high-confidence trapped/banned attacker intel (json|txt|stix|cloudflare|aws-waf|crowdsec|xdp-cidr)
+rgnix defense export-intel --admin-url http://127.0.0.1:9090 --token-file token --format stix --min-level trapped
+
+# Sign Host/audience-bound X-KYA-* headers for authorized internal AI agents and CI jobs
+rgnix defense kya-sign --key-id ci-bot --secret-file kya.key --principal deploy-agent --scope read:api --method GET --host api.example.com --path /api/v1/items
 
 # Inspect local file or live K8s SecurityPolicy
 rgnix defense inspect --k8s-namespace edge --policy gateway-defense-baseline
@@ -216,15 +228,18 @@ Without `--report-replicas`, the Gateway can confirm only its own publication. F
 
 ### MCP tools & `rgnix-waf-defense` Agent Plugin
 
-`rgnix mcp` exposes 5 read-only tools by default and 4 write tools only when explicitly opt-in (`--enable-defense-write`). As of `v2.2.1`, Admin API tools fail closed unless pinned on the server via `--admin-url` (`RGNIX_MCP_ADMIN_URL`), `--admin-token-file` (`RGNIX_MCP_ADMIN_TOKEN_FILE`), and optional `--admin-ca-file` (`RGNIX_MCP_ADMIN_CA_FILE`), and local file reads require symlink-safe containment under `--read-root` (`RGNIX_MCP_READ_ROOT`) or an exact match in `--allowed-defense-files` (inline YAML/JSON payloads always work). `rgnix_defense_rollback` with `emergency_observe: true` requires `--allow-downgrade`, and K8s write tools check namespace allowlists before reading live cluster objects:
+`rgnix mcp` exposes 8 read-only tools by default and 4 write tools only when explicitly opt-in (`--enable-defense-write`). As of `v2.2.1`, Admin API tools fail closed unless pinned on the server via `--admin-url` (`RGNIX_MCP_ADMIN_URL`), `--admin-token-file` (`RGNIX_MCP_ADMIN_TOKEN_FILE`), and optional `--admin-ca-file` (`RGNIX_MCP_ADMIN_CA_FILE`), and local file reads require symlink-safe containment under `--read-root` (`RGNIX_MCP_READ_ROOT`) or an exact match in `--allowed-defense-files` (inline YAML/JSON payloads always work). `rgnix_defense_rollback` with `emergency_observe: true` requires `--allow-downgrade`, and K8s write tools check namespace allowlists before reading live cluster objects:
 
 | Tool | Access | Purpose |
 | :--- | :--- | :--- |
 | `rgnix_defense_inspect` | Read-only | Inspect K8s `SecurityPolicy` or standalone policy & effective digest |
-| `rgnix_defense_verify` | Read-only | Run schema, linear-time regex, lock-merge, corpus zero-FP + auto `suggested_exclusions` |
+| `rgnix_defense_verify` | Read-only | Run schema, linear-time regex, lock-merge, corpus zero-FP, optional `verify_cutoff` + auto `suggested_exclusions` |
 | `rgnix_defense_wait` | Read-only | Wait for multi-replica convergence via `SecurityPolicy.status` |
 | `rgnix_defense_taint_list` | Read-only | Inspect live top tainted/trapped/banned entries and gossip peer count |
 | `rgnix_defense_events` | Read-only | Query recent redacted forensic events from the in-memory `ForensicRing` |
+| `rgnix_defense_scaffold` | Read-only | Generate collision-free AI deception policy from `HTTPRoute`/OpenAPI terrain |
+| `rgnix_defense_audit_coverage` | Read-only | Audit 6-class AI-agent loop coverage, stealth tell-words, and route collisions |
+| `rgnix_defense_export_intel` | Read-only | Export high-confidence attacker indicators (STIX/Cloudflare/AWS WAF/CrowdSec/XDP CIDR) |
 | `rgnix_defense_apply` | Write (`--enable-defense-write`) | Server-Side Apply / atomic file write with CAS, dry-run, and downgrade guard |
 | `rgnix_defense_patch` | Write (`--enable-defense-write`) | Incremental typed patch ops (`upsert_rule`, `add_exclusion`, `set_ruleset_mode`, etc.) |
 | `rgnix_defense_rollback` | Write (`--enable-defense-write`) | Roll back to previous verified revision (content-addressed + pinned `history_dir`) or `observe` |

@@ -3,7 +3,7 @@
 use super::{
     DefenseMode, deception, forensic, gossip,
     inspect::{BodyKind, CustomFastPrefilter, classify_body},
-    taint,
+    kya, shadow, taint,
     waf::{self, BuiltinEngine, RulesetMask},
 };
 use crate::{body::Inspection, script::RequestData};
@@ -40,7 +40,22 @@ pub struct ResponseFeedbackPolicy {
     pub window_secs: u64,
     pub not_found_threshold: u32,
     pub auth_fail_threshold: u32,
+    /// Optional threshold of `400`/`422` validation errors per window signaling parameter fuzzing (0 = disabled).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub validation_error_threshold: u32,
     pub taint_points: u32,
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+fn is_default_kya(k: &kya::KyaPolicy) -> bool {
+    *k == kya::KyaPolicy::default()
+}
+fn is_default_scanner_allowlist(s: &kya::ScannerAllowlistPolicy) -> bool {
+    *s == kya::ScannerAllowlistPolicy::default()
 }
 impl Default for ResponseFeedbackPolicy {
     fn default() -> Self {
@@ -49,6 +64,7 @@ impl Default for ResponseFeedbackPolicy {
             window_secs: 60,
             not_found_threshold: 20,
             auth_fail_threshold: 10,
+            validation_error_threshold: 0,
             taint_points: 5,
         }
     }
@@ -59,7 +75,8 @@ impl ResponseFeedbackPolicy {
             (5..=3600).contains(&self.window_secs)
                 && (1..=100).contains(&self.taint_points)
                 && self.not_found_threshold <= 10_000
-                && self.auth_fail_threshold <= 10_000,
+                && self.auth_fail_threshold <= 10_000
+                && self.validation_error_threshold <= 10_000,
             "invalid taint.responseFeedback configuration"
         );
         Ok(())
@@ -80,6 +97,9 @@ pub struct TaintPolicy {
     pub ttl: String,
     pub trap_score: u32,
     pub ban_score: u32,
+    /// Optional distinct WAF ruleset count within TTL that immediately escalates actor to `Trapped` (0 = disabled).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub multi_class_trap_threshold: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub no_xdp_ban_cidrs: Vec<String>,
     pub xdp_ban: XdpBanPolicy,
@@ -97,6 +117,7 @@ impl Default for TaintPolicy {
             ttl: "30m".into(),
             trap_score: 10,
             ban_score: 25,
+            multi_class_trap_threshold: 0,
             no_xdp_ban_cidrs: vec![],
             xdp_ban: Default::default(),
             response_feedback: Default::default(),
@@ -244,6 +265,10 @@ pub struct DefensePolicy {
     pub allow_route_exclusions: bool,
     pub allow_route_taint_isolation: bool,
     pub bypass_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_kya")]
+    pub kya: kya::KyaPolicy,
+    #[serde(default, skip_serializing_if = "is_default_scanner_allowlist")]
+    pub scanner_allowlist: kya::ScannerAllowlistPolicy,
     pub taint: TaintPolicy,
     pub waf: WafPolicy,
     pub deception: deception::DeceptionPolicy,
@@ -258,6 +283,8 @@ impl Default for DefensePolicy {
             allow_route_exclusions: true,
             allow_route_taint_isolation: true,
             bypass_cidrs: vec![],
+            kya: Default::default(),
+            scanner_allowlist: Default::default(),
             taint: Default::default(),
             waf: Default::default(),
             deception: Default::default(),
@@ -411,6 +438,12 @@ impl DefensePolicy {
             "banScore < trapScore"
         );
         ensure!(
+            t.multi_class_trap_threshold <= 8,
+            "taint.multiClassTrapThreshold must be 0..=8"
+        );
+        self.kya.validate()?;
+        self.scanner_allowlist.validate()?;
+        ensure!(
             matches!(w.paranoia_level, 1 | 2),
             "paranoiaLevel must be 1 or 2"
         );
@@ -539,6 +572,25 @@ impl DefensePolicy {
             )?;
             m.bypass_cidrs = gw.bypass_cidrs.clone();
             lock(
+                !rt.kya.enabled
+                    || (gw.kya.enabled && rt.kya.keys.iter().all(|k| gw.kya.keys.contains(k))),
+                "route cannot enable or add KYA bypass keys under locked Gateway",
+            )?;
+            m.kya = gw.kya.clone();
+            lock(
+                rt.scanner_allowlist
+                    .cidrs
+                    .iter()
+                    .all(|c| gw.scanner_allowlist.cidrs.contains(c))
+                    && rt
+                        .scanner_allowlist
+                        .tokens
+                        .iter()
+                        .all(|t| gw.scanner_allowlist.tokens.contains(t)),
+                "route cannot add scannerAllowlist entries under locked Gateway",
+            )?;
+            m.scanner_allowlist = gw.scanner_allowlist.clone();
+            lock(
                 rtt.no_xdp_ban_cidrs
                     .iter()
                     .all(|c| gt.no_xdp_ban_cidrs.contains(c)),
@@ -572,10 +624,29 @@ impl DefensePolicy {
                         rtt.response_feedback.auth_fail_threshold,
                         10,
                     )?;
+                    m.taint.response_feedback.validation_error_threshold = lock_u32(
+                        "taint.responseFeedback.validationErrorThreshold",
+                        gt.response_feedback.validation_error_threshold,
+                        rtt.response_feedback.validation_error_threshold,
+                        0,
+                    )?;
                     m.taint.response_feedback.taint_points = gt
                         .response_feedback
                         .taint_points
                         .max(rtt.response_feedback.taint_points);
+                }
+            }
+            if gt.multi_class_trap_threshold > 0 {
+                if rtt.multi_class_trap_threshold == 0 {
+                    m.taint.multi_class_trap_threshold = gt.multi_class_trap_threshold;
+                } else {
+                    lock(
+                        rtt.multi_class_trap_threshold <= gt.multi_class_trap_threshold,
+                        "route cannot relax locked taint.multiClassTrapThreshold",
+                    )?;
+                    m.taint.multi_class_trap_threshold = gt
+                        .multi_class_trap_threshold
+                        .min(rtt.multi_class_trap_threshold);
                 }
             }
             if rtt.key_mode == taint::TaintKeyMode::Ip && gt.key_mode != taint::TaintKeyMode::Ip {
@@ -665,6 +736,31 @@ impl DefensePolicy {
             }
             m.deception.decoy_packs =
                 union_sorted_strings(&gw.deception.decoy_packs, &rt.deception.decoy_packs);
+            m.deception.watermark_credentials =
+                gw.deception.watermark_credentials || rt.deception.watermark_credentials;
+            if gw.deception.timing.is_enabled() {
+                let def_tm = deception::DeceptionTimingConfig::default();
+                lock(
+                    rt.deception.timing.is_enabled() || rt.deception.timing == def_tm,
+                    "route cannot disable locked deception.timing",
+                )?;
+                if !rt.deception.timing.is_enabled() {
+                    m.deception.timing = gw.deception.timing;
+                }
+            }
+            if gw.deception.labyrinth.enabled {
+                let def_lb = shadow::LabyrinthSpec::default();
+                lock(
+                    rt.deception.labyrinth.enabled || rt.deception.labyrinth == def_lb,
+                    "route cannot disable locked deception.labyrinth",
+                )?;
+                if !rt.deception.labyrinth.enabled {
+                    m.deception.labyrinth = gw.deception.labyrinth.clone();
+                }
+            }
+            if !gw.deception.persona.is_default() && rt.deception.persona.is_default() {
+                m.deception.persona = gw.deception.persona.clone();
+            }
             if gw.deception.tarpit.enabled {
                 let def_tp = deception::TarpitConfig::default();
                 lock(
@@ -762,6 +858,27 @@ impl DefensePolicy {
         } else {
             m.bypass_cidrs = gw.bypass_cidrs.clone();
             extend_unique_strings(&mut m.bypass_cidrs, &rt.bypass_cidrs, false);
+            if !m.kya.enabled && gw.kya.enabled {
+                m.kya = gw.kya.clone();
+            }
+            if !m.scanner_allowlist.is_active() && gw.scanner_allowlist.is_active() {
+                m.scanner_allowlist = gw.scanner_allowlist.clone();
+            }
+            if m.taint.multi_class_trap_threshold == 0 && gw.taint.multi_class_trap_threshold > 0 {
+                m.taint.multi_class_trap_threshold = gw.taint.multi_class_trap_threshold;
+            }
+            if !m.deception.watermark_credentials && gw.deception.watermark_credentials {
+                m.deception.watermark_credentials = true;
+            }
+            if !m.deception.timing.is_enabled() && gw.deception.timing.is_enabled() {
+                m.deception.timing = gw.deception.timing;
+            }
+            if !m.deception.labyrinth.enabled && gw.deception.labyrinth.enabled {
+                m.deception.labyrinth = gw.deception.labyrinth.clone();
+            }
+            if m.deception.persona.is_default() && !gw.deception.persona.is_default() {
+                m.deception.persona = gw.deception.persona.clone();
+            }
             m.taint.no_xdp_ban_cidrs = gw.taint.no_xdp_ban_cidrs.clone();
             extend_unique_strings(
                 &mut m.taint.no_xdp_ban_cidrs,
@@ -825,6 +942,20 @@ impl DefensePolicy {
             &gw.deception.decoys,
             &rt.deception.decoys,
             |d| &d.name,
+        )?;
+        m.deception.shadow_writes = merge_keyed(
+            gw.locked,
+            "shadowWrite",
+            &gw.deception.shadow_writes,
+            &rt.deception.shadow_writes,
+            |s| &s.name,
+        )?;
+        m.deception.response_breadcrumbs = merge_keyed(
+            gw.locked,
+            "responseBreadcrumb",
+            &gw.deception.response_breadcrumbs,
+            &rt.deception.response_breadcrumbs,
+            |b| &b.name,
         )?;
         if m.deception.honeypot_backend.is_none() && m.deception.honeypot_backend_ref.is_none() {
             m.deception.honeypot_backend = gw.deception.honeypot_backend.clone();
@@ -914,12 +1045,48 @@ impl DefensePolicy {
             }
         }
         let effective_decoys = self.deception.effective_decoys();
-        let canary_cookie_names: Vec<String> = effective_decoys
+        let mut canary_set: BTreeSet<String> = effective_decoys
             .iter()
             .filter_map(|d| d.canary_cookie.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
+        if self.deception.labyrinth.enabled
+            && let Some(ck) = &self.deception.labyrinth.canary_cookie
+        {
+            canary_set.insert(ck.clone());
+        }
+        let canary_cookie_names: Vec<String> = canary_set.into_iter().collect();
+        let labyrinth_paths = if self.deception.labyrinth.enabled {
+            self.deception.labyrinth.effective_paths()
+        } else {
+            Vec::new()
+        };
+        let has_watermarked_decoys = self.deception.watermark_credentials
+            || self.deception.labyrinth.enabled
+            || effective_decoys.iter().any(|d| {
+                d.body.contains("{{canary_token}}")
+                    || matches!(
+                        d.kind,
+                        deception::DecoyKind::SyntheticMcp | deception::DecoyKind::SyntheticGraphql
+                    )
+            });
+        let compiled_breadcrumbs = self
+            .deception
+            .response_breadcrumbs
+            .iter()
+            .map(shadow::CompiledBreadcrumb::compile)
+            .collect::<Result<Vec<_>>>()?;
+        let compiled_kya = kya::CompiledKya::compile(&self.kya)?;
+        let compiled_scanner_allowlist =
+            kya::CompiledScannerAllowlist::compile(&self.scanner_allowlist)?;
+        let custom_watermark_prefix = self
+            .deception
+            .persona
+            .watermark_prefix
+            .clone()
+            .filter(|p| p != super::persona::watermark_prefix());
+        let custom_watermark_finder = custom_watermark_prefix
+            .as_deref()
+            .map(|p| memchr::memmem::Finder::new(p.as_bytes()).into_owned());
         let key_header_lower = t.key_header.as_deref().map(str::to_ascii_lowercase);
         let body_inspection = if self.mode == DefenseMode::Off {
             Inspection::Off
@@ -949,9 +1116,19 @@ impl DefensePolicy {
             dangerous_upload_exts,
             skip_ct_lower,
             fast_json_ct,
-            decoy_index: deception::DecoyIndex::build(&effective_decoys),
+            decoy_index: deception::DecoyIndex::build_with_extra_paths(
+                &effective_decoys,
+                &labyrinth_paths,
+            ),
+            labyrinth_paths,
             effective_decoys,
             canary_cookie_names,
+            has_watermarked_decoys,
+            custom_watermark_prefix,
+            custom_watermark_finder,
+            compiled_breadcrumbs,
+            compiled_kya,
+            compiled_scanner_allowlist,
             has_skip_body_exclusions,
             has_timed_skip_body_exclusions,
         }))
@@ -1005,8 +1182,15 @@ pub struct DefenseTemplate {
     pub skip_ct_lower: Vec<String>,
     pub fast_json_ct: bool,
     pub decoy_index: deception::DecoyIndex,
+    pub labyrinth_paths: Vec<String>,
     pub effective_decoys: Vec<deception::DecoySpec>,
     pub canary_cookie_names: Vec<String>,
+    pub has_watermarked_decoys: bool,
+    pub custom_watermark_prefix: Option<String>,
+    pub(crate) custom_watermark_finder: Option<memchr::memmem::Finder<'static>>,
+    pub compiled_breadcrumbs: Vec<shadow::CompiledBreadcrumb>,
+    pub compiled_kya: Option<kya::CompiledKya>,
+    pub compiled_scanner_allowlist: Option<kya::CompiledScannerAllowlist>,
     pub has_skip_body_exclusions: bool,
     pub has_timed_skip_body_exclusions: bool,
 }
@@ -1065,6 +1249,37 @@ impl CompiledDefense {
         self.no_xdp_ban_cidrs.iter().any(|n| n.contains(&c))
     }
     #[inline]
+    pub fn is_scanner_allowlisted_ip(&self, ip: IpAddr) -> bool {
+        self.compiled_scanner_allowlist
+            .as_ref()
+            .is_some_and(|s| s.matches_ip(ip))
+    }
+    #[inline]
+    pub fn might_apply_breadcrumbs(&self, path: &str) -> bool {
+        !self.compiled_breadcrumbs.is_empty()
+            && self.policy.mode == DefenseMode::Enforce
+            && self
+                .compiled_breadcrumbs
+                .iter()
+                .any(|bc| bc.matches_path(path))
+    }
+    #[inline]
+    pub fn apply_response_breadcrumbs(
+        &self,
+        path: &str,
+        status: u16,
+        headers: &mut http::HeaderMap,
+    ) {
+        if self.compiled_breadcrumbs.is_empty() || self.policy.mode != DefenseMode::Enforce {
+            return;
+        }
+        for bc in &self.compiled_breadcrumbs {
+            if bc.matches(path, status) {
+                bc.apply(headers);
+            }
+        }
+    }
+    #[inline]
     pub fn skip_body_for_path(&self, path: &str) -> bool {
         if !self.has_skip_body_exclusions {
             return false;
@@ -1080,6 +1295,17 @@ impl CompiledDefense {
     }
 
     pub(crate) fn inspection_for(&self, req: &RequestData) -> Inspection {
+        if let Some(kya_cfg) = &self.compiled_kya
+            && req.headers.contains_key(kya::KYA_HEADER_SIGNATURE)
+            && (kya_cfg.require_body_sha256
+                || req.headers.contains_key(kya::KYA_HEADER_CONTENT_SHA256))
+        {
+            let max_bytes = match self.body_inspection {
+                Inspection::Full(n) | Inspection::Prefix(n) => n.max(65_536),
+                Inspection::Off => 65_536,
+            };
+            return Inspection::Full(max_bytes);
+        }
         let ct = req
             .headers
             .get("content-type")
@@ -1091,7 +1317,24 @@ impl CompiledDefense {
             ct.as_bytes(),
             req.headers.count_raw_all("content-type") > 1,
         ) {
-            BodyKind::Skip => Inspection::Off,
+            BodyKind::Skip => {
+                if self.body_inspection == Inspection::Off {
+                    let decoy_hit =
+                        self.decoy_index
+                            .might_match_req(&req.path, &req.query, &req.headers);
+                    let shadow_write_hit = !self.policy.deception.shadow_writes.is_empty()
+                        && self.policy.deception.shadow_writes.iter().any(|r| {
+                            r.matches_path(&req.path) && r.matches_write_method(&req.method)
+                        });
+                    if decoy_hit || shadow_write_hit {
+                        Inspection::Prefix(65_536)
+                    } else {
+                        Inspection::Off
+                    }
+                } else {
+                    Inspection::Off
+                }
+            }
             _ => self.body_inspection,
         }
     }

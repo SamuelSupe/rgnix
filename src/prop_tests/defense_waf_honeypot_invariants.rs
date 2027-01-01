@@ -7515,3 +7515,338 @@ fn prop_formal_d_locked_gateway_security_merge_monotonicity() {
         },
     );
 }
+
+#[tokio::test]
+async fn live_hyper_proxy_ai_deception_watermark_shadow_writes_breadcrumbs_and_kya() {
+    use crate::defense::{
+        deception::DeceptionTimingConfig,
+        kya::{KyaKeySpec, KyaPolicy, sign_kya_headers},
+        persona::find_verified_watermark,
+        shadow::{LabyrinthSpec, ResponseBreadcrumb, ShadowWriteRule},
+    };
+    use crate::model::{Action, PathMatch, Route, Settings};
+
+    let prod_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prod_hits_c = prod_hits.clone();
+    let prod_addr = spawn_http_responder(move |_| {
+        prod_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        http_reply("200 OK", "", "PROD_ORIGIN_OK")
+    })
+    .await;
+    let kya_secret = b"live-proxy-kya-secret-key-32-bytes!!";
+
+    let mut policy = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    policy.waf.rulesets = ALL_RULESETS.iter().map(|s| (*s).to_owned()).collect();
+    policy.taint.scope = TaintScope::Gateway;
+    policy.taint.trap_score = 10;
+    policy.taint.ban_score = 100;
+    policy.deception.decoy_packs = vec!["cloud-creds".into(), "ai-mcp".into()];
+    policy.deception.timing = DeceptionTimingConfig {
+        min_ms: 5,
+        max_ms: 15,
+    };
+    policy.deception.labyrinth = LabyrinthSpec {
+        enabled: true,
+        tarpit_start_page: 3,
+        ..Default::default()
+    };
+    policy.deception.shadow_writes.push(ShadowWriteRule {
+        name: "submissions".into(),
+        match_paths: vec!["/api/v1/submissions".into()],
+        persist_fields: vec!["email".into(), "message".into()],
+        ..Default::default()
+    });
+    policy
+        .deception
+        .response_breadcrumbs
+        .push(ResponseBreadcrumb {
+            name: "docs-link".into(),
+            match_paths: vec!["/docs*".into()],
+            target_path: "/api/v2/internal/export".into(),
+            rel: "service-desc".into(),
+            status_codes: vec![200],
+            ..Default::default()
+        });
+    policy.kya = KyaPolicy {
+        enabled: true,
+        keys: vec![KyaKeySpec {
+            key_id: "trusted-ci".into(),
+            secret: Some(String::from_utf8_lossy(kya_secret).into_owned()),
+            secret_env: None,
+            secret_ref: None,
+            allowed_scopes: vec!["ci:write".into()],
+            allowed_hosts: vec!["app.example.com".into()],
+        }],
+        max_skew_secs: 60,
+        require_body_sha256: true,
+    };
+    let compiled = policy.compile(None, None).unwrap();
+
+    let mut identity = crate::identity::IdentityPolicy::default();
+    identity.trusted.push("127.0.0.1/32".parse().unwrap());
+    identity.header = "x-forwarded-for".into();
+
+    let route = Arc::new(Route {
+        metrics: Default::default(),
+        id: "prod/ai-defense".into(),
+        namespace: Some("prod".into()),
+        tenant: None,
+        rollout: None,
+        matcher: PathMatch::NginxPrefix("/".into()),
+        action: Action::Proxy {
+            backend: "prod".into(),
+            uri: None,
+        },
+        settings: Settings {
+            identity,
+            defense: Some(compiled),
+            access_log: None,
+            ..Default::default()
+        },
+        script: None,
+        plugin_config: None,
+        allowed_backends: BTreeMap::new(),
+    });
+
+    let proxy = TestProxy::start_host(
+        "app.example.com",
+        vec![("prod", mk_backend(prod_addr, "prod", "prod:80", None, None))],
+        vec![route],
+    )
+    .await;
+
+    // 1. Benign GET /docs/intro hits real origin AND receives inert Link breadcrumb header!
+    let r_docs = proxy
+        .send_raw("GET /docs/intro HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 198.51.100.10\r\nConnection: close\r\n\r\n")
+        .await;
+    assert!(r_docs.contains("200 OK"), "docs response: {r_docs}");
+    assert!(r_docs.contains("PROD_ORIGIN_OK"));
+    assert!(
+        r_docs
+            .to_ascii_lowercase()
+            .contains("link: </api/v2/internal/export>; rel=\"service-desc\""),
+        "missing breadcrumb Link header: {r_docs}"
+    );
+
+    // 2. Attacker probes `/.env` -> gets Persona + watermarked credential (zero tell-words, zero origin hit).
+    let hits_before = prod_hits.load(std::sync::atomic::Ordering::SeqCst);
+    let r_env = proxy
+        .send_raw("GET /.env HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 203.0.113.10\r\nConnection: close\r\n\r\n")
+        .await;
+    assert!(r_env.contains("200 OK"), "env response: {r_env}");
+    assert!(!r_env.to_ascii_lowercase().contains("canary_decoy"));
+    let body_env = r_env.split("\r\n\r\n").nth(1).unwrap_or("");
+    let wm = find_verified_watermark(
+        proxy.shared.taint.cluster_key(),
+        body_env,
+        crate::defense::gossip::now_unix_secs(),
+        3600,
+    )
+    .expect("live proxy .env must embed verifiable watermark token");
+    assert_eq!(
+        prod_hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_before
+    );
+
+    // 3. Attacker rotates to a BRAND NEW IP (203.0.113.99), drops cookies, replays watermark in Authorization
+    //    on POST /api/v1/submissions -> trapped & absorbed via Shadow Writes (201 Created, ZERO origin hit)!
+    let payload = r#"{"email":"agent@evil.test","message":"exfil"}"#;
+    let r_sw = proxy
+        .send_raw(&format!(
+            "POST /api/v1/submissions HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 203.0.113.99\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            wm.token,
+            payload.len(),
+            payload
+        ))
+        .await;
+    assert!(
+        r_sw.contains("201 Created"),
+        "shadow write response: {r_sw}"
+    );
+    assert!(r_sw.contains("REQ-"), "missing confirmation ID: {r_sw}");
+    assert_eq!(
+        prod_hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_before,
+        "shadow write must NEVER reach real upstream"
+    );
+
+    // 4. Same rotated attacker IP reads back GET /api/v1/submissions -> sees their synthetic write!
+    let r_rb = proxy
+        .send_raw("GET /api/v1/submissions HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 203.0.113.99\r\nConnection: close\r\n\r\n")
+        .await;
+    assert!(r_rb.contains("200 OK"), "readback response: {r_rb}");
+    assert!(
+        r_rb.contains("agent@evil.test"),
+        "readback missing item: {r_rb}"
+    );
+    assert_eq!(
+        prod_hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_before,
+        "shadow readback must NEVER reach real upstream"
+    );
+
+    // 5. Authorized KYA-signed internal agent bypasses deception cleanly and hits real origin!
+    let ts = crate::defense::gossip::now_unix_secs();
+    let kya_hdrs = sign_kya_headers(
+        "trusted-ci",
+        kya_secret,
+        "ci-bot",
+        "ci:write",
+        "POST",
+        "app.example.com",
+        "/api/v1/submissions",
+        payload.as_bytes(),
+        ts,
+        "live-kya-nonce-0123456789abcdef",
+    );
+    let mut raw_kya = format!(
+        "POST /api/v1/submissions HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-For: 203.0.113.99\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (k, v) in &kya_hdrs {
+        raw_kya.push_str(&format!("{k}: {v}\r\n"));
+    }
+    raw_kya.push_str("Connection: close\r\n\r\n");
+    raw_kya.push_str(payload);
+    let r_kya = proxy.send_raw(&raw_kya).await;
+    assert!(
+        r_kya.contains("PROD_ORIGIN_OK"),
+        "KYA agent should reach origin: {r_kya}"
+    );
+    assert_eq!(
+        prod_hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_before + 1
+    );
+}
+
+#[test]
+fn security_policy_kya_secret_ref_enforces_reference_grant_and_verifies() {
+    let (options, base, shared) = security_gateway_fixture();
+    let secret_plain = b"k8s-secret-kya-hmac-key-32bytes!";
+    // Standard base64 encoding for Kubernetes Secret.data
+    let b64 = |input: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let secret_obj = dyn_obj(json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "kya-signing-key", "namespace": "sec-honeypot" },
+        "data": { "hmac.key": b64(secret_plain) }
+    }));
+    let sp_obj = dyn_obj(json!({
+        "apiVersion": "rgnix.io/v1beta1",
+        "kind": "SecurityPolicy",
+        "metadata": { "name": "gw-kya-ref", "namespace": "edge" },
+        "spec": {
+            "targetRefs": [{ "kind": "Gateway", "name": "main" }],
+            "mode": "enforce",
+            "deception": { "decoyPacks": ["cloud-creds"] },
+            "kya": {
+                "enabled": true,
+                "keys": [{
+                    "keyId": "k8s-agent",
+                    "secretRef": { "name": "kya-signing-key", "namespace": "sec-honeypot", "key": "hmac.key" },
+                    "allowedScopes": ["ops:read"],
+                    "allowedHosts": ["api.example.test"]
+                }]
+            }
+        }
+    }));
+
+    // 1. Cross-namespace Secret WITHOUT ReferenceGrant -> RefNotPermitted!
+    let mut res_no_grant = base.clone();
+    res_no_grant.push("Secret", secret_obj.clone());
+    res_no_grant.push(SECURITY_POLICY_KIND, sp_obj.clone());
+    let (built_no, _) = build::build(&res_no_grant, &options, &shared, History::default());
+    let st_no = built_no
+        .updates
+        .iter()
+        .find(|u| u.kind == SECURITY_POLICY_KIND)
+        .unwrap();
+    assert_eq!(
+        st_no.status["ancestors"][0]["conditions"][0]["reason"],
+        "RefNotPermitted"
+    );
+
+    // 2. Add ReferenceGrant allowing rgnix.io/SecurityPolicy -> core/Secret -> accepted & KYA verifies!
+    let mut res_ok = res_no_grant;
+    res_ok.push(
+        "ReferenceGrant",
+        dyn_obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1beta1",
+            "kind": "ReferenceGrant",
+            "metadata": { "name": "allow-kya-secret", "namespace": "sec-honeypot" },
+            "spec": {
+                "from": [{ "group": "rgnix.io", "kind": "SecurityPolicy", "namespace": "edge" }],
+                "to": [{ "group": "", "kind": "Secret", "name": "kya-signing-key" }]
+            }
+        })),
+    );
+    let (built_ok, _) = build::build(&res_ok, &options, &shared, History::default());
+    let st_ok = built_ok
+        .updates
+        .iter()
+        .find(|u| u.kind == SECURITY_POLICY_KIND)
+        .unwrap();
+    assert_eq!(
+        st_ok.status["ancestors"][0]["conditions"][0]["status"],
+        "True"
+    );
+    let def = built_ok.snapshot.hosts[0].routes[0]
+        .settings
+        .defense
+        .as_ref()
+        .expect("compiled defense");
+    let ts = crate::defense::gossip::now_unix_secs();
+    let hdrs = crate::defense::kya::sign_kya_headers(
+        "k8s-agent",
+        secret_plain,
+        "kube-agent",
+        "ops:read",
+        "GET",
+        "api.example.test",
+        "/.env",
+        b"",
+        ts,
+        "k8s-secret-ref-nonce-01234567",
+    );
+    let mut req = crate::script::RequestData {
+        method: "GET".into(),
+        path: "/.env".into(),
+        host: "api.example.test".into(),
+        remote_addr: "203.0.113.5".into(),
+        headers: crate::script::RequestHeaders::from(hdrs),
+        ..Default::default()
+    };
+    let tt = TaintTable::new(64);
+    let v = crate::defense::evaluate(def, "r1", &req, Some("/.env"), &tt, Instant::now());
+    assert_eq!(v.effective_action, DefenseAction::Allow);
+    assert!(v.tags.contains("kya_verified"));
+    // Wrong host rejected fail-closed!
+    req.host = "other.example.test".into();
+    let v_bad = crate::defense::evaluate(def, "r1", &req, Some("/.env"), &tt, Instant::now());
+    assert_eq!(v_bad.effective_action, DefenseAction::Decoy);
+}

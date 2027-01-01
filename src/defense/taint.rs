@@ -322,18 +322,20 @@ struct TaintEntry {
     level: TaintLevel,
     score: u32,
     hits: u32,
+    ruleset_mask: u8,
     expires_at: Instant,
     last_seen: Instant,
     last_xdp_ban: Option<Instant>,
 }
 
-/// 16-byte Copy record returned by `lookup` (zero allocation, zero drop glue in `evaluate`).
+/// Compact Copy record returned by `lookup` (zero allocation, zero drop glue in `evaluate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaintRecord {
     pub level: TaintLevel,
     pub score: u32,
     pub hits: u32,
     pub source_scope: TaintScope,
+    pub ruleset_mask: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -343,6 +345,7 @@ pub struct TaintUpdate {
     pub hits: u32,
     pub should_emit_xdp_ban: bool,
     pub evicted: Option<TaintScope>,
+    pub multi_class_escalated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +370,11 @@ pub struct TaintEntryView {
     pub score: u32,
     pub hits: u32,
     pub ttl_remaining_secs: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub ruleset_mask: u8,
+}
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 #[repr(align(64))]
@@ -764,6 +772,7 @@ impl TaintTable {
             score: e.score,
             hits: e.hits,
             source_scope: key.scope(),
+            ruleset_mask: e.ruleset_mask,
         })
     }
 
@@ -910,7 +919,43 @@ impl TaintTable {
         trap: u32,
         ban: u32,
         ttl: Duration,
+        reason: &str,
+        now: Instant,
+    ) -> TaintUpdate {
+        self.record_composite_with_rulesets(
+            ip,
+            disc,
+            cookie_only,
+            rh,
+            scope,
+            add,
+            min_lvl,
+            trap,
+            ban,
+            ttl,
+            reason,
+            0,
+            0,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_composite_with_rulesets(
+        &self,
+        ip: Option<IpAddr>,
+        disc: u64,
+        cookie_only: bool,
+        rh: u64,
+        scope: TaintScope,
+        add: u32,
+        min_lvl: TaintLevel,
+        trap: u32,
+        ban: u32,
+        ttl: Duration,
         _reason: &str,
+        ruleset_bits: u8,
+        multi_class_trap_threshold: u8,
         now: Instant,
     ) -> TaintUpdate {
         if ttl.is_zero() {
@@ -947,6 +992,7 @@ impl TaintTable {
                 level: TaintLevel::None,
                 score: 0,
                 hits: 0,
+                ruleset_mask: 0,
                 expires_at: exp,
                 last_seen: now,
                 last_xdp_ban: None,
@@ -954,11 +1000,14 @@ impl TaintTable {
         });
         e.score = e.score.saturating_add(add).min(100_000);
         e.hits = e.hits.saturating_add(1);
+        e.ruleset_mask |= ruleset_bits;
         e.last_seen = now;
         e.expires_at = e.expires_at.max(exp);
+        let multi_class_escalated = multi_class_trap_threshold > 0
+            && e.ruleset_mask.count_ones() >= u32::from(multi_class_trap_threshold);
         let comp = if ban > 0 && e.score >= ban {
             TaintLevel::Banned
-        } else if trap > 0 && e.score >= trap {
+        } else if (trap > 0 && e.score >= trap) || multi_class_escalated {
             TaintLevel::Trapped
         } else if e.score > 0 {
             TaintLevel::Suspicious
@@ -979,6 +1028,7 @@ impl TaintTable {
             hits: e.hits,
             should_emit_xdp_ban: emit,
             evicted,
+            multi_class_escalated,
         };
         drop(s);
         if upd.level >= TaintLevel::Trapped {
@@ -1035,6 +1085,7 @@ impl TaintTable {
                 level: TaintLevel::None,
                 score: 0,
                 hits: 0,
+                ruleset_mask: 0,
                 expires_at: exp,
                 last_seen: now,
                 last_xdp_ban: None,
@@ -1057,6 +1108,7 @@ impl TaintTable {
             score: u32,
             hits: u32,
             ttl_rem: u64,
+            ruleset_mask: u8,
             key: TaintKey,
         }
         impl Ord for RankItem {
@@ -1085,6 +1137,7 @@ impl TaintTable {
                     score: v.score,
                     hits: v.hits,
                     ttl_rem: v.expires_at.saturating_duration_since(now).as_secs(),
+                    ruleset_mask: v.ruleset_mask,
                     key: k,
                 };
                 if heap.len() < cap {
@@ -1108,6 +1161,7 @@ impl TaintTable {
                 score: it.score,
                 hits: it.hits,
                 ttl_remaining_secs: it.ttl_rem,
+                ruleset_mask: it.ruleset_mask,
             })
             .collect();
         out.sort_by(|a, b| {
@@ -1200,18 +1254,21 @@ struct FeedbackBucket {
     window_start: Instant,
     not_found: u32,
     auth_fail: u32,
+    validation_err: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedbackTrigger {
     NotFoundBurst,
     AuthFailBurst,
+    ValidationErrorExplore,
 }
 impl FeedbackTrigger {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::NotFoundBurst => "resp_404_scan",
             Self::AuthFailBurst => "resp_auth_bruteforce",
+            Self::ValidationErrorExplore => "resp_4xx_explore",
         }
     }
 }
@@ -1279,9 +1336,41 @@ impl ResponseFeedbackTracker {
         auth_fail_threshold: u32,
         now: Instant,
     ) -> Option<FeedbackTrigger> {
+        self.observe_composite_ext(
+            scope,
+            route_hash,
+            ip,
+            disc,
+            cookie_only,
+            status,
+            window,
+            not_found_threshold,
+            auth_fail_threshold,
+            0,
+            now,
+        )
+    }
+
+    /// Extended response feedback observer including `400`/`422` parameter exploration detection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_composite_ext(
+        &self,
+        scope: TaintScope,
+        route_hash: u64,
+        ip: Option<IpAddr>,
+        disc: u64,
+        cookie_only: bool,
+        status: u16,
+        window: Duration,
+        not_found_threshold: u32,
+        auth_fail_threshold: u32,
+        validation_error_threshold: u32,
+        now: Instant,
+    ) -> Option<FeedbackTrigger> {
         let is_404 = status == 404 && not_found_threshold > 0;
         let is_auth = matches!(status, 401 | 403) && auth_fail_threshold > 0;
-        if !is_404 && !is_auth {
+        let is_val_err = matches!(status, 400 | 422) && validation_error_threshold > 0;
+        if !is_404 && !is_auth && !is_val_err {
             return None;
         }
         let ipk = if cookie_only && disc != 0 {
@@ -1312,11 +1401,13 @@ impl ResponseFeedbackTracker {
             window_start: now,
             not_found: 0,
             auth_fail: 0,
+            validation_err: 0,
         });
         if now.duration_since(b.window_start) >= window {
             b.window_start = now;
             b.not_found = 0;
             b.auth_fail = 0;
+            b.validation_err = 0;
         }
         if is_404 {
             b.not_found = b.not_found.saturating_add(1);
@@ -1329,6 +1420,12 @@ impl ResponseFeedbackTracker {
             if b.auth_fail >= auth_fail_threshold {
                 b.auth_fail = 0;
                 return Some(FeedbackTrigger::AuthFailBurst);
+            }
+        } else if is_val_err {
+            b.validation_err = b.validation_err.saturating_add(1);
+            if b.validation_err >= validation_error_threshold {
+                b.validation_err = 0;
+                return Some(FeedbackTrigger::ValidationErrorExplore);
             }
         }
         None

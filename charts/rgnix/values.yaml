@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.3.7"
+  tag: "2.3.8"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 serviceAccount:

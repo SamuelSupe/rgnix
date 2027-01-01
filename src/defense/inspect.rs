@@ -3,7 +3,7 @@
 
 use super::{
     CompiledDefense, DefenseAction, DefenseMode, DefenseVerdict, RuleHit, TagMask, deception,
-    forensic, gossip, taint,
+    forensic, gossip, kya, persona, shadow, taint,
     waf::{self, BuiltinEngine, CleanMode, FieldKind, RulesetMask, Severity, truncate_utf8},
 };
 use crate::{body::Inspection, script::RequestData};
@@ -1955,6 +1955,162 @@ fn has_canary_cookie_candidate(c: &CompiledDefense, req: &RequestData) -> bool {
 }
 
 #[inline]
+fn policy_watermark_parts(c: &CompiledDefense) -> (&str, &memchr::memmem::Finder<'_>) {
+    match (&c.custom_watermark_prefix, &c.custom_watermark_finder) {
+        (Some(pfx), Some(f)) => (pfx.as_str(), f),
+        _ => (persona::watermark_prefix(), persona::watermark_finder()),
+    }
+}
+
+#[inline]
+fn query_has_watermark_candidate(
+    query: &str,
+    prefix_len: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> bool {
+    if persona::bytes_contain_prefix_with_finder(query.as_bytes(), prefix_len, finder) {
+        return true;
+    }
+    if query.as_bytes().contains(&b'%') && query.len() <= 8192 {
+        let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
+        return persona::bytes_contain_prefix_with_finder(decoded.as_bytes(), prefix_len, finder);
+    }
+    false
+}
+
+#[inline]
+fn has_watermark_candidate_req(c: &CompiledDefense, req: &RequestData) -> bool {
+    if !c.has_watermarked_decoys {
+        return false;
+    }
+    let (pfx, finder) = policy_watermark_parts(c);
+    let pfx_len = pfx.len();
+    if query_has_watermark_candidate(&req.query, pfx_len, finder) {
+        return true;
+    }
+    let mut found = false;
+    req.headers.visit_all(|name, val| {
+        if !found
+            && (persona::bytes_contain_prefix_with_finder(val.as_bytes(), pfx_len, finder)
+                || (name == "authorization"
+                    && persona::basic_auth_contains_watermark(val, pfx_len, finder)))
+        {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    if let Some(body) = &req.body
+        && persona::bytes_contain_prefix_with_finder(&body.bytes, pfx_len, finder)
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn has_watermark_candidate_http(c: &CompiledDefense, headers: &http::HeaderMap) -> bool {
+    let (pfx, finder) = policy_watermark_parts(c);
+    let pfx_len = pfx.len();
+    headers.iter().any(|(name, v)| {
+        persona::bytes_contain_prefix_with_finder(v.as_bytes(), pfx_len, finder)
+            || (*name == http::header::AUTHORIZATION
+                && v.to_str()
+                    .is_ok_and(|s| persona::basic_auth_contains_watermark(s, pfx_len, finder)))
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn find_request_watermark(
+    c: &CompiledDefense,
+    cluster_key: &[u8; 32],
+    req: &RequestData,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Option<(String, persona::WatermarkMatch)> {
+    let (pfx, finder) = policy_watermark_parts(c);
+    let pfx_len = pfx.len();
+    if persona::bytes_contain_prefix_with_finder(req.query.as_bytes(), pfx_len, finder)
+        && let Some(m) = persona::find_verified_watermark_with_prefix(
+            cluster_key,
+            pfx,
+            finder,
+            &req.query,
+            now_unix,
+            max_age_secs,
+        )
+    {
+        return Some(("query".into(), m));
+    }
+    if req.query.as_bytes().contains(&b'%') && req.query.len() <= 8192 {
+        let decoded = percent_encoding::percent_decode_str(&req.query).decode_utf8_lossy();
+        if persona::bytes_contain_prefix_with_finder(decoded.as_bytes(), pfx_len, finder)
+            && let Some(m) = persona::find_verified_watermark_with_prefix(
+                cluster_key,
+                pfx,
+                finder,
+                decoded.as_ref(),
+                now_unix,
+                max_age_secs,
+            )
+        {
+            return Some(("query".into(), m));
+        }
+    }
+    let mut hdr_hit: Option<(String, persona::WatermarkMatch)> = None;
+    req.headers.visit_all(|name, val| {
+        if hdr_hit.is_some() {
+            return;
+        }
+        if persona::bytes_contain_prefix_with_finder(val.as_bytes(), pfx_len, finder)
+            && let Some(m) = persona::find_verified_watermark_with_prefix(
+                cluster_key,
+                pfx,
+                finder,
+                val,
+                now_unix,
+                max_age_secs,
+            )
+        {
+            hdr_hit = Some((format!("header:{name}"), m));
+        } else if name == "authorization"
+            && let Some(m) = persona::find_verified_watermark_in_basic_auth(
+                cluster_key,
+                pfx,
+                finder,
+                val,
+                now_unix,
+                max_age_secs,
+            )
+        {
+            hdr_hit = Some(("header:authorization:basic".into(), m));
+        }
+    });
+    if hdr_hit.is_some() {
+        return hdr_hit;
+    }
+    if let Some(body) = &req.body
+        && persona::bytes_contain_prefix_with_finder(&body.bytes, pfx_len, finder)
+    {
+        let cap = body.bytes.len().min(65_536);
+        let text = String::from_utf8_lossy(&body.bytes[..cap]);
+        if let Some(m) = persona::find_verified_watermark_with_prefix(
+            cluster_key,
+            pfx,
+            finder,
+            text.as_ref(),
+            now_unix,
+            max_age_secs,
+        ) {
+            return Some(("body".into(), m));
+        }
+    }
+    None
+}
+
+#[inline]
 pub(crate) fn fast_check_clean(
     c: &CompiledDefense,
     req: &RequestData,
@@ -2151,34 +2307,50 @@ pub(crate) const WAF_PRE_FALLBACK: u8 = 1 << 0;
 pub(crate) const WAF_PRE_HAS_INSPECTED: u8 = 1 << 1;
 pub(crate) const WAF_PRE_HAS_COOKIE: u8 = 1 << 2;
 pub(crate) const WAF_PRE_HAS_HOST: u8 = 1 << 3;
+pub(crate) const WAF_PRE_HAS_WATERMARK: u8 = 1 << 4;
+pub(crate) const WAF_PRE_HAS_KYA: u8 = 1 << 5;
 
 #[inline(always)]
 pub(crate) fn scan_http_header_flag(name: &http::HeaderName, value: &http::HeaderValue) -> u8 {
     let Ok(val) = value.to_str() else {
         return WAF_PRE_FALLBACK;
     };
+    let mut flags = 0u8;
+    if persona::bytes_contain_watermark_prefix(val.as_bytes())
+        || (*name == http::header::AUTHORIZATION
+            && persona::basic_auth_contains_watermark(
+                val,
+                persona::watermark_prefix().len(),
+                persona::watermark_finder(),
+            ))
+    {
+        flags |= WAF_PRE_HAS_WATERMARK;
+    }
     let s = name.as_str();
     let nb = s.as_bytes();
     if nb.len() >= 8 && &nb[..8] == b"x-rgnix-" {
-        return WAF_PRE_FALLBACK;
+        return flags | WAF_PRE_FALLBACK;
+    }
+    if s == kya::KYA_HEADER_SIGNATURE {
+        flags |= WAF_PRE_HAS_KYA;
     }
     if *name == http::header::HOST {
-        return WAF_PRE_HAS_HOST;
+        return flags | WAF_PRE_HAS_HOST;
     }
     if *name == http::header::COOKIE {
-        return WAF_PRE_HAS_COOKIE | WAF_PRE_HAS_INSPECTED;
+        return flags | WAF_PRE_HAS_COOKIE | WAF_PRE_HAS_INSPECTED;
     }
     if *name == http::header::CONTENT_ENCODING {
         return if val.is_empty() || val.trim().eq_ignore_ascii_case("identity") {
-            0
+            flags
         } else {
-            WAF_PRE_FALLBACK
+            flags | WAF_PRE_FALLBACK
         };
     }
     if waf::is_default_inspected_header(s) {
-        WAF_PRE_HAS_INSPECTED
+        flags | WAF_PRE_HAS_INSPECTED
     } else {
-        0
+        flags
     }
 }
 
@@ -2423,6 +2595,40 @@ pub(crate) fn try_fast_allow_http(
     if !c.bypass_cidrs.is_empty() && c.is_bypass_ip(view.remote_ip) {
         return FastDefenseOutcome::CleanAllow;
     }
+    if let Some(scanner) = &c.compiled_scanner_allowlist {
+        if scanner.matches_ip(view.remote_ip) {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+        if view.headers.contains_key(scanner.header_lower.as_str()) {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+    }
+    if c.compiled_kya.is_some() {
+        let has_kya = view.pre_scan.map_or_else(
+            || view.headers.contains_key(kya::KYA_HEADER_SIGNATURE),
+            |p| (p & WAF_PRE_HAS_KYA) != 0,
+        );
+        if has_kya {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+    }
+    if c.has_watermarked_decoys {
+        let (pfx, finder) = policy_watermark_parts(c);
+        if query_has_watermark_candidate(view.query, pfx.len(), finder) {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+        let has_wm = if c.custom_watermark_finder.is_some() {
+            has_watermark_candidate_http(c, view.headers)
+        } else {
+            view.pre_scan.map_or_else(
+                || has_watermark_candidate_http(c, view.headers),
+                |p| (p & WAF_PRE_HAS_WATERMARK) != 0,
+            )
+        };
+        if has_wm {
+            return FastDefenseOutcome::FallbackSlow;
+        }
+    }
     let inh = c.policy.taint.inherit_gateway_taint;
     if c.policy.taint.enabled && !tt.is_empty_for(scope, inh) {
         let rh = if scope == taint::TaintScope::Route {
@@ -2460,6 +2666,14 @@ pub(crate) fn try_fast_allow_http(
     }
 }
 
+/// Optional runtime state passed by the live proxy data plane for stateful shadow writes
+/// and KYA anti-replay nonce tracking.
+#[derive(Clone, Copy, Default)]
+pub struct DefenseEvalRuntime<'a> {
+    pub shadow_writes: Option<&'a shadow::ShadowWriteStore>,
+    pub kya_nonces: Option<&'a kya::KyaNonceCache>,
+}
+
 /// Evaluates L1 defense (zero heap allocations & 32-byte register return on clean requests).
 pub fn evaluate(
     c: &CompiledDefense,
@@ -2469,7 +2683,21 @@ pub fn evaluate(
     tt: &taint::TaintTable,
     now: Instant,
 ) -> DefenseVerdict {
-    evaluate_inner(c, rid, req, raw, tt, now, 0)
+    evaluate_inner(c, rid, req, raw, tt, None, now, 0)
+}
+
+/// Evaluates L1 defense with live runtime stores (`ShadowWriteStore` and `KyaNonceCache`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_with_runtime(
+    c: &CompiledDefense,
+    rid: &str,
+    req: &RequestData,
+    raw: Option<&str>,
+    tt: &taint::TaintTable,
+    runtime: DefenseEvalRuntime<'_>,
+    now: Instant,
+) -> DefenseVerdict {
+    evaluate_inner(c, rid, req, raw, tt, Some(runtime), now, 0)
 }
 
 /// Evaluates L1 defense at an explicit Unix timestamp (for deterministic `expiresAt` & canary tests).
@@ -2482,16 +2710,18 @@ pub fn evaluate_at(
     now: Instant,
     now_unix: u64,
 ) -> DefenseVerdict {
-    evaluate_inner(c, rid, req, raw, tt, now, now_unix.max(1))
+    evaluate_inner(c, rid, req, raw, tt, None, now, now_unix.max(1))
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn evaluate_inner(
     c: &CompiledDefense,
     rid: &str,
     req: &RequestData,
     raw: Option<&str>,
     tt: &taint::TaintTable,
+    runtime: Option<DefenseEvalRuntime<'_>>,
     now: Instant,
     now_unix: u64,
 ) -> DefenseVerdict {
@@ -2510,6 +2740,42 @@ fn evaluate_inner(
         ip_cache = Some(ip);
         if ip.is_some_and(|ip| c.is_bypass_ip(ip)) {
             return clean();
+        }
+    }
+    if let Some(scanner) = &c.compiled_scanner_allowlist {
+        let ip = *ip_cache.get_or_insert_with(|| taint::parse_ip_fast(&req.remote_addr));
+        let ip_ok = ip.is_some_and(|a| scanner.matches_ip(a));
+        let tok_ok = !ip_ok
+            && req
+                .headers
+                .get(&scanner.header_lower)
+                .is_some_and(|v| scanner.matches_token(v));
+        if ip_ok || tok_ok {
+            let mut v = clean();
+            v.tags.insert("scanner_allowlist");
+            return v;
+        }
+    }
+    if let Some(kya_cfg) = &c.compiled_kya
+        && req.headers.contains_key(kya::KYA_HEADER_SIGNATURE)
+    {
+        let ts = if now_unix == 0 {
+            gossip::now_unix_secs()
+        } else {
+            now_unix
+        };
+        if let Some(verified) = kya::verify_kya_request(
+            kya_cfg,
+            req,
+            raw,
+            runtime.and_then(|r| r.kya_nonces),
+            now,
+            ts,
+        ) {
+            let mut v = clean();
+            v.tags.insert("kya_verified");
+            v.details_mut().kya_principal = Some(verified.principal);
+            return v;
         }
     }
     let inh = c.policy.taint.inherit_gateway_taint;
@@ -2532,18 +2798,19 @@ fn evaluate_inner(
     let decoy = c
         .decoy_index
         .might_match_req(&req.path, &req.query, &req.headers);
+    let wm_cand = has_watermark_candidate_req(c, req);
     let has_waf = !c.enabled_rulesets.is_empty() || !c.custom_rules.is_empty();
-    if !decoy && !has_waf && rec.is_none() && !has_canary_cookie_candidate(c, req) {
+    if !decoy && !has_waf && rec.is_none() && !has_canary_cookie_candidate(c, req) && !wm_cand {
         return clean();
     }
     // Note: fast_check_clean already checks `cookie` headers for `CANARY_PREFIX` during its
     // single linear header scan, avoiding a duplicate `HeaderMap` hash lookup on every request.
-    let fc = !decoy && has_waf && fast_check_clean(c, req, raw);
+    let fc = !decoy && !wm_cand && has_waf && fast_check_clean(c, req, raw);
     if fc && rec.is_none() {
         return clean();
     }
     evaluate_slow(
-        c, rid, req, raw, tt, now, now_unix, ip_cache, rec, decoy, fc,
+        c, rid, req, raw, tt, runtime, now, now_unix, ip_cache, rec, decoy, wm_cand, fc,
     )
 }
 
@@ -2556,11 +2823,13 @@ fn evaluate_slow(
     req: &RequestData,
     raw: Option<&str>,
     tt: &taint::TaintTable,
+    runtime: Option<DefenseEvalRuntime<'_>>,
     now: Instant,
     now_unix_hint: u64,
     mut ip_cache: Option<Option<IpAddr>>,
     rec: Option<taint::TaintRecord>,
     decoy: bool,
+    wm_cand: bool,
     already_clean: bool,
 ) -> DefenseVerdict {
     use deception::DecoyAction as DecA;
@@ -2624,6 +2893,15 @@ fn evaluate_slow(
         if let Some(d) = best {
             v.capture_credentials = any_capture;
             v.tags.insert("decoy");
+            match d.kind {
+                deception::DecoyKind::SyntheticMcp => v.tags.insert("mcp_trap"),
+                deception::DecoyKind::SyntheticGraphql => v.tags.insert("graphql_trap"),
+                deception::DecoyKind::NearMissGate => v.tags.insert("near_miss"),
+                deception::DecoyKind::Template if !d.near_miss_steps.is_empty() => {
+                    v.tags.insert("near_miss");
+                }
+                deception::DecoyKind::Template => {}
+            }
             let det = v.details_mut();
             det.decoy_name = Some(d.name.clone());
             let sample = truncate_utf8(&req.path, 256).into();
@@ -2640,7 +2918,18 @@ fn evaluate_slow(
                 DecA::Decoy | DecA::DecoyAndTaint | DecA::TarpitAndTaint
             ) {
                 let ts = get_now_unix();
-                let mut reply = d.build_reply_signed(tt.cluster_key(), ts);
+                let req_body = req.body.as_ref().map(|b| b.bytes.as_ref());
+                let render_ctx = persona::DecoyRenderContext {
+                    host: &req.host,
+                    seed: &req.remote_addr,
+                    method: &req.method,
+                    query: &req.query,
+                    req_body,
+                    persona: &c.policy.deception.persona,
+                    labyrinth_paths: &c.labyrinth_paths,
+                    now_unix: ts,
+                };
+                let mut reply = d.build_reply_with_ctx(tt.cluster_key(), &render_ctx);
                 if d.canary_cookie.is_none()
                     && let Some(cname) = extra_canary
                 {
@@ -2649,8 +2938,44 @@ fn evaluate_slow(
                     reply.headers.push(("set-cookie".into(), hdr, true));
                 }
                 det.decoy_reply = Some(reply);
+                det.decoy_delay_ms = c.policy.deception.timing.sample_delay_ms();
             }
             (d_pts, d_act) = (max_pts, Some(d.action));
+        } else if c.policy.deception.labyrinth.matches_path(&req.path) {
+            let lab = &c.policy.deception.labyrinth;
+            let ts = get_now_unix();
+            let render_ctx = persona::DecoyRenderContext {
+                host: &req.host,
+                seed: &req.remote_addr,
+                method: &req.method,
+                query: &req.query,
+                req_body: req.body.as_ref().map(|b| b.bytes.as_ref()),
+                persona: &c.policy.deception.persona,
+                labyrinth_paths: &c.labyrinth_paths,
+                now_unix: ts,
+            };
+            let out = shadow::render_labyrinth_reply_with_ctx(lab, &render_ctx, tt.cluster_key());
+            v.tags.insert("decoy");
+            v.tags.insert("labyrinth");
+            let det = v.details_mut();
+            det.decoy_name = Some("labyrinth".into());
+            det.hits.push(RuleHit {
+                id: format!("DECOY-LABYRINTH-P{}", out.page),
+                ruleset: "decoy".into(),
+                severity: Severity::Critical,
+                score: lab.taint_points,
+                field: "path".into(),
+                sample: truncate_utf8(&req.path, 256).into(),
+            });
+            det.decoy_reply = Some(out.reply);
+            det.decoy_delay_ms = c.policy.deception.timing.sample_delay_ms();
+            // Once already trapped inside the labyrinth, refresh TTL without inflating score into Banned (403).
+            d_pts = if v.was_trapped { 0 } else { lab.taint_points };
+            d_act = Some(if out.engage_tarpit {
+                DecA::TarpitAndTaint
+            } else {
+                DecA::DecoyAndTaint
+            });
         }
     }
     // Stateless HMAC-signed canary cookie tripwire: tracks attacker across proxy/IP hops
@@ -2693,6 +3018,29 @@ fn evaluate_slow(
             }
         }
     }
+    // Cross-IP / cookieless watermarked body-credential replay tripwire.
+    if d_act.is_none() && !canary_triggered && wm_cand {
+        let now_unix = get_now_unix();
+        let max_age = c.taint_ttl.as_secs().max(86_400);
+        if let Some((field, wm)) =
+            find_request_watermark(c, tt.cluster_key(), req, now_unix, max_age)
+        {
+            canary_triggered = true;
+            v.was_trapped = true;
+            v.tags.insert("canary");
+            v.tags.insert("canary_replay");
+            v.tags.insert("trapped");
+            let det = v.details_mut();
+            det.hits.push(RuleHit {
+                id: "DECOY-WATERMARK-REPLAY".into(),
+                ruleset: "decoy".into(),
+                severity: Severity::Critical,
+                score: c.policy.taint.trap_score.max(15),
+                field,
+                sample: truncate_utf8(&wm.token, 64).into(),
+            });
+        }
+    }
     let has_waf = !c.enabled_rulesets.is_empty() || !c.custom_rules.is_empty();
     // If decoy/canary did not match (e.g. decoy matched on query arg candidate only), still try
     // the NEON fast-path before paying full slow-path WAF normalization and `SystemTime::now()`.
@@ -2717,8 +3065,97 @@ fn evaluate_slow(
             v.capture_credentials,
         );
     }
+    // In-gateway simulated writes (Shadow CRUD) for trapped actors so origin never sees writes.
+    let mut shadow_write_absorbed = false;
+    if d_act.is_none()
+        && v.was_trapped
+        && v.taint_level != TL::Banned
+        && !c.policy.deception.shadow_writes.is_empty()
+        && let Some(rule) = c
+            .policy
+            .deception
+            .shadow_writes
+            .iter()
+            .find(|r| r.matches_path(&req.path))
+    {
+        let actor_key = if c.has_composite_taint_key {
+            let (disc, cookie_only) = extract_taint_discriminator(c, req);
+            if cookie_only {
+                format!("ck:{disc:x}")
+            } else {
+                format!("{}:{disc:x}", req.remote_addr)
+            }
+        } else {
+            req.remote_addr.clone()
+        };
+        if rule.matches_write_method(&req.method) {
+            let ts = get_now_unix();
+            let req_body = req.body.as_ref().map(|b| b.bytes.as_ref());
+            let reply = if let Some(store) = runtime.and_then(|r| r.shadow_writes) {
+                store.absorb_write_with_persona(
+                    rule,
+                    rid,
+                    &actor_key,
+                    &req.method,
+                    &req.path,
+                    &req.host,
+                    req_body,
+                    &c.policy.deception.persona,
+                    tt.cluster_key(),
+                    now,
+                    ts,
+                )
+            } else {
+                let fallback_store =
+                    shadow::ShadowWriteStore::new(64, std::time::Duration::from_secs(60));
+                fallback_store.absorb_write_with_persona(
+                    rule,
+                    rid,
+                    &actor_key,
+                    &req.method,
+                    &req.path,
+                    &req.host,
+                    req_body,
+                    &c.policy.deception.persona,
+                    tt.cluster_key(),
+                    now,
+                    ts,
+                )
+            };
+            v.tags.insert("shadow_write");
+            v.tags.insert("decoy");
+            let det = v.details_mut();
+            det.decoy_name = Some(format!("shadow-{}", rule.name));
+            det.hits.push(RuleHit {
+                id: format!("SHADOW-WRITE-{}", rule.name),
+                ruleset: "decoy".into(),
+                severity: Severity::High,
+                score: 0,
+                field: "path".into(),
+                sample: truncate_utf8(&req.path, 256).into(),
+            });
+            det.decoy_reply = Some(reply);
+            det.decoy_delay_ms = c.policy.deception.timing.sample_delay_ms();
+            shadow_write_absorbed = true;
+        } else if req.method.eq_ignore_ascii_case("GET")
+            && rule.allow_get_readback
+            && let Some(store) = runtime.and_then(|r| r.shadow_writes)
+            && let Some(reply) =
+                store.readback_for_rule(Some(rule), rid, &actor_key, &req.path, now)
+        {
+            v.tags.insert("shadow_write");
+            v.tags.insert("decoy");
+            let det = v.details_mut();
+            det.decoy_name = Some(format!("shadow-readback-{}", rule.name));
+            det.decoy_reply = Some(reply);
+            det.decoy_delay_ms = c.policy.deception.timing.sample_delay_ms();
+            shadow_write_absorbed = true;
+        }
+    }
     let th = &c.policy.waf.thresholds;
-    let dec = if let Some(da) = d_act {
+    let dec = if shadow_write_absorbed {
+        DefenseAction::Decoy
+    } else if let Some(da) = d_act {
         match da {
             DecA::Decoy | DecA::DecoyAndTaint => DefenseAction::Decoy,
             DecA::TarpitAndTaint => DefenseAction::Tarpit,
@@ -2796,8 +3233,9 @@ fn evaluate_slow(
         } else {
             v.request_score
         };
+        let ruleset_bits = v.tags.ruleset_bits();
         let u = if c.has_composite_taint_key {
-            tt.record_composite(
+            tt.record_composite_with_rulesets(
                 ip,
                 disc,
                 cookie_only,
@@ -2809,11 +3247,15 @@ fn evaluate_slow(
                 t.ban_score,
                 c.taint_ttl,
                 &rsn,
+                ruleset_bits,
+                t.multi_class_trap_threshold,
                 now,
             )
         } else if let Some(ip_addr) = ip {
-            tt.record(
-                ip_addr,
+            tt.record_composite_with_rulesets(
+                Some(ip_addr),
+                0,
+                false,
                 rh,
                 scope,
                 add_pts,
@@ -2822,11 +3264,17 @@ fn evaluate_slow(
                 t.ban_score,
                 c.taint_ttl,
                 &rsn,
+                ruleset_bits,
+                t.multi_class_trap_threshold,
                 now,
             )
         } else {
             taint::TaintUpdate::default()
         };
+        if u.multi_class_escalated {
+            v.tags.insert("multi_class");
+            v.tags.insert("trapped");
+        }
         (v.taint_level, v.taint_evicted) = (u.level, u.evicted);
         if u.should_emit_xdp_ban
             && t.xdp_ban.enabled

@@ -227,7 +227,7 @@ impl Proxy {
             }
         }
         if !ctx.defense_exempt
-            && matches!(status, 401 | 403 | 404)
+            && matches!(status, 400 | 401 | 403 | 404 | 422)
             && let Some(route) = ctx.route.as_ref()
             && let Some(defense) = route.settings.defense.as_ref().filter(|d| d.is_active())
             && defense.policy.mode == crate::defense::DefenseMode::Enforce
@@ -453,7 +453,7 @@ pub(crate) fn record_defense_response_feedback(
         0
     };
     let now = Instant::now();
-    if let Some(trigger) = shared.response_feedback.observe_composite(
+    if let Some(trigger) = shared.response_feedback.observe_composite_ext(
         scope,
         rh,
         ip_opt,
@@ -463,6 +463,7 @@ pub(crate) fn record_defense_response_feedback(
         std::time::Duration::from_secs(rf.window_secs),
         rf.not_found_threshold,
         rf.auth_fail_threshold,
+        rf.validation_error_threshold,
         now,
     ) {
         let t = &defense.policy.taint;

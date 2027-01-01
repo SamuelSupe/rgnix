@@ -8,8 +8,8 @@
 
 1. **零分配 SIMD 清洁流量预过滤：** 在 aarch64（NEON）与 x86-64 上，不含可疑字符、双字节组合或扫描器 UA 的正常请求直接跳过归一化、词法器与正则集（清洁 API `GET` ~59–61 ns/op，512 B JSON `POST` ~131 ns/op）。任何超过 `8 KiB` 的字段自动进入 8 KiB / 512 B 重叠滑窗检测（受 768 KiB 总预算保护），非 `identity` `Content-Encoding`（`gzip`/`deflate`/`br`/`zstd`）执行有界解压与 32× 抗解压炸弹比率检查（`WAF-PROTO-001`），杜绝超长填充或压缩请求体绕过。
 2. **线性时间抗绕过归一化与 OWASP Top 10 检测引擎：** 执行有界 2 轮百分号解码、HTML 实体解码（命名/数字/补零）、空字节清理、SQL 内联注释折叠（含任意非空 `/*...*/` 拆分还原）、栈分配 SQLi 词法指纹、零分配 XSS 扫描器（含反引号/垂直制表符分隔与 `data:text/javascript`）及 8 套线性时间 OWASP 规则集（`sqli`、`xss`、`path-traversal`、`rce`、`ssrf`、`java-rce`、`xxe-ssti`、`scanner`），同时支持 JSON 键名/深度超限（`PL2`）、`multipart/form-data` 文本表单字段与危险上传文件名（`WAF-UPLOAD-001`）、表单键名扫描及 `application/grpc` 二进制体自动跳过。
-3. **主动诱捕与缓存/隧道硬隔离：** 内置 5 套开箱即用诱饵包（`cloud-creds`、`k8s-secrets`、`git-devops`、`cms-admin`、`api-swagger`）、自定义内联或 `ConfigMap` 诱饵（`bodyConfigMapRef`）、跨 IP 追踪攻击者的无状态 HMAC-SHA256 **金丝雀 Cookie 绊线**（`cnry_<ts>_<nonce>_<mac>`）、独立预算异步 **Tarpit 粘滞陷阱**（`TarpitBudget` 全局与单 IP 限额）以及透明 **蜜罐后端牵引**。被牵引至蜜罐的请求**绝不**读取、写入或失效生产 HTTP 缓存，**绝不**建立 `CONNECT`/`WebSocket` 原始隧道，也**绝不**污染灰度发布错误率预算（`ctx.defense_exempt`）。
-4. **双作用域 TTL 污点表与多副本 UDP Gossip：** 有界 64 分片 TTL 污点表配套无锁原子过滤器（默认 `gateway` 全局共享，可选单 `route` 隔离并支持继承 Gateway 污点）；支持共享 NAT 友好的复合污点键（`ip`、`ip_ua`、`ip_header`、`cookie`）与 `noXdpBanCidrs`；支持响应阶段污点反馈（404 路径扫描与 401/403 鉴权爆破）；支持基于域分离 HMAC-SHA256 签名的多副本 UDP Gossip 毫秒级同步（内置按源 IP 与全局防洪泛限流）。
+3. **主动诱捕、AI Agent 欺骗与缓存/隧道硬隔离：** 内置 7 套开箱即用无破绽诱饵包（`cloud-creds`、`k8s-secrets`、`git-devops`、`cms-admin`、`api-swagger`、`ai-mcp`、`graphql-introspect`），支持可定制的确定性零状态 **Persona 渲染**（`deception.persona`，支持云中立/`aws`/`gcp`/`azure` 风格、公共后缀域名提取、`customVars`、自定义 MCP/GraphQL Schema 与策略级 `watermarkPrefix`）及正文内嵌无状态 HMAC-SHA256 **水印凭据**（`{{canary_token}}` 逐处独立签发），在跨 IP 且不携带 Cookie 的 `Authorization`（含 `Basic` Base64 解码）、百分号编码 Query 及 Body 重放场景下即时追踪并同步 Gossip；同时保留中性金丝雀 Cookie 绊线（`sid_ctx=cnry_<ts>_<nonce>_<mac>`）、有界入场时延对齐（`deception.timing`）、无状态签名 **分页迷宫**（`deception.labyrinth`，支持 `tarpitStartPage` 逐页降速及自定义 `itemTemplate`/`itemsField`）、`422` 逼近门禁（`near_miss_gate`）、网关内置有界内存 **Shadow Writes**（`deception.shadowWrites`，吸收嵌套 JSON 写入并支持同会话 `GET` 读回与自定义 `responseTemplate`）、按路径精确门控的浏览器无感 **`Link` 响应头面包屑**（`deception.responseBreadcrumbs`，未命中路径保持零拷贝快路径）、独立预算异步 **Tarpit** 以及透明 **蜜罐后端牵引**。被牵引或吸收的欺骗流量**绝不**读取、写入或失效生产 HTTP 缓存，**绝不**建立 `CONNECT`/`WebSocket` 原始隧道，也**绝不**污染灰度发布错误率预算（`ctx.defense_exempt`）。
+4. **双作用域 TTL 污点表、行为升级与多副本 UDP Gossip：** 有界 64 分片 TTL 污点表配套无锁原子过滤器（默认 `gateway` 全局共享，可选单 `route` 隔离并支持继承 Gateway 污点）；支持共享 NAT 友好的复合污点键（`ip`、`ip_ua`、`ip_header`、`cookie`）与 `noXdpBanCidrs`；支持跨规则集多类攻击加速升级（`taint.multiClassTrapThreshold`）与响应阶段污点反馈（404 路径扫描、401/403 鉴权爆破及 400/422 参数探索 `validationErrorThreshold`）；支持绑定 `Host` 受众的 **KYA (`X-KYA-*`)** HMAC 加密放行（支持 K8s `secretRef` + `ReferenceGrant`、`allowedHosts`、多 scope 令牌及请求体完整性 fail-closed 校验）与 `scannerAllowlist`；支持基于域分离 HMAC-SHA256 签名的多副本 UDP Gossip 毫秒级同步（内置按源 IP 与全局防洪泛限流）。
 5. **独立 `SecurityPolicy` CRD 与 SecOps 护栏：** 独立于研发维护的 `HTTPRoute`/`RoutePolicy`（`rgnix.io/v1beta1`，kind `SecurityPolicy`），由安全团队单独治理；Gateway 级策略开启 `locked: true` 后，严格禁止子路由在模式、规则集、阈值、豁免、污点 TTL/键模式、取证开关或蜜罐目标上发生任何安全降级。当锁定基线同时启用 `taint.xdpBan.enabled: true` 时，禁止子路由切换为 `taint.scope: route`；在允许路由级污点隔离的 Gateway 基线下，会自动强制 `inheritGatewayTaint: true`。
 
 ---
@@ -174,7 +174,7 @@ RGL 脚本（`route.rgl`）可直接读取 L1 防御结果并编排定制化欺�
 
 - `sec.score()` — 当前请求分 + 污点加成后的综合风险分（`i64`）
 - `sec.trapped()` — 来源是否已进入陷阱状态（`bool`）
-- `sec.has_tag("sqli")` — 判断是否命中指定规则或绕过标签（`sqli`、`xss`、`rce`、`decoy`、`canary`、`upload`、`trapped` 等）
+- `sec.has_tag("sqli")` — 判断是否命中指定规则或绕过标签（`sqli`、`xss`、`rce`、`decoy`、`canary`、`canary_replay`、`labyrinth`、`shadow_write`、`mcp_trap`、`graphql_trap`、`near_miss`、`kya_verified`、`multi_class`、`upload`、`trapped` 等）
 - `sec.action()` — 生效动作字符串（`allow`、`observe`、`forensic_mirror`、`decoy`、`tarpit`、`honeypot`、`block`）
 - `route.reply_with(status, content_type, body)` — 直接在 RGL 内返回定制合成响应
 
@@ -187,9 +187,21 @@ rgnix 提供统一的 `rgnix defense` CLI 与零依赖 stdio `rgnix mcp` Server�
 ### CLI 常用命令
 
 ```sh
-# 离线 / 多文档 YAML 校验门禁（Schema、线性时间正则、锁定合并、ReferenceGrant、白名单零误报 + 攻击检出）
+# 离线 / 多文档 YAML 校验门禁（Schema、线性时间正则、锁定合并、ReferenceGrant、白名单零误报 + 攻击检出 + 可选写截断验证）
 rgnix defense verify -f examples/security-policy-waf-honeypot.yaml \
-  --corpus benign.json --attacks attacks.json
+  --corpus benign.json --attacks attacks.json --verify-cutoff
+
+# 基于真实 HTTPRoute/GRPCRoute 或 OpenAPI 地形生成 0% 路径冲突的 AI 欺骗策略
+rgnix defense scaffold --manifest gateway.yaml --target-kind Gateway --target-name edge-gw --namespace edge -o policy.yaml
+
+# 审计 AI Agent 循环 6 类陷阱覆盖度、诱饵正文破绽词与真实路由冲突
+rgnix defense audit-coverage -f policy.yaml --manifest gateway.yaml --min-percent 80
+
+# 导出高置信度攻击者情报（支持 json|txt|stix|cloudflare|aws-waf|crowdsec|xdp-cidr）
+rgnix defense export-intel --admin-url http://127.0.0.1:9090 --token-file token --format stix --min-level trapped
+
+# 为内部合法 AI Agent / CI 签发绑定 Host 的 X-KYA-* 请求头
+rgnix defense kya-sign --key-id ci-bot --secret-file kya.key --principal deploy-agent --scope read:api --method GET --host api.example.com --path /api/v1/items
 
 # 查看本地策略或集群线上 SecurityPolicy
 rgnix defense inspect --k8s-namespace edge --policy gateway-defense-baseline
@@ -216,15 +228,18 @@ rgnix defense taint clear --admin-url http://127.0.0.1:9090 --token-file token -
 
 ### MCP 工具与 `rgnix-waf-defense` Agent 插件
 
-`rgnix mcp` 默认仅暴露 5 个只读安全工具；仅在显式开启 `--enable-defense-write`（并配合命名空间/文件白名单与固定历史目录）后才开放 4 个写入工具。自 `v2.2.1` 起，访问管理端 API 的工具必须由服务端通过 `--admin-url`（`RGNIX_MCP_ADMIN_URL`）、`--admin-token-file`（`RGNIX_MCP_ADMIN_TOKEN_FILE`）与可选 `--admin-ca-file`（`RGNIX_MCP_ADMIN_CA_FILE`）固定（未固定或失配则 fail-closed），读取本地文件路径必须落在 `--read-root`（`RGNIX_MCP_READ_ROOT`）符号链接安全根目录内或精确匹配 `--allowed-defense-files`（内联 YAML/JSON 载荷始终可用）。此外，`rgnix_defense_rollback` 使用 `emergency_observe: true` 需要显式开启 `--allow-downgrade`，K8s 写入工具会在读取集群对象前先行校验命名空间白名单：
+`rgnix mcp` 默认仅暴露 8 个只读安全工具；仅在显式开启 `--enable-defense-write`（并配合命名空间/文件白名单与固定历史目录）后才开放 4 个写入工具。自 `v2.2.1` 起，访问管理端 API 的工具必须由服务端通过 `--admin-url`（`RGNIX_MCP_ADMIN_URL`）、`--admin-token-file`（`RGNIX_MCP_ADMIN_TOKEN_FILE`）与可选 `--admin-ca-file`（`RGNIX_MCP_ADMIN_CA_FILE`）固定（未固定或失配则 fail-closed），读取本地文件路径必须落在 `--read-root`（`RGNIX_MCP_READ_ROOT`）符号链接安全根目录内或精确匹配 `--allowed-defense-files`（内联 YAML/JSON 载荷始终可用）。此外，`rgnix_defense_rollback` 使用 `emergency_observe: true` 需要显式开启 `--allow-downgrade`，K8s 写入工具会在读取集群对象前先行校验命名空间白名单：
 
 | 工具名 | 权限 | 用途 |
 | :--- | :--- | :--- |
 | `rgnix_defense_inspect` | 只读 | 查看 K8s `SecurityPolicy` 或独立策略文件及合并后摘要 |
-| `rgnix_defense_verify` | 只读 | Schema、线性正则、锁定合并、零误报验证并自动生成最小 `suggested_exclusions` |
+| `rgnix_defense_verify` | 只读 | Schema、线性正则、锁定合并、零误报、可选 `verify_cutoff` 验证并生成最小 `suggested_exclusions` |
 | `rgnix_defense_wait` | 只读 | 基于 `SecurityPolicy.status` 等待多副本收敛 |
 | `rgnix_defense_taint_list` | 只读 | 查询线上实时污点榜与 Gossip 节点数 |
 | `rgnix_defense_events` | 只读 | 从内存 `ForensicRing` 查询最近脱敏取证事件 |
+| `rgnix_defense_scaffold` | 只读 | 基于 `HTTPRoute`/OpenAPI 地形生成零冲突 AI 欺骗策略 |
+| `rgnix_defense_audit_coverage` | 只读 | 审计 AI Agent 陷阱覆盖度、隐蔽性破绽词与路由冲突 |
+| `rgnix_defense_export_intel` | 只读 | 从固定管理端导出确认攻击者情报（STIX/Cloudflare/AWS WAF/CrowdSec/XDP CIDR） |
 | `rgnix_defense_apply` | 写入（`--enable-defense-write`） | K8s Server-Side Apply / 原子文件写入（含 CAS、dry-run 与防降级守卫） |
 | `rgnix_defense_patch` | 写入（`--enable-defense-write`） | 类型化增量补丁（`upsert_rule`、`add_exclusion`、`set_ruleset_mode` 等） |
 | `rgnix_defense_rollback` | 写入（`--enable-defense-write`） | 回滚至上一校验快照（内容寻址完整性校验 + 固定 `history_dir`）或紧急切换 `observe` |

@@ -656,7 +656,10 @@ data:
             "rgnix_defense_verify",
             "rgnix_defense_wait",
             "rgnix_defense_taint_list",
-            "rgnix_defense_events"
+            "rgnix_defense_events",
+            "rgnix_defense_scaffold",
+            "rgnix_defense_audit_coverage",
+            "rgnix_defense_export_intel"
         ]
     );
     let inspected = handle_mcp_message(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rgnix_inspect_route","arguments":{"route":"observability/query-node","manifest_yaml":manifest}}})).unwrap();

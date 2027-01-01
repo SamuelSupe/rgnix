@@ -5,7 +5,11 @@ pub mod deception;
 pub mod forensic;
 pub mod gossip;
 pub(crate) mod inspect;
+pub mod intel;
+pub mod kya;
+pub mod persona;
 mod policy;
+pub mod shadow;
 pub mod taint;
 #[cfg(test)]
 mod tests;
@@ -16,7 +20,7 @@ pub(crate) use inspect::{
     FastDefenseOutcome, HttpDefenseView, extract_taint_discriminator,
     extract_taint_discriminator_http, scan_http_header_flag, try_fast_allow_http,
 };
-pub use inspect::{evaluate, evaluate_at};
+pub use inspect::{evaluate, evaluate_at, evaluate_with_runtime};
 pub(crate) use policy::DefenseTemplates;
 pub use policy::{
     AnomalyThresholds, CompiledDefense, DefensePolicy, DefenseTemplate, FreshnessPolicy,
@@ -100,9 +104,9 @@ impl DefenseAction {
     }
 }
 
-/// Zero-allocation 16-bit tag bitmask for verdicts & L2 RGL `sec.has_tag(...)`.
+/// Zero-allocation 32-bit tag bitmask for verdicts & L2 RGL `sec.has_tag(...)`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct TagMask(u16);
+pub struct TagMask(u32);
 const TAG_NAMES: &[&str] = &[
     "sqli",
     "xss",
@@ -120,15 +124,25 @@ const TAG_NAMES: &[&str] = &[
     "canary",
     "json_depth_overflow",
     "upload",
+    "canary_replay",
+    "labyrinth",
+    "shadow_write",
+    "mcp_trap",
+    "graphql_trap",
+    "near_miss",
+    "kya_verified",
+    "scanner_allowlist",
+    "multi_class",
+    "error_explore",
 ];
 impl TagMask {
     #[inline]
-    fn bit(tag: &str) -> Option<u16> {
-        TAG_NAMES.iter().position(|&t| t == tag).map(|i| 1u16 << i)
+    fn bit(tag: &str) -> Option<u32> {
+        TAG_NAMES.iter().position(|&t| t == tag).map(|i| 1u32 << i)
     }
     #[inline]
     pub fn set_idx(&mut self, i: usize) {
-        self.0 |= 1u16 << i;
+        self.0 |= 1u32 << i;
     }
     #[inline]
     pub fn insert(&mut self, tag: &str) {
@@ -144,12 +158,17 @@ impl TagMask {
     pub const fn is_empty(&self) -> bool {
         self.0 == 0
     }
+    /// Low 8 bits corresponding to the 8 built-in OWASP rulesets.
+    #[inline]
+    pub const fn ruleset_bits(&self) -> u8 {
+        (self.0 & 0xff) as u8
+    }
     fn iter(&self) -> impl Iterator<Item = &'static str> {
         let bits = self.0;
         TAG_NAMES
             .iter()
             .enumerate()
-            .filter_map(move |(i, &n)| ((bits & (1 << i)) != 0).then_some(n))
+            .filter_map(move |(i, &n)| ((bits & (1u32 << i)) != 0).then_some(n))
     }
     pub fn to_vec(&self) -> Vec<&'static str> {
         self.iter().collect()
@@ -186,6 +205,8 @@ pub struct VerdictDetails {
     pub primary_sample: Option<String>,
     pub decoy_name: Option<String>,
     pub decoy_reply: Option<deception::DecoyReply>,
+    pub decoy_delay_ms: u16,
+    pub kya_principal: Option<String>,
 }
 static EMPTY_DETAILS: VerdictDetails = VerdictDetails {
     xdp_ban_reason: None,
@@ -194,6 +215,8 @@ static EMPTY_DETAILS: VerdictDetails = VerdictDetails {
     primary_sample: None,
     decoy_name: None,
     decoy_reply: None,
+    decoy_delay_ms: 0,
+    kya_principal: None,
 };
 
 /// 32-byte register-returned verdict on clean requests; slow-path details boxed on demand.

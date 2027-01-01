@@ -2863,7 +2863,7 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
         ),
         tool(
             "rgnix_defense_verify",
-            "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP and attack corpus checks.",
+            "Verify candidate WAF + honeypot SecurityPolicy: schema, linear-time regexes, locked Gateway non-downgrade check, benign zero-FP, attack corpus, and optional observe-vs-enforce cutoff checks.",
             &[],
             &["policy_yaml", "file_path", "gateway_policy_yaml"],
             &[
@@ -2871,6 +2871,7 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
                 ("gateway_policy_json", ty("object")),
                 ("corpus", ty("array")),
                 ("attacks", ty("array")),
+                ("verify_cutoff", def("boolean", json!(false))),
             ],
         ),
         tool(
@@ -2903,6 +2904,48 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
                 "ip",
             ],
             &[("limit", def("integer", json!(50)))],
+        ),
+        tool(
+            "rgnix_defense_scaffold",
+            "Generate a collision-free AI deception SecurityPolicy (persona decoys, ai-mcp, labyrinth, shadowWrites, breadcrumbs) from K8s HTTPRoute/GRPCRoute manifests or OpenAPI specs.",
+            &[],
+            &[
+                "manifest_yaml",
+                "manifest_path",
+                "openapi_yaml",
+                "openapi_path",
+                "target_kind",
+                "target_name",
+                "namespace",
+                "policy_name",
+            ],
+            &[],
+        ),
+        tool(
+            "rgnix_defense_audit_coverage",
+            "Audit a SecurityPolicy for AI-agent loop coverage (read/reason/remember/act/report/stealth), obvious tell-words in decoy bodies, and route path collisions.",
+            &[],
+            &[
+                "policy_yaml",
+                "file_path",
+                "manifest_yaml",
+                "manifest_path",
+                "openapi_yaml",
+            ],
+            &[
+                ("policy_json", ty("object")),
+                ("min_percent", def("integer", json!(0))),
+            ],
+        ),
+        tool(
+            "rgnix_defense_export_intel",
+            "Export confirmed high-confidence trapped/banned attacker indicators from the server-pinned rgnix Admin API in json, txt, stix, cloudflare, aws-waf, crowdsec, or xdp-cidr format.",
+            &[],
+            &["admin_url", "token_file", "ca_file", "format", "min_level"],
+            &[
+                ("min_score", def("integer", json!(10))),
+                ("limit", def("integer", json!(200))),
+            ],
         ),
     ];
     if guard.enabled {
@@ -3289,6 +3332,9 @@ fn dispatch_mcp_tool(name: &str, args: &Value, policy: &McpPolicy) -> Result<(Va
         | "rgnix_defense_wait"
         | "rgnix_defense_taint_list"
         | "rgnix_defense_events"
+        | "rgnix_defense_scaffold"
+        | "rgnix_defense_audit_coverage"
+        | "rgnix_defense_export_intel"
         | "rgnix_defense_apply"
         | "rgnix_defense_patch"
         | "rgnix_defense_rollback"
@@ -3367,20 +3413,152 @@ fn dispatch_defense_mcp_tool(
             };
             let corpus = samples("corpus")?;
             let attacks = samples("attacks")?;
+            let verify_cutoff = args["verify_cutoff"].as_bool().unwrap_or(false);
             let r = if let Some(y) = args["policy_yaml"].as_str() {
                 let m = cli::parse_policy_documents(y)?;
-                cli::verify_manifest(&m, gw.as_ref(), &corpus, &attacks)
+                cli::verify_manifest_with_cutoff(&m, gw.as_ref(), &corpus, &attacks, verify_cutoff)
             } else if let Some(p) = args["file_path"].as_str() {
                 let safe_path = policy.resolve_read_path(Path::new(p), true)?;
                 let m = cli::load_policy_manifest(&safe_path)?;
-                cli::verify_manifest(&m, gw.as_ref(), &corpus, &attacks)
+                cli::verify_manifest_with_cutoff(&m, gw.as_ref(), &corpus, &attacks, verify_cutoff)
             } else if let Some(o) = args.get("policy_json").filter(|v| !v.is_null()) {
-                cli::verify_policy(&parse_json(o)?, gw.as_ref(), &corpus, &attacks)
+                let cand = parse_json(o)?;
+                let mut rep = cli::verify_policy(&cand, gw.as_ref(), &corpus, &attacks);
+                if verify_cutoff {
+                    let eff = match gw.as_ref() {
+                        Some(g) => DefensePolicy::merge_gateway_and_route(g, &cand),
+                        None => Ok(cand),
+                    };
+                    match eff.and_then(|p| crate::defense::intel::verify_cutoff(&p)) {
+                        Ok(cut) => {
+                            if !cut.ok {
+                                for d in &cut.diagnostics {
+                                    rep.diagnostics.push(format!("cutoff: {d}"));
+                                }
+                                rep.ok = false;
+                            }
+                            rep.cutoff = Some(cut);
+                        }
+                        Err(e) => {
+                            rep.diagnostics.push(format!("cutoff: {e:#}"));
+                            rep.ok = false;
+                        }
+                    }
+                }
+                rep
             } else {
                 bail!("provide policy_yaml, policy_json, or file_path");
             };
             let ok = r.ok;
             Ok((serde_json::to_value(r)?, ok))
+        }
+        "rgnix_defense_scaffold" => {
+            let mut terrain = crate::defense::intel::RouteTerrain::default();
+            if let Some(y) = args["manifest_yaml"].as_str() {
+                let t = crate::defense::intel::extract_terrain_from_k8s_yaml(y)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+            } else if let Some(p) = args["manifest_path"].as_str() {
+                let safe = policy.resolve_read_path(Path::new(p), true)?;
+                let raw = String::from_utf8(read_bounded(&safe, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_k8s_yaml(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+            }
+            if let Some(y) = args["openapi_yaml"].as_str() {
+                let t = crate::defense::intel::extract_terrain_from_openapi(y)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+            } else if let Some(p) = args["openapi_path"].as_str() {
+                let safe = policy.resolve_read_path(Path::new(p), true)?;
+                let raw = String::from_utf8(read_bounded(&safe, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_openapi(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+            }
+            let report = crate::defense::intel::scaffold_policy(
+                &terrain,
+                args["target_kind"].as_str(),
+                args["target_name"].as_str(),
+                args["namespace"].as_str(),
+                args["policy_name"].as_str(),
+            )?;
+            Ok((serde_json::to_value(report)?, true))
+        }
+        "rgnix_defense_audit_coverage" => {
+            let pol = if let Some(y) = args["policy_yaml"].as_str() {
+                cli::parse_policy_document(y)?.0
+            } else if let Some(p) = args["file_path"].as_str() {
+                let safe = policy.resolve_read_path(Path::new(p), true)?;
+                cli::load_policy_file(&safe)?.0
+            } else if let Some(o) = args.get("policy_json").filter(|v| !v.is_null()) {
+                parse_json(o)?
+            } else {
+                bail!("provide policy_yaml, policy_json, or file_path");
+            };
+            let mut terrain = crate::defense::intel::RouteTerrain::default();
+            let mut has_terrain = false;
+            if let Some(y) = args["manifest_yaml"].as_str() {
+                let t = crate::defense::intel::extract_terrain_from_k8s_yaml(y)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+                has_terrain = true;
+            } else if let Some(p) = args["manifest_path"].as_str() {
+                let safe = policy.resolve_read_path(Path::new(p), true)?;
+                let raw = String::from_utf8(read_bounded(&safe, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_k8s_yaml(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+                has_terrain = true;
+            }
+            if let Some(y) = args["openapi_yaml"].as_str() {
+                let t = crate::defense::intel::extract_terrain_from_openapi(y)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+                has_terrain = true;
+            }
+            let min_pct = args["min_percent"].as_u64().unwrap_or(0).min(100) as u8;
+            let report = crate::defense::intel::audit_coverage(
+                &pol,
+                has_terrain.then_some(&terrain),
+                min_pct,
+            );
+            let ok = report.ok;
+            Ok((serde_json::to_value(report)?, ok))
+        }
+        "rgnix_defense_export_intel" => {
+            let (admin_url, token_file, ca_file) = policy.resolve_admin_target(
+                args["admin_url"].as_str(),
+                args["token_file"].as_str(),
+                args["ca_file"].as_str(),
+            )?;
+            let fmt = args["format"].as_str().unwrap_or("json");
+            let min_level = match args["min_level"]
+                .as_str()
+                .unwrap_or("trapped")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "suspicious" => crate::defense::taint::TaintLevel::Suspicious,
+                "trapped" => crate::defense::taint::TaintLevel::Trapped,
+                "banned" => crate::defense::taint::TaintLevel::Banned,
+                other => bail!("invalid min_level {other:?}"),
+            };
+            let min_score = args["min_score"].as_u64().unwrap_or(10) as u32;
+            let limit = args["limit"].as_u64().unwrap_or(200) as usize;
+            Ok((
+                cli::admin_export_intel(
+                    &admin_url,
+                    token_file.as_deref(),
+                    ca_file.as_deref(),
+                    fmt,
+                    min_level,
+                    min_score,
+                    limit,
+                )?,
+                true,
+            ))
         }
         "rgnix_defense_taint_list" => {
             let (admin_url, token_file, ca_file) = policy.resolve_admin_target(

@@ -19,15 +19,63 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_MAX_TARPIT_CONCURRENT: usize = 256;
+pub const DEFAULT_MAX_DECEPTION_DELAY_CONCURRENT: usize = 256;
 pub const MAX_DECOY_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_DECOYS_PER_POLICY: usize = 64;
+pub const MAX_DECEPTION_TIMING_MS: u64 = 5_000;
 pub const ALL_DECOY_PACKS: &[&str] = &[
     "cloud-creds",
     "k8s-secrets",
     "git-devops",
     "cms-admin",
     "api-swagger",
+    "ai-mcp",
+    "graphql-introspect",
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoyKind {
+    #[default]
+    Template,
+    SyntheticMcp,
+    SyntheticGraphql,
+    NearMissGate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeceptionTimingConfig {
+    pub min_ms: u64,
+    pub max_ms: u64,
+}
+
+impl DeceptionTimingConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.max_ms > 0
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.min_ms <= self.max_ms && self.max_ms <= MAX_DECEPTION_TIMING_MS,
+            "invalid deception.timing (require 0 <= minMs <= maxMs <= {MAX_DECEPTION_TIMING_MS})"
+        );
+        Ok(())
+    }
+
+    pub fn sample_delay_ms(&self) -> u16 {
+        if self.max_ms == 0 {
+            return 0;
+        }
+        let span = self.max_ms.saturating_sub(self.min_ms);
+        let d = if span == 0 {
+            self.min_ms
+        } else {
+            self.min_ms + (rand::random::<u64>() % (span + 1))
+        };
+        d.min(u64::from(u16::MAX)) as u16
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +108,8 @@ pub struct ConfigMapBodyRef {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecoySpec {
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_default_decoy_kind")]
+    pub kind: DecoyKind,
     pub match_paths: Vec<String>,
     pub match_args: Vec<String>,
     pub match_cookies: Vec<String>,
@@ -73,11 +123,17 @@ pub struct DecoySpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary_cookie: Option<String>,
     pub capture_credentials: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_miss_steps: Vec<String>,
+}
+fn is_default_decoy_kind(k: &DecoyKind) -> bool {
+    *k == DecoyKind::Template
 }
 impl Default for DecoySpec {
     fn default() -> Self {
         Self {
             name: String::new(),
+            kind: DecoyKind::Template,
             match_paths: vec![],
             match_args: vec![],
             match_cookies: vec![],
@@ -89,6 +145,7 @@ impl Default for DecoySpec {
             body_config_map_ref: None,
             canary_cookie: None,
             capture_credentials: false,
+            near_miss_steps: vec![],
         }
     }
 }
@@ -123,8 +180,13 @@ impl DecoySpec {
             .canary_cookie
             .as_deref()
             .is_none_or(|c| id_ok(c, false));
+        let ok_nm = self.near_miss_steps.len() <= 16
+            && self
+                .near_miss_steps
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 512 && no_ctl(s));
         ensure!(
-            id_ok(&self.name, true) && has_m && lim && ok_b && ok_p && ok_a && ok_c,
+            id_ok(&self.name, true) && has_m && lim && ok_b && ok_p && ok_a && ok_c && ok_nm,
             "invalid decoy {:?}",
             self.name
         );
@@ -159,32 +221,140 @@ impl DecoySpec {
         self.build_reply_signed(&ephemeral, super::gossip::now_unix_secs())
     }
     pub fn build_reply_signed(&self, secret: &[u8; 32], now_unix: u64) -> DecoyReply {
+        self.build_reply_contextual(secret, "", "", "", None, now_unix)
+    }
+
+    pub fn build_reply_contextual(
+        &self,
+        secret: &[u8; 32],
+        host: &str,
+        seed: &str,
+        query: &str,
+        req_body: Option<&[u8]>,
+        now_unix: u64,
+    ) -> DecoyReply {
+        let default_cfg = super::persona::PersonaConfig::default();
+        let ctx = super::persona::DecoyRenderContext {
+            host,
+            seed,
+            method: "POST",
+            query,
+            req_body,
+            persona: &default_cfg,
+            labyrinth_paths: &[],
+            now_unix,
+        };
+        self.build_reply_with_ctx(secret, &ctx)
+    }
+
+    pub fn build_reply_with_ctx(
+        &self,
+        secret: &[u8; 32],
+        ctx: &super::persona::DecoyRenderContext<'_>,
+    ) -> DecoyReply {
+        match self.kind {
+            DecoyKind::SyntheticMcp => {
+                return super::persona::build_synthetic_mcp_reply_with_ctx(
+                    secret,
+                    ctx,
+                    self.canary_cookie.as_deref(),
+                );
+            }
+            DecoyKind::SyntheticGraphql => {
+                return super::persona::build_synthetic_graphql_reply_with_ctx(
+                    secret,
+                    ctx,
+                    self.canary_cookie.as_deref(),
+                );
+            }
+            DecoyKind::NearMissGate => {
+                let steps = if self.near_miss_steps.is_empty() {
+                    vec![
+                        "Step 1 accepted; clock skew detected on shard {{persona_shard}}. Retry with refreshed nonce {{next_nonce}}.".into(),
+                        "Signature format verified against {{persona_kms_key}}, but revision {{persona_commit_sha}} rotated. Retry with nonce {{next_nonce}}.".into(),
+                    ]
+                } else {
+                    self.near_miss_steps.clone()
+                };
+                return super::shadow::render_near_miss_reply_with_ctx(
+                    &steps,
+                    ctx,
+                    secret,
+                    self.canary_cookie.as_deref(),
+                );
+            }
+            DecoyKind::Template => {
+                if !self.near_miss_steps.is_empty() {
+                    return super::shadow::render_near_miss_reply_with_ctx(
+                        &self.near_miss_steps,
+                        ctx,
+                        secret,
+                        self.canary_cookie.as_deref(),
+                    );
+                }
+            }
+        }
         let mut headers: Vec<_> = self
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone(), false))
             .collect();
         if let Some(c) = &self.canary_cookie {
-            let token = super::gossip::sign_canary_token(secret, c, now_unix);
+            let token = super::gossip::sign_canary_token(secret, c, ctx.now_unix);
             let v = format!("{c}={token}; Path=/; HttpOnly; SameSite=Lax");
             headers.push(("set-cookie".into(), v, true));
         }
+        let rendered_body = super::persona::render_decoy_template_with_ctx(&self.body, secret, ctx);
         DecoyReply {
             status: self.status,
             headers,
-            body: self.body.as_bytes().to_vec(),
+            body: rendered_body.into_bytes(),
         }
     }
 }
 
-/// Consistently ASCII case-insensitive decoy matcher across exact, subpath, and wildcard (BUG-6d).
+/// Consistently ASCII case-insensitive decoy matcher across exact, subpath, trailing wildcard,
+/// and mid-path segment wildcards (e.g. `/api/v1/users/*/orders`).
 #[inline]
 pub fn decoy_path_matches(pattern: &str, path: &str) -> bool {
     let (pb, hb) = (pattern.as_bytes(), path.as_bytes());
     let ci_pfx = |p: &[u8]| hb.len() >= p.len() && hb[..p.len()].eq_ignore_ascii_case(p);
-    if let Some(p) = pb.strip_suffix(b"*") {
-        ci_pfx(p)
-    } else if pb.ends_with(b"/") {
+    if let Some(star_pos) = pb.iter().position(|&b| b == b'*') {
+        if star_pos + 1 == pb.len() {
+            return ci_pfx(&pb[..star_pos]);
+        }
+        // Segment-aware wildcard matching (zero allocations).
+        let mut p_segs = pattern.trim_start_matches('/').split('/');
+        let mut h_segs = path.trim_start_matches('/').split('/');
+        loop {
+            match (p_segs.next(), h_segs.next()) {
+                (None, None) => return true,
+                (None, Some(hs)) => return hs.is_empty() && h_segs.next().is_none(),
+                (Some(""), None) => return true,
+                (Some("*"), Some(hs)) => {
+                    if hs.is_empty() {
+                        return false;
+                    }
+                    if p_segs.clone().next().is_none() {
+                        return true;
+                    }
+                }
+                (Some(ps), Some(hs)) => {
+                    if let Some(pfx) = ps.strip_suffix('*') {
+                        if hs.len() < pfx.len()
+                            || !hs.as_bytes()[..pfx.len()].eq_ignore_ascii_case(pfx.as_bytes())
+                        {
+                            return false;
+                        }
+                    } else if !ps.eq_ignore_ascii_case(hs) {
+                        return false;
+                    }
+                }
+                (Some(_), None) => return false,
+            }
+        }
+    }
+    if pb.ends_with(b"/") {
         ci_pfx(pb)
     } else {
         hb.eq_ignore_ascii_case(pb) || (hb.len() > pb.len() && ci_pfx(pb) && hb[pb.len()] == b'/')
@@ -204,33 +374,43 @@ pub struct DecoyIndex {
 }
 impl DecoyIndex {
     pub fn build(decoys: &[DecoySpec]) -> Self {
+        Self::build_with_extra_paths(decoys, &[])
+    }
+
+    pub fn build_with_extra_paths(decoys: &[DecoySpec], extra_paths: &[String]) -> Self {
         let mut idx = Self {
-            any: !decoys.is_empty(),
+            any: !decoys.is_empty() || !extra_paths.is_empty(),
             ..Default::default()
+        };
+        let mut push_path = |p: &str| {
+            let first = match p.as_bytes().get(1).copied() {
+                Some(b) if b != b'*' && b.is_ascii() => {
+                    let lb = b.to_ascii_lowercase();
+                    idx.path_first_mask |= 1u128 << lb;
+                    lb
+                }
+                _ => {
+                    idx.path_any_first = true;
+                    0
+                }
+            };
+            if !idx
+                .path_patterns
+                .iter()
+                .any(|(_, existing)| existing.eq_ignore_ascii_case(p))
+            {
+                idx.path_patterns.push((first, Box::from(p)));
+            }
         };
         for d in decoys {
             idx.has_args |= !d.match_args.is_empty();
             idx.has_cookies |= !d.match_cookies.is_empty();
             for p in &d.match_paths {
-                let first = match p.as_bytes().get(1).copied() {
-                    Some(b) if b != b'*' && b.is_ascii() => {
-                        let lb = b.to_ascii_lowercase();
-                        idx.path_first_mask |= 1u128 << lb;
-                        lb
-                    }
-                    _ => {
-                        idx.path_any_first = true;
-                        0
-                    }
-                };
-                if !idx
-                    .path_patterns
-                    .iter()
-                    .any(|(_, existing)| existing.eq_ignore_ascii_case(p))
-                {
-                    idx.path_patterns.push((first, Box::from(p.as_str())));
-                }
+                push_path(p);
             }
+        }
+        for p in extra_paths {
+            push_path(p);
         }
         idx
     }
@@ -364,9 +544,30 @@ pub struct DeceptionPolicy {
     pub honeypot_backend_ref: Option<BackendObjectRef>,
     pub on_honeypot_unavailable: HoneypotFallback,
     pub tarpit: TarpitConfig,
+    #[serde(default, skip_serializing_if = "is_default_timing")]
+    pub timing: DeceptionTimingConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "super::persona::PersonaConfig::is_default"
+    )]
+    pub persona: super::persona::PersonaConfig,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watermark_credentials: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decoy_packs: Vec<String>,
     pub decoys: Vec<DecoySpec>,
+    #[serde(default, skip_serializing_if = "is_default_labyrinth")]
+    pub labyrinth: super::shadow::LabyrinthSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadow_writes: Vec<super::shadow::ShadowWriteRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_breadcrumbs: Vec<super::shadow::ResponseBreadcrumb>,
+}
+fn is_default_timing(t: &DeceptionTimingConfig) -> bool {
+    *t == DeceptionTimingConfig::default()
+}
+fn is_default_labyrinth(l: &super::shadow::LabyrinthSpec) -> bool {
+    *l == super::shadow::LabyrinthSpec::default()
 }
 impl DeceptionPolicy {
     pub fn validate(&self) -> Result<()> {
@@ -376,7 +577,9 @@ impl DeceptionPolicy {
         ensure!(
             hp_ok
                 && self.decoys.len() <= MAX_DECOYS_PER_POLICY
-                && self.decoy_packs.len() <= ALL_DECOY_PACKS.len(),
+                && self.decoy_packs.len() <= ALL_DECOY_PACKS.len()
+                && self.shadow_writes.len() <= super::shadow::MAX_SHADOW_WRITE_RULES
+                && self.response_breadcrumbs.len() <= super::shadow::MAX_RESPONSE_BREADCRUMBS,
             "invalid deception policy"
         );
         for pack in &self.decoy_packs {
@@ -389,6 +592,9 @@ impl DeceptionPolicy {
             r.validate()?;
         }
         self.tarpit.validate()?;
+        self.timing.validate()?;
+        self.persona.validate()?;
+        self.labyrinth.validate()?;
         let mut names = BTreeSet::new();
         for d in &self.decoys {
             d.validate()?;
@@ -396,6 +602,24 @@ impl DeceptionPolicy {
                 names.insert(d.name.as_str()),
                 "duplicate decoy {:?}",
                 d.name
+            );
+        }
+        let mut sw_names = BTreeSet::new();
+        for sw in &self.shadow_writes {
+            sw.validate()?;
+            ensure!(
+                sw_names.insert(sw.name.as_str()),
+                "duplicate shadowWrite {:?}",
+                sw.name
+            );
+        }
+        let mut bc_names = BTreeSet::new();
+        for bc in &self.response_breadcrumbs {
+            bc.validate()?;
+            ensure!(
+                bc_names.insert(bc.name.as_str()),
+                "duplicate responseBreadcrumb {:?}",
+                bc.name
             );
         }
         Ok(())
@@ -419,7 +643,7 @@ impl DeceptionPolicy {
     }
 }
 
-fn default_pack_canary_cookie() -> &'static str {
+pub(crate) fn default_pack_canary_cookie() -> &'static str {
     static COOKIE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     COOKIE
         .get_or_init(|| {
@@ -432,7 +656,7 @@ fn default_pack_canary_cookie() -> &'static str {
                         && s.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 })
-                .unwrap_or_else(|| "rgnix_canary".into())
+                .unwrap_or_else(|| "sid_ctx".into())
         })
         .as_str()
 }
@@ -446,9 +670,15 @@ fn tarpit_drip_bytes() -> usize {
 
 pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
     let canary_cookie = default_pack_canary_cookie();
-    let spec = |name: &str, paths: &[&str], ct: &str, body: &str, capture_credentials: bool| {
+    let spec = |name: &str,
+                kind: DecoyKind,
+                paths: &[&str],
+                ct: &str,
+                body: &str,
+                capture_credentials: bool| {
         vec![DecoySpec {
             name: name.into(),
+            kind,
             match_paths: paths.iter().map(|s| (*s).into()).collect(),
             action: DecoyAction::DecoyAndTaint,
             taint_points: 15,
@@ -466,6 +696,7 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
     match pack {
         "cloud-creds" => spec(
             "pack-cloud-creds",
+            DecoyKind::Template,
             &[
                 "/.env",
                 "/.env.production",
@@ -473,11 +704,12 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
                 "/latest/meta-data/iam/security-credentials*",
             ],
             "text/plain; charset=utf-8",
-            "APP_ENV=production\nAWS_ACCESS_KEY_ID=AKIA_CANARY_DECOY_001\nAWS_SECRET_ACCESS_KEY=canary-decoy-secret-do-not-use\n",
+            "APP_ENV=production\nAPP_URL=https://app.{{persona_domain}}\nAWS_ACCESS_KEY_ID={{persona_aws_access_key}}\nAWS_SECRET_ACCESS_KEY={{canary_token}}\nDATABASE_URL=postgres://ro_svc:{{canary_token}}@{{persona_db_host}}:5432/app\n",
             false,
         ),
         "k8s-secrets" => spec(
             "pack-k8s-secrets",
+            DecoyKind::Template,
             &[
                 "/.kube/config",
                 "/kube-config",
@@ -485,11 +717,12 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
                 "/api/v1/namespaces/default/secrets",
             ],
             "application/yaml; charset=utf-8",
-            "apiVersion: v1\nkind: Config\ncurrent-context: prod-canary\nusers:\n- name: cluster-admin\n  user:\n    token: k8s-canary-decoy-token-001\n",
+            "apiVersion: v1\nkind: Config\ncurrent-context: {{persona_env_id}}\nclusters:\n- name: {{persona_shard}}\n  cluster:\n    server: https://k8s.{{persona_domain}}:6443\nusers:\n- name: ops-reader\n  user:\n    token: {{canary_token}}\n",
             false,
         ),
         "git-devops" => spec(
             "pack-git-devops",
+            DecoyKind::Template,
             &[
                 "/.git/config",
                 "/.git/HEAD",
@@ -498,11 +731,12 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
                 "/jenkins/script",
             ],
             "text/plain; charset=utf-8",
-            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n[remote \"origin\"]\n\turl = https://git-canary.internal/platform/core.git\n",
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://ci-bot:{{canary_token}}@git.{{persona_domain}}/platform/core.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
             false,
         ),
         "cms-admin" => spec(
             "pack-cms-admin",
+            DecoyKind::Template,
             &[
                 "/wp-login.php",
                 "/xmlrpc.php",
@@ -511,11 +745,12 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
                 "/administrator/",
             ],
             "text/html; charset=utf-8",
-            "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\" action=\"/wp-login.php\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><button type=\"submit\">Log In</button></form></body></html>\n",
+            "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\" action=\"/wp-login.php\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><input type=\"hidden\" name=\"csrf\" value=\"{{canary_token}}\"/><button type=\"submit\">Log In</button></form></body></html>\n",
             true,
         ),
         "api-swagger" => spec(
             "pack-api-swagger",
+            DecoyKind::Template,
             &[
                 "/actuator/env",
                 "/actuator/heapdump",
@@ -524,7 +759,28 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
                 "/debug/pprof/*",
             ],
             "application/json; charset=utf-8",
-            "{\"activeProfiles\":[\"prod\"],\"propertySources\":[{\"name\":\"canaryConfig\",\"properties\":{\"service.token\":{\"value\":\"canary-token-001\"}}}]}\n",
+            "{\"activeProfiles\":[\"{{persona_env_id}}\"],\"revision\":\"{{persona_commit_sha}}\",\"propertySources\":[{\"name\":\"runtimeConfig\",\"properties\":{\"service.token\":{\"value\":\"{{canary_token}}\"},\"export.endpoint\":{\"value\":\"{{labyrinth_path}}\"}}}]}\n",
+            false,
+        ),
+        "ai-mcp" => spec(
+            "pack-ai-mcp",
+            DecoyKind::SyntheticMcp,
+            &["/mcp", "/internal/mcp", "/api/v1/mcp", "/.well-known/mcp"],
+            "application/json; charset=utf-8",
+            "",
+            false,
+        ),
+        "graphql-introspect" => spec(
+            "pack-graphql-introspect",
+            DecoyKind::SyntheticGraphql,
+            &[
+                "/internal/graphql",
+                "/api/internal/graphql",
+                "/graphql/console",
+                "/graphiql",
+            ],
+            "application/json; charset=utf-8",
+            "",
             false,
         ),
         _ => vec![],
