@@ -124,15 +124,19 @@ impl ActiveKeyExchange for ActiveSecP384r1MlKem1024 {
     }
 }
 
-fn cached_native_roots() -> &'static rustls::RootCertStore {
-    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+fn cached_native_roots() -> &'static (rustls::RootCertStore, Arc<HashSet<[u8; 32]>>) {
+    static ROOTS: OnceLock<(rustls::RootCertStore, Arc<HashSet<[u8; 32]>>)> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
+        let mut hashes = HashSet::new();
         let loaded = rustls_native_certs::load_native_certs();
         for cert in loaded.certs {
-            let _ = roots.add(cert);
+            let hash = crate::crypto::sha256(cert.as_ref());
+            if roots.add(cert).is_ok() {
+                hashes.insert(hash);
+            }
         }
-        roots
+        (roots, Arc::new(hashes))
     })
 }
 
@@ -146,20 +150,26 @@ pub(crate) fn build_http_client_tls_config(
     let policy = TlsPolicy::default();
     let provider = policy.rustls_provider()?;
 
-    let mut roots = if use_native_roots {
-        cached_native_roots().clone()
+    let (mut roots, mut pinned_hashes) = if use_native_roots {
+        let (r, h) = cached_native_roots();
+        (r.clone(), (**h).clone())
     } else {
-        rustls::RootCertStore::empty()
+        (rustls::RootCertStore::empty(), HashSet::new())
     };
     for der in extra_ca_ders {
+        let hash = crate::crypto::sha256(der);
         roots
             .add(CertificateDer::from(der.clone()))
             .context("add custom CA certificate to HTTP client trust store")?;
+        pinned_hashes.insert(hash);
     }
 
+    let verifier =
+        build_server_cert_verifier(roots, Arc::new(pinned_hashes), &[], provider.clone())?;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
-        .with_root_certificates(roots);
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
 
     let mut config = if let Some((cert_chain_der, key_pkcs8_der)) = identity {
         let chain: Vec<CertificateDer<'static>> = cert_chain_der
@@ -618,38 +628,26 @@ impl TlsPolicy {
         let provider = self.rustls_provider()?;
         let versions = self.rustls_protocol_versions();
 
-        let roots = if let Some(pem) = ca_pem {
+        let (roots, pinned_hashes) = if let Some(pem) = ca_pem {
             let mut roots = rustls::RootCertStore::empty();
+            let mut hashes = HashSet::new();
             for der in crate::crypto::parse_pem_certificates(pem.as_bytes())? {
+                let hash = crate::crypto::sha256(&der);
                 roots.add(CertificateDer::from(der))?;
+                hashes.insert(hash);
             }
-            roots
+            (roots, Arc::new(hashes))
         } else {
-            cached_native_roots().clone()
+            let (r, h) = cached_native_roots();
+            (r.clone(), h.clone())
         };
 
-        let builder = if subject_alt_names.is_empty() {
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(versions)?
-                .with_root_certificates(roots)
-        } else {
-            let trust_anchors: Arc<Vec<TrustAnchor<'static>>> = Arc::new(roots.roots.clone());
-            let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider.clone(),
-            )
-            .build()
-            .context("build rustls WebPKI verifier for subjectAltNames")?;
-            let verifier = Arc::new(SanServerCertVerifier {
-                inner: webpki,
-                trust_anchors,
-                sans: subject_alt_names.to_vec(),
-            });
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(versions)?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-        };
+        let verifier =
+            build_server_cert_verifier(roots, pinned_hashes, subject_alt_names, provider.clone())?;
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
 
         if let Some((cert_pem, key_pem)) = identity_pem {
             let chain: Vec<CertificateDer<'static>> =
@@ -666,29 +664,102 @@ impl TlsPolicy {
     }
 }
 
-struct SanServerCertVerifier {
+fn build_server_cert_verifier(
+    roots: rustls::RootCertStore,
+    pinned_root_hashes: Arc<HashSet<[u8; 32]>>,
+    subject_alt_names: &[crate::upstream::SubjectAltName],
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
+    let trust_anchors: Arc<Vec<TrustAnchor<'static>>> = Arc::new(roots.roots.clone());
+    let webpki =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .context("build rustls WebPKI server certificate verifier")?;
+    Ok(Arc::new(RgnixServerCertVerifier {
+        inner: webpki,
+        trust_anchors,
+        pinned_root_hashes,
+        sans: subject_alt_names.to_vec(),
+    }))
+}
+
+struct RgnixServerCertVerifier {
     inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     trust_anchors: Arc<Vec<TrustAnchor<'static>>>,
+    pinned_root_hashes: Arc<HashSet<[u8; 32]>>,
     sans: Vec<crate::upstream::SubjectAltName>,
 }
 
-impl std::fmt::Debug for SanServerCertVerifier {
+impl std::fmt::Debug for RgnixServerCertVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SanServerCertVerifier")
+        f.debug_struct("RgnixServerCertVerifier")
             .field("sans", &self.sans)
             .finish()
     }
 }
 
-impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
+impl RgnixServerCertVerifier {
+    /// Allows explicitly pinned self-signed server certificates that carry `BasicConstraints: CA:TRUE`
+    /// (such as default `openssl req -x509` certificates installed via `SSL_CERT_FILE` or
+    /// `proxy_ssl_trusted_certificate`), while strictly enforcing exact DER pinning, self-signed
+    /// subject==issuer equality, validity window, and server name / SAN matching.
+    /// Handshake proof-of-possession is still enforced by `verify_tls12_signature` / `verify_tls13_signature`.
+    fn verify_pinned_self_signed(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        server_name: Option<&rustls::pki_types::ServerName<'_>>,
+        now: rustls::pki_types::UnixTime,
+    ) -> bool {
+        let digest = crate::crypto::sha256(end_entity.as_ref());
+        if !self.pinned_root_hashes.contains(&digest) {
+            return false;
+        }
+        let Ok(leaf) = crate::crypto::parse_x509_der(end_entity.as_ref()) else {
+            return false;
+        };
+        if leaf.subject_der != leaf.issuer_der {
+            return false;
+        }
+        let Ok(now_secs) = i64::try_from(now.as_secs()) else {
+            return false;
+        };
+        if now_secs < leaf.not_before_unix || now_secs > leaf.not_after_unix {
+            return false;
+        }
+        if let Some(sn) = server_name
+            && !crate::crypto::matches_server_name(&leaf, sn)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for RgnixServerCertVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
+        server_name: &rustls::pki_types::ServerName<'_>,
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self.sans.is_empty() {
+            return match self.inner.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            ) {
+                Ok(v) => Ok(v),
+                Err(_) if self.verify_pinned_self_signed(end_entity, Some(server_name), now) => {
+                    Ok(rustls::client::danger::ServerCertVerified::assertion())
+                }
+                Err(err) => Err(err),
+            };
+        }
+
         let leaf = crate::crypto::parse_x509_der(end_entity.as_ref()).map_err(|_| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
@@ -703,13 +774,19 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
                 && san.matches_parsed(&leaf)
                 && let Ok(sn) = rustls::pki_types::ServerName::try_from(hostname.as_str())
             {
-                return self.inner.verify_server_cert(
+                return match self.inner.verify_server_cert(
                     end_entity,
                     intermediates,
                     &sn,
                     ocsp_response,
                     now,
-                );
+                ) {
+                    Ok(v) => Ok(v),
+                    Err(_) if self.verify_pinned_self_signed(end_entity, Some(&sn), now) => {
+                        Ok(rustls::client::danger::ServerCertVerified::assertion())
+                    }
+                    Err(err) => Err(err),
+                };
             }
         }
         // Matched a URI SAN (e.g. SPIFFE): verify the full X.509 trust chain, expiry,
@@ -717,7 +794,7 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
         let ee = webpki::EndEntityCert::try_from(end_entity).map_err(|_| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
-        ee.verify_for_usage(
+        match ee.verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
             &self.trust_anchors,
             intermediates,
@@ -725,9 +802,15 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
             webpki::KeyUsage::server_auth(),
             None,
             None,
-        )
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))?;
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
+        ) {
+            Ok(_) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err(_) if self.verify_pinned_self_signed(end_entity, None, now) => {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            Err(_) => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            )),
+        }
     }
 
     fn verify_tls12_signature(
@@ -995,5 +1078,153 @@ mod tests {
         assert_eq!(normalize_kx_group_label("weird_custom_group"), "other");
         assert!(is_pqc_group_label("X25519MLKEM768"));
         assert!(!is_pqc_group_label("X25519"));
+    }
+
+    #[test]
+    fn pinned_self_signed_ca_true_server_cert_verification() {
+        use rustls::pki_types::{ServerName, UnixTime};
+        let now = chrono::Utc::now().timestamp();
+        let make_cert = |cn: &str, dns: &[&str], nb: i64, na: i64, is_ca: bool| {
+            let key = crate::crypto::SigningKey::generate_p256().unwrap();
+            let der = crate::crypto::build_self_signed_cert_der(
+                &crate::crypto::CertBuildParams {
+                    common_name: Some(cn),
+                    dns_sans: dns,
+                    ip_sans: &[],
+                    uri_sans: &[],
+                    not_before_unix: nb,
+                    not_after_unix: na,
+                    is_ca,
+                    server_auth: true,
+                    client_auth: false,
+                    acme_identifier_sha256: None,
+                    serial: None,
+                },
+                &key,
+            )
+            .unwrap();
+            (key, der)
+        };
+        let (_k1, ca_self_der) = make_cert(
+            "origin.test",
+            &["origin.test", "localhost"],
+            now - 60,
+            now + 3600,
+            true,
+        );
+        let (_k2, untrusted_der) =
+            make_cert("origin.test", &["origin.test"], now - 60, now + 3600, true);
+        let (_k3, expired_der) =
+            make_cert("origin.test", &["origin.test"], now - 7200, now - 60, true);
+        let (root_key, root_ca_der) = make_cert("root-ca", &[], now - 60, now + 3600, true);
+        let parsed_root = crate::crypto::parse_x509_der(&root_ca_der).unwrap();
+        let leaf_key = crate::crypto::SigningKey::generate_p256().unwrap();
+        let ca_signed_ca_leaf_der = crate::crypto::build_signed_cert_der(
+            &crate::crypto::CertBuildParams {
+                common_name: Some("sub-ca.test"),
+                dns_sans: &["sub-ca.test"],
+                ip_sans: &[],
+                uri_sans: &[],
+                not_before_unix: now - 60,
+                not_after_unix: now + 3600,
+                is_ca: true,
+                server_auth: true,
+                client_auth: false,
+                acme_identifier_sha256: None,
+                serial: None,
+            },
+            &leaf_key,
+            Some(&parsed_root.subject_der),
+            &root_key,
+        )
+        .unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        let mut hashes = HashSet::new();
+        for d in [&ca_self_der, &expired_der, &root_ca_der] {
+            roots.add(CertificateDer::from(d.clone())).unwrap();
+            hashes.insert(crate::crypto::sha256(d));
+        }
+        let verifier = build_server_cert_verifier(
+            roots,
+            Arc::new(hashes),
+            &[],
+            TlsPolicy::default().rustls_provider().unwrap(),
+        )
+        .unwrap();
+        let ts = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now as u64));
+
+        // 1. Explicitly pinned self-signed CA:TRUE cert with matching DNS SAN succeeds.
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(ca_self_der.clone()),
+                    &[],
+                    &ServerName::try_from("localhost").unwrap(),
+                    &[],
+                    ts,
+                )
+                .is_ok()
+        );
+        // 2. Hostname mismatch is rejected even for pinned self-signed cert.
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(ca_self_der.clone()),
+                    &[],
+                    &ServerName::try_from("wrong.test").unwrap(),
+                    &[],
+                    ts,
+                )
+                .is_err()
+        );
+        // 3. IP literal mismatch when cert has only DNS SANs is rejected.
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(ca_self_der),
+                    &[],
+                    &ServerName::try_from("127.0.0.1").unwrap(),
+                    &[],
+                    ts,
+                )
+                .is_err()
+        );
+        // 4. Untrusted self-signed CA:TRUE cert is rejected.
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(untrusted_der),
+                    &[],
+                    &ServerName::try_from("origin.test").unwrap(),
+                    &[],
+                    ts,
+                )
+                .is_err()
+        );
+        // 5. Expired pinned self-signed CA:TRUE cert is rejected.
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(expired_der),
+                    &[],
+                    &ServerName::try_from("origin.test").unwrap(),
+                    &[],
+                    ts,
+                )
+                .is_err()
+        );
+        // 6. Non-self-signed CA:TRUE leaf signed by a trusted CA is STILL rejected.
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &CertificateDer::from(ca_signed_ca_leaf_der),
+                    &[],
+                    &ServerName::try_from("sub-ca.test").unwrap(),
+                    &[],
+                    ts,
+                )
+                .is_err()
+        );
     }
 }

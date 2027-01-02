@@ -690,6 +690,7 @@ pub struct ParsedX509 {
     pub not_after_unix: i64,
     pub not_before_str: String,
     pub not_after_str: String,
+    pub issuer_der: Vec<u8>,
     pub subject_der: Vec<u8>,
     pub common_names: Vec<String>,
     pub dns_sans: Vec<String>,
@@ -733,7 +734,7 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509> {
     }
     let _serial = t.read_tlv(0x02).context("X.509 serialNumber")?;
     let _tbs_sig_alg = t.read_tlv(0x30).context("X.509 tbs signature")?;
-    let _issuer = t.read_tlv(0x30).context("X.509 issuer")?;
+    let issuer = t.read_tlv(0x30).context("X.509 issuer")?;
     let validity = t.read_tlv(0x30).context("X.509 validity")?;
     let subject = t.read_tlv(0x30).context("X.509 subject")?;
     let spki = t.read_tlv(0x30).context("X.509 subjectPublicKeyInfo")?;
@@ -777,6 +778,7 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509> {
         not_after_unix,
         not_before_str,
         not_after_str,
+        issuer_der: issuer.full.to_vec(),
         subject_der: subject.full.to_vec(),
         common_names,
         dns_sans,
@@ -785,6 +787,41 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509> {
         spki_der: spki.full.to_vec(),
         sha256: sha256(der),
     })
+}
+
+/// Checks whether a parsed X.509 certificate matches a `rustls::pki_types::ServerName`.
+/// Uses SAN entries exclusively when any DNS or IP SAN is present; falls back to CN only
+/// for DNS names on legacy certificates with no SANs.
+pub fn matches_server_name(
+    parsed: &ParsedX509,
+    server_name: &rustls_pki_types::ServerName<'_>,
+) -> bool {
+    match server_name {
+        rustls_pki_types::ServerName::IpAddress(ip) => {
+            let addr = IpAddr::from(*ip);
+            parsed.ip_sans.contains(&addr)
+        }
+        rustls_pki_types::ServerName::DnsName(dns) => {
+            let target = dns.as_ref().trim_end_matches('.').to_ascii_lowercase();
+            let dns_match = |pattern: &str| {
+                let pat = pattern.trim_end_matches('.').to_ascii_lowercase();
+                pat == target
+                    || (!target.starts_with("*.")
+                        && pat.strip_prefix("*.").is_some_and(|suffix| {
+                            target
+                                .strip_suffix(suffix)
+                                .and_then(|p| p.strip_suffix('.'))
+                                .is_some_and(|p| !p.is_empty() && !p.contains('.'))
+                        }))
+            };
+            if !parsed.dns_sans.is_empty() || !parsed.ip_sans.is_empty() {
+                parsed.dns_sans.iter().any(|san| dns_match(san))
+            } else {
+                parsed.common_names.iter().any(|cn| dns_match(cn))
+            }
+        }
+        _ => false,
+    }
 }
 
 fn parse_asn1_time(tlv: Tlv<'_>) -> Result<(i64, String)> {
