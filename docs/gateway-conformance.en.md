@@ -12,8 +12,8 @@ rgnix uses the Gateway API v1.6.1 Standard CRDs. This page covers supported feat
 | `TLSRoute` and `TCPRoute` | L4 TLS SNI passthrough (without TLS termination; exact and wildcard hostnames) and raw TCP proxying with weighted backends, cross-namespace `ReferenceGrant`, and graceful drain. |
 | Regex matching | Rust `regex` patterns of 1–512 bytes each, with limits on compiled size and cache size. |
 | `ReferenceGrant` | Authorizes cross-namespace Service, TLS Secret, and frontend mTLS CA ConfigMap/Secret references. Changes and revocations trigger reevaluation of existing routes. |
-| `BackendTLSPolicy` | Upstream hostname verification, same-namespace CA ConfigMap or Secret, system trust store, upstream PQC policy and separate connection pools per TLS policy. |
-| HTTP filters | Request and response header modification, declarative `CORS`, redirects, URL rewrites, and up to 4 `RequestMirror` filters per rule. Mirror bodies are limited to 64 KiB with a 500 ms send deadline. |
+| `BackendTLSPolicy` | Upstream hostname and `subjectAltNames` validation (Hostname wildcard and URI SAN such as SPIFFE), same-namespace CA ConfigMap or Secret, system trust store, upstream PQC policy and separate connection pools per TLS policy. |
+| HTTP filters | Request and response header modification, declarative `CORS`, redirects (`301`/`302`/`303`/`307`/`308`), URL rewrites, and up to 4 `RequestMirror` filters per rule. Mirror bodies are limited to 64 KiB with a 500 ms send deadline. |
 | Timeouts and retries | `HTTPRoute` supports overall `request` and `backendRequest` deadlines. Retries are off by default. Native `retry.codes`, `attempts` and `backoff` require a CRD with `rules[].retry`, which the v1.6.1 Standard CRDs omit. Request replayability, backend scope and deadlines constrain retries. |
 | `RoutePolicy` | This rgnix extension CRD (`rgnix.io/v1beta1`, also serving the deprecated `v1alpha1`) attaches a policy to one HTTPRoute or GRPCRoute in the same namespace. The oldest policy wins. Check `status.ancestors` for the result. |
 
@@ -26,12 +26,12 @@ Other unsupported features remain `ListenerSet`, `UDPRoute`, `ExtensionRef`, bac
 ## Behavioral checks and upstream conformance { #running-the-behavioral-gateway-harness }
 
 1. **Multi-node behavior checks.** The [v2.4.0 release workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.4.0+event%3Apush) runs `scripts/gateway_e2e.py` on a multi-node kind cluster, and the dedicated [Gateway API Conformance workflow](https://github.com/SamuelSupe/rgnix/actions/workflows/conformance.yml) deploys `rgnix operator` on `kind` to execute the upstream v1.6.1 suite and publish `gateway-conformance-report.yaml`. See [Production readiness](production-readiness.md) for images, namespaces and checks.
-2. **Gateway API v1.6.1 conformance suite (100% live CI pass).** The repository includes a [Go test suite](../tests/gateway-conformance/conformance_test.go) pinned to `sigs.k8s.io/gateway-api/conformance v1.6.1` and a [wrapper script](../scripts/gateway_conformance.py). They support the `GATEWAY-HTTP` and `GATEWAY-GRPC` profiles and generate a standard YAML `ConformanceReport`. In `v2.4.0` live CI verification on `kind` v1.34 + MetalLB + `rgnix operator` (Experimental CRD channel, [run #53254999904](https://github.com/SamuelSupe/rgnix/actions/runs/53254999904), `149.79s`), the full declared suite passed with **0 failures and 0 skipped**:
+2. **Gateway API v1.6.1 conformance suite (100% live CI pass).** The repository includes a [Go test suite](../tests/gateway-conformance/conformance_test.go) pinned to `sigs.k8s.io/gateway-api/conformance v1.6.1` and a [wrapper script](../scripts/gateway_conformance.py). They support the `GATEWAY-HTTP` and `GATEWAY-GRPC` profiles and generate a standard YAML `ConformanceReport`. In live CI verification on `kind` v1.34 + MetalLB + `rgnix operator` (Experimental CRD channel, [run #53272071363](https://github.com/SamuelSupe/rgnix/actions/runs/53272071363), `195.89s`), the full declared suite passed with **0 failures and 0 skipped**:
    - **`GATEWAY-HTTP` Core:** **37 / 37 passed** (`result: success`)
-   - **`GATEWAY-HTTP` Extended:** **31 / 31 passed** (`result: success`, covering all 25 declared extended features including `HTTPRouteCORS` GEP-1767, `HTTPRouteRetry`, `BackendTLSPolicy`, and `GatewayFrontendClientCertificateValidation`)
+   - **`GATEWAY-HTTP` Extended:** **36 / 36 passed** (`result: success`, covering all **30** declared extended features including `HTTPRouteCORS` GEP-1767, `HTTPRouteRetry`, `BackendTLSPolicy`, `BackendTLSPolicySANValidation`, `GatewayHTTPSListenerDetectMisdirectedRequests` HTTP 421, `HTTPRoute303/307/308RedirectStatusCode`, and `GatewayFrontendClientCertificateValidation`)
    - **`GATEWAY-GRPC` Core:** **15 / 15 passed** (`result: success`)
    - **`GATEWAY-GRPC` Extended:** **1 / 1 passed** (`result: success`)
-   - **Provisional / TCPRoute:** **9 / 9 passed** (`GatewayInfrastructure`, `HTTPRouteRequestPercentageMirror`, and all 7 `TCPRoute*` tests)
+   - **Provisional / TCPRoute:** **12 / 12 passed** (`GatewayInfrastructure`, `HTTPRoute303/307/308Redirect`, `HTTPRouteRequestPercentageMirror`, and all 7 `TCPRoute*` tests)
 
 ```sh
 # Validate profiles and features offline without a Kubernetes cluster
