@@ -2916,3 +2916,206 @@ fn gateway_audit_fixes_domain_ownership_mirror_quota_baseline_and_rls() {
         );
     }
 }
+
+#[test]
+fn gateway_conformance_v161_status_reasons_and_cert_selection() {
+    use openssl::base64::encode_block;
+
+    // 1. HTTPS listener accepts a valid TLS Secret whose SAN does not literally match hostname
+    // (e.g. conformance wildcard-all "*" cert) and reports NoValidCACertificate + InvalidCACertificateKind / RefNotPermitted.
+    let (cert_x509, key_pkey, _) =
+        crate::certificates::test_self_signed("other.org", &["other.org"], &[], 7);
+    let cert_pem = cert_x509.to_pem().unwrap();
+    let key_pem = key_pkey.private_key_to_pem_pkcs8().unwrap();
+    let tls_secret = obj(json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "gw-tls", "namespace": "edge"},
+        "type": "kubernetes.io/tls",
+        "data": {
+            "tls.crt": encode_block(&cert_pem),
+            "tls.key": encode_block(&key_pem),
+        }
+    }));
+    let mut r = Resources::new();
+    r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r.insert("Secret".into(), vec![tls_secret]);
+    r.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "generation": 1},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "tls": {
+                    "frontend": {
+                        "perPort": [
+                            {"port": 7443, "tls": {"validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "missing-ca"}]}}},
+                            {"port": 8443, "tls": {"validation": {"caCertificateRefs": [{"group": "", "kind": "Service", "name": "svc-not-ca"}]}}},
+                            {"port": 6443, "tls": {"validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "xns-ca", "namespace": "other"}]}}}
+                        ]
+                    }
+                },
+                "listeners": [
+                    {"name": "https-ok", "port": 443, "protocol": "HTTPS", "hostname": "secure.test.com", "tls": {"certificateRefs": [{"name": "gw-tls"}]}},
+                    {"name": "https-unresolved", "port": 7443, "protocol": "HTTPS", "hostname": "a.org", "tls": {"certificateRefs": [{"name": "gw-tls"}]}},
+                    {"name": "https-invalid-kind", "port": 8443, "protocol": "HTTPS", "hostname": "b.org", "tls": {"certificateRefs": [{"name": "gw-tls"}]}},
+                    {"name": "https-grant-missing", "port": 6443, "protocol": "HTTPS", "hostname": "c.org", "tls": {"certificateRefs": [{"name": "gw-tls"}]}}
+                ]
+            }
+        }))],
+    );
+    let mut snap = RuntimeSnapshot::empty(vec![
+        Listener::for_test("127.0.0.1:18443", true),
+        Listener::for_test("127.0.0.1:17443", true),
+        Listener::for_test("127.0.0.1:18444", true),
+        Listener::for_test("127.0.0.1:16443", true),
+    ]);
+    snap.gateway_ports
+        .insert((true, 443), "127.0.0.1:18443".parse().unwrap());
+    snap.gateway_ports
+        .insert((true, 7443), "127.0.0.1:17443".parse().unwrap());
+    snap.gateway_ports
+        .insert((true, 8443), "127.0.0.1:18444".parse().unwrap());
+    snap.gateway_ports
+        .insert((true, 6443), "127.0.0.1:16443".parse().unwrap());
+    let shared = Shared::for_test(snap);
+    let opts = test_opts(Default::default());
+    let (built, _) = build(&r, &opts, &shared, History::default());
+    let gw_st = &built
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status;
+    let ls = gw_st["listeners"].as_array().unwrap();
+    assert_eq!(
+        ls[0]["conditions"][0]["status"], "True",
+        "valid cert accepted: {}",
+        ls[0]
+    );
+    assert_eq!(ls[1]["conditions"][0]["reason"], "NoValidCACertificate");
+    assert_eq!(ls[1]["conditions"][1]["reason"], "InvalidCACertificateRef");
+    assert_eq!(ls[2]["conditions"][0]["reason"], "NoValidCACertificate");
+    assert_eq!(ls[2]["conditions"][1]["reason"], "InvalidCACertificateKind");
+    assert_eq!(ls[3]["conditions"][0]["reason"], "NoValidCACertificate");
+    assert_eq!(ls[3]["conditions"][1]["reason"], "RefNotPermitted");
+
+    // 2. HTTPRoute on TLS-only Gateway -> NotAllowedByListeners; TLSRoute/TCPRoute on HTTP-only Gateway -> NotAllowedByListeners,
+    // while non-matching sectionName -> NoMatchingParent.
+    let mut r_http = Resources::new();
+    r_http.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r_http.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "generation": 1},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "All"}}}]
+            }
+        }))],
+    );
+    r_http.insert(
+        "TLSRoute".into(),
+        vec![
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TLSRoute",
+                "metadata": {"name": "tls-on-http", "namespace": "edge"},
+                "spec": {"parentRefs": [{"name": "edge", "namespace": "edge"}], "rules": [{"backendRefs": [{"name": "svc", "port": 443}]}]}
+            })),
+            obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TLSRoute",
+                "metadata": {"name": "tls-bad-section", "namespace": "edge"},
+                "spec": {"parentRefs": [{"name": "edge", "namespace": "edge", "sectionName": "nope"}], "rules": [{"backendRefs": [{"name": "svc", "port": 443}]}]}
+            })),
+        ],
+    );
+    r_http.insert(
+        "TCPRoute".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": "TCPRoute",
+            "metadata": {"name": "tcp-on-http", "namespace": "edge"},
+            "spec": {"parentRefs": [{"name": "edge", "namespace": "edge"}], "rules": [{"backendRefs": [{"name": "svc", "port": 80}]}]}
+        }))],
+    );
+    let (b_http, _) = build(
+        &r_http,
+        &opts,
+        &shared_listener("127.0.0.1:18080", false),
+        History::default(),
+    );
+    let find_reason = |kind: &str, name: &str| {
+        b_http
+            .updates
+            .iter()
+            .find(|u| u.kind == kind && u.object.name_any() == name)
+            .unwrap()
+            .status["parents"][0]["conditions"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        find_reason("TLSRoute", "tls-on-http"),
+        "NotAllowedByListeners"
+    );
+    assert_eq!(
+        find_reason("TLSRoute", "tls-bad-section"),
+        "NoMatchingParent"
+    );
+    assert_eq!(
+        find_reason("TCPRoute", "tcp-on-http"),
+        "NotAllowedByListeners"
+    );
+
+    let mut r_tls = Resources::new();
+    r_tls.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r_tls.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "generation": 1},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "tls", "port": 443, "protocol": "TLS", "tls": {"mode": "Passthrough"}, "allowedRoutes": {"namespaces": {"from": "All"}, "kinds": [{"kind": "TLSRoute"}]}}]
+            }
+        }))],
+    );
+    r_tls.insert(
+        "HTTPRoute".into(),
+        vec![http_route(
+            "edge",
+            "http-on-tls",
+            "uid-hot",
+            None,
+            json!([{"backendRefs": [{"name": "svc", "port": 80}]}]),
+        )],
+    );
+    let mut tls_snap = RuntimeSnapshot::empty(vec![]);
+    tls_snap.l4_ports.insert(
+        (crate::proxy::l4::L4Mode::TlsPassthrough, 443),
+        "127.0.0.1:19443".parse().unwrap(),
+    );
+    let (b_tls, _) = build(
+        &r_tls,
+        &opts,
+        &Shared::for_test(tls_snap),
+        History::default(),
+    );
+    let http_on_tls = b_tls
+        .updates
+        .iter()
+        .find(|u| u.kind == "HTTPRoute" && u.object.name_any() == "http-on-tls")
+        .unwrap();
+    assert_eq!(
+        http_on_tls.status["parents"][0]["conditions"][0]["reason"],
+        "NotAllowedByListeners"
+    );
+}

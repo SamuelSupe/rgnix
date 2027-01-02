@@ -126,10 +126,17 @@ pub(super) fn prepare_gateway<'a>(i: In<'a>, s: &mut Snap, c: &mut Tc<'_>) -> Op
         let mut ms = rs.to_owned();
         let cerr = (ok && pr == "HTTPS").then(|| certificate((r, gw, l), s, addr.unwrap(), c));
         if let Some(Err(e)) = cerr {
-            (rok, ok, rs, ms) = (false, false, "Invalid", format!("{e:#}"));
-            let k = "RefNotPermitted InvalidFrontendValidation InvalidCACertificateRef";
+            (rok, ok, ms) = (false, false, format!("{e:#}"));
+            let k = "RefNotPermitted InvalidFrontendValidation InvalidCACertificateKind InvalidCACertificateRef";
             let hit = k.split(' ').find(|t| ms.contains(t));
             rr = hit.unwrap_or("InvalidCertificateRef");
+            let ca_fail = matches!(
+                rr,
+                "InvalidCACertificateRef"
+                    | "InvalidCACertificateKind"
+                    | "InvalidFrontendValidation"
+            ) || (rr == "RefNotPermitted" && ms.contains("frontend CA"));
+            rs = sel(ca_fail, "NoValidCACertificate", "Invalid");
         }
         (rok && bad_k).then(|| (rok, rr) = (false, "InvalidRouteKinds"));
         let mut cs = conditions_at(gw, ok, rs, &ms, rok, rr, ts);

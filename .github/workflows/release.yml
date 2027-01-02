@@ -266,7 +266,7 @@ jobs:
       - name: Upstream Gateway API v1.6.1 Conformance Suite
         if: inputs.run_conformance == true
         run: |
-          python3 scripts/gateway_conformance.py --context kind-rgnix --skip-install-crds --gateway-class rgnix --version "$(python3 scripts/release_version.py)" --report-output gateway-conformance-report.yaml
+          python3 scripts/gateway_conformance.py --context kind-rgnix --skip-install-crds --channel experimental --gateway-class rgnix --version "$(python3 scripts/release_version.py)" --report-output gateway-conformance-report.yaml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

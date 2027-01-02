@@ -145,6 +145,7 @@ fn prop_cors_credentials_wildcard_safety() {
                 expose_headers: vec!["X-Out".into()],
                 allow_credentials: true,
                 max_age: Some(60),
+                ..Default::default()
             };
             match *kind {
                 0 => p.allow_origins = vec!["*".into()],
@@ -271,6 +272,7 @@ fn prop_cors_compiled_equivalence_preflight_and_vary_dedup() {
                 expose_headers: vec!["X-Trace".into()],
                 allow_credentials: creds,
                 max_age: Some(120),
+                ..Default::default()
             };
             let compiled = p.compile().map_err(|e| format!("{e:#}"))?;
             let origin = ORIGINS.get(orig_idx).copied();
@@ -1292,6 +1294,7 @@ async fn prop_r2_cors_standalone_errors_gateway_vary_and_preflight_security() {
         expose_headers: vec!["X-Trace".into()],
         allow_credentials: true,
         max_age: Some(3600),
+        ..Default::default()
     };
     let mut def_pol = DefensePolicy {
         mode: DefenseMode::Enforce,
@@ -1990,6 +1993,7 @@ fn bench_v22_cors_hot_path() {
         ],
         allow_credentials: true,
         max_age: Some(3600),
+        ..Default::default()
     };
     let compiled = policy.compile().unwrap();
 
@@ -2285,6 +2289,7 @@ async fn test_e2e_regression_acme_sends_user_agent_and_cors_preflight_emits_expo
         expose_headers: vec!["x-header-3".into(), "x-header-4".into()],
         allow_credentials: true,
         max_age: Some(3600),
+        ..Default::default()
     };
     let compiled = policy.compile().unwrap();
     let mut req_h = HeaderMap::new();

@@ -336,6 +336,7 @@ define_metrics! {
             max_labels: usize = max_labels.clamp(128, 65536),
             pub healthy: AtomicBool = AtomicBool::new(true),
             pub ready: AtomicBool = AtomicBool::new(false),
+            pub(crate) controller_synced: AtomicBool = AtomicBool::new(false),
             pub(crate) listeners_ready: AtomicBool = AtomicBool::new(true),
             pub registry: Registry = r.clone(),
             plugin_log_bucket: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, f64)>> = std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -751,6 +752,13 @@ impl Telemetry {
             && self.draining.get() == 0
             && self.runtime_healthy()
     }
+    pub(crate) fn is_synced(&self) -> bool {
+        self.controller_synced.load(Ordering::Acquire)
+            && self.listeners_ready.load(Ordering::Acquire)
+            && self.draining.get() == 0
+            && self.healthy.load(Ordering::Acquire)
+            && self.runtime_healthy()
+    }
     pub fn render(&self, path: &str) -> (u16, Vec<u8>, &'static str) {
         match path {
             "/healthz" => {
@@ -765,6 +773,13 @@ impl Telemetry {
                     (200, b"ready\n".to_vec(), "text/plain")
                 } else {
                     (503, b"not ready\n".to_vec(), "text/plain")
+                }
+            }
+            "/readyz/synced" => {
+                if self.is_synced() {
+                    (200, b"synced\n".to_vec(), "text/plain")
+                } else {
+                    (503, b"not synced\n".to_vec(), "text/plain")
                 }
             }
             "/metrics" => {

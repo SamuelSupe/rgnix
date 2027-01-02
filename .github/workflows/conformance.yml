@@ -6,9 +6,9 @@ on:
         description: 'Gateway API v1.6.1 CRD channel (standard or experimental)'
         type: choice
         options:
-          - standard
           - experimental
-        default: standard
+          - standard
+        default: experimental
       profiles:
         description: 'Comma-separated conformance profiles'
         type: string
@@ -59,7 +59,7 @@ jobs:
           kind load docker-image rgnix:conformance-ci --name rgnix-conf
       - name: Install pinned Gateway API v1.6.1 CRDs & rgnix CRDs
         env:
-          CHANNEL: ${{ inputs.channel || 'standard' }}
+          CHANNEL: ${{ inputs.channel || 'experimental' }}
         run: |
           if [ "$CHANNEL" = "experimental" ]; then
             URL="https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/experimental-install.yaml"

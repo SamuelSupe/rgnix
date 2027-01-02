@@ -22,6 +22,7 @@ type Pair = (Hn, Hv);
 type Meta = (u8, u16, u64, u64);
 type Exact = Box<[(Box<str>, Hv)]>;
 type Wild = Box<[(bool, Box<str>, usize)]>;
+type ListOut = (Option<Hv>, u16, Vec<Box<str>>, bool);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CorsPolicy {
@@ -32,6 +33,8 @@ pub struct CorsPolicy {
     pub allow_credentials: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_age: Option<u32>,
+    #[serde(skip)]
+    pub reflect_credentialed_wildcards: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreflightResponse {
@@ -105,15 +108,18 @@ fns! {
         let pre = ["http://", "https://", "."][if w { 2 } else { usize::from(hs) }];
         Some((hs, if wild { w } else { v6 }, port.map_or_else(|| format!("{pre}{h}"), |n| format!("{pre}{h}:{n}")), h.len()))
     };
-    fn clist(xs: &[String], max: usize, fl: u8) -> Result<(Option<Hv>, u16, Vec<Box<str>>)> => {
-        let (c, s, m) = (fl & 1 != 0, fl & 2 != 0, fl & 4 != 0);
-        if m && xs.is_empty() { return Ok((Some(Hv::from_static(DEF_M)), 0x7f, Vec::new())); }
+    fn clist(xs: &[String], max: usize, fl: u8) -> Result<ListOut> => {
+        let (c, s, m, rw) = (fl & 1 != 0, fl & 2 != 0, fl & 4 != 0, fl & 8 != 0);
+        if m && xs.is_empty() { return Ok((Some(Hv::from_static(DEF_M)), 0x7f, Vec::new(), false)); }
         ensure!(!s || xs.len() <= max, "cors list too large");
-        let (mut star, mut bits, mut out, mut ex) = (false, 0u16, Vec::new(), Vec::new());
+        let (mut star, mut reflect, mut bits, mut out, mut ex) = (false, false, 0u16, Vec::new(), Vec::new());
         for t in xs.iter().map(|x| x.trim()) {
-            let ok = if t == "*" { !c } else { !t.is_empty() && t.len() <= 32767 && t.bytes().all(tchar) };
+            let ok = if t == "*" { !c || rw } else { !t.is_empty() && t.len() <= 32767 && t.bytes().all(tchar) };
             ensure!(!s || ok, "bad cors");
-            if t == "*" && ok { (star, bits) = (true, bits | (1 << 15)); }
+            if t == "*" && ok {
+                bits |= 1 << 15;
+                if c { reflect = true; } else { star = true; }
+            }
             else if ok && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
                 let v = if m { t.to_ascii_uppercase() } else { t.into() };
                 if m { match mbit(v.as_bytes()) { 0 => ex.push(v.clone().into()), b => bits |= b } }
@@ -121,8 +127,8 @@ fns! {
             }
         }
         let j = out.join(", ");
-        let hv = if star { Some(STAR.clone()) } else if j == DEF_M { Some(Hv::from_static(DEF_M)) } else if !j.is_empty() { Hv::from_str(&j).ok() } else { None };
-        Ok((hv, bits, ex))
+        let hv = if reflect { None } else if star { Some(STAR.clone()) } else if j == DEF_M { Some(Hv::from_static(DEF_M)) } else if !j.is_empty() { Hv::from_str(&j).ok() } else { None };
+        Ok((hv, bits, ex, reflect))
     };
 }
 impl CorsPolicy {
@@ -133,20 +139,28 @@ impl CorsPolicy {
         pub fn evaluate_preflight(&self, m: &Method, h: &Hm) -> Option<PreflightResponse> => { let mut o = Hm::with_capacity(6); self.build(false).ok()?.write_preflight(m, h, &mut o).then(|| PreflightResponse { status: 204, headers: to_vec(o) }) };
         pub fn response_headers(&self, o: Option<&str>) -> Vec<Pair> => { let mut m = Hm::with_capacity(4); if let Ok(c) = self.build(false) { c.apply_response_headers(o, &mut m); } to_vec(m) };
         fn build(&self, s: bool) -> Result<CompiledCors> => {
-            let (c, fl) = (self.allow_credentials, u8::from(self.allow_credentials) | (u8::from(s) << 1));
+            let c = self.allow_credentials;
+            let rw = c && self.reflect_credentialed_wildcards;
+            let fl = u8::from(c) | (u8::from(s) << 1);
+            let fl_mh = fl | (u8::from(rw) << 3);
             ensure!(!s || ((1..=64).contains(&self.allow_origins.len()) && self.max_age.is_none_or(|x| x <= 86_400)), "bad cors");
-            let (mut any, mut el, mut we, mut exact, mut wild) = (false, 0u64, 0u64, Vec::new(), Vec::new());
+            let (mut any, mut ro, mut el, mut we, mut exact, mut wild) = (false, false, 0u64, 0u64, Vec::new(), Vec::new());
             for t in self.allow_origins.iter().map(|x| x.trim()) {
                 match (t, parse_o(t, true)) {
-                    ("*", _) => { ensure!(!s || !c, "creds with `*`"); any = !c; }
+                    ("*", _) => { ensure!(!s || !c || rw, "creds with `*`"); any = !c; ro = rw; }
                     (_, Some((h, true, tail, hl))) => { we |= 1u64 << (tail.as_bytes()[tail.len() - 1] & 63); wild.push((h, tail.into(), hl)); }
                     (_, Some((_, false, canon, _))) => if let Ok(hv) = Hv::from_str(&canon) { el |= 1u64 << canon.len().min(63); exact.push((canon.into(), hv)); }
                     _ => ensure!(!s, "invalid cors origin"),
                 }
             }
-            let ((mv, mb, ex), ah, eh) = (clist(&self.allow_methods, 16, fl | 4)?, clist(&self.allow_headers, 64, fl)?.0, clist(&self.expose_headers, 64, fl)?.0);
+            let ((mv, mb, ex, rm), (ah, _, _, rh), (eh, _, _, _)) = (clist(&self.allow_methods, 16, fl_mh | 4)?, clist(&self.allow_headers, 64, fl_mh)?, clist(&self.expose_headers, 64, fl)?);
             let ma = self.max_age.and_then(|n| if n == 3600 { Some(Hv::from_static("3600")) } else { Hv::from_str(&n.to_string()).ok() });
-            let f = u8::from(any) | (u8::from(!(any && exact.is_empty() && wild.is_empty())) << 1) | (u8::from(c) << 2);
+            let f = u8::from(any)
+                | (u8::from(!(any && exact.is_empty() && wild.is_empty())) << 1)
+                | (u8::from(c) << 2)
+                | (u8::from(ro) << 3)
+                | (u8::from(rm) << 4)
+                | (u8::from(rh) << 5);
             Ok(CompiledCors((f, mb, el, we), exact.into(), wild.into(), ex.into(), [mv, ah, ma, eh]))
         };
         pub fn parse_directive(args: &[String]) -> Result<Option<Self>> => {
@@ -193,7 +207,10 @@ impl CompiledCors {
                 let n = rbs.len().wrapping_sub(t.len());
                 rh == *h && n > 0 && n < rbs.len() && rbs[n] == b'.' && eq(&rbs[n..], t.as_bytes()) && n + 1 + *sl <= 253 && is_dns_host(&rest[..n])
             }) { return Some((origin, None)); }
-            (self.0.0 & 1 != 0 && (owned.is_some() || parse_o(origin, false).is_some())).then_some(("*", Some(&STAR)))
+            if (self.0.0 & 1 != 0) && (owned.is_some() || parse_o(origin, false).is_some()) {
+                return Some(("*", Some(&STAR)));
+            }
+            ((self.0.0 & 8 != 0) && (owned.is_some() || parse_o(origin, false).is_some())).then_some((origin, None))
         };
         #[inline] pub fn write_preflight(&self, method: &Method, req: &Hm, out: &mut Hm) -> bool => {
             let Some((ohv, origin, rb)) = (*method == Method::OPTIONS && req.len() >= 2)
@@ -202,19 +219,32 @@ impl CompiledCors {
             else { return false; };
             let empty = out.is_empty();
             out.append(VARY, PV);
+            let (reflect_m, reflect_h) = ((self.0.0 & 16) != 0, (self.0.0 & 32) != 0);
             let hit_m = (self.0.1 & mbit(rb)) != 0 || ((self.0.1 & (1 << 15)) != 0 && rb.iter().all(|&c| tchar(c)))
                 || self.3.iter().any(|x| x.as_bytes().eq_ignore_ascii_case(rb));
-            let (mut segs, mut bytes, mut ok) = (0, 0, !rb.is_empty() && self.4[0].is_some() && hit_m && rb.is_ascii());
+            let (mut segs, mut bytes, mut ok) = (0, 0, !rb.is_empty() && (self.4[0].is_some() || reflect_m) && hit_m && rb.is_ascii());
+            let mut rh_buf = Vec::new();
             if ok && req.len() > 2 {
                 for v in req.get_all(RH) {
                     bytes += v.as_bytes().len();
-                    let mut chk = |p: &[u8]| { segs += 1; let h = p.trim_ascii(); segs <= 64 && (h.is_empty() || h.iter().all(|&c| tchar(c))) };
+                    let mut chk = |p: &[u8]| {
+                        segs += 1;
+                        let h = p.trim_ascii();
+                        let valid = segs <= 64 && (h.is_empty() || h.iter().all(|&c| tchar(c)));
+                        if valid && reflect_h && !h.is_empty() {
+                            if !rh_buf.is_empty() { rh_buf.extend_from_slice(b", "); }
+                            rh_buf.extend_from_slice(h);
+                        }
+                        valid
+                    };
                     ok &= bytes <= 4096 && v.as_bytes().split(|&c| c == b',').all(&mut chk);
                 }
             }
             if ok && let Some((_, hv)) = self.match_inner(origin) {
                 let ac = (self.0.0 & 4 != 0).then_some(Hv::from_static("true"));
-                emit! { out, empty; AO => Some(hv.unwrap_or(ohv).clone()), AM => self.4[0].clone(), AC => ac, AH => self.4[1].clone(), MA => self.4[2].clone(), AE => self.4[3].clone() }
+                let am = if reflect_m { Hv::from_bytes(rb).ok() } else { self.4[0].clone() };
+                let ah = if reflect_h { (!rh_buf.is_empty()).then(|| Hv::from_bytes(&rh_buf).ok()).flatten() } else { self.4[1].clone() };
+                emit! { out, empty; AO => Some(hv.unwrap_or(ohv).clone()), AM => am, AC => ac, AH => ah, MA => self.4[2].clone(), AE => self.4[3].clone() }
             }
             true
         };
@@ -252,6 +282,7 @@ mod tests {
             expose_headers: vec!["X-Request-Id".into()],
             allow_credentials: true,
             max_age: Some(600),
+            ..Default::default()
         };
         good.validate().unwrap();
         assert_eq!(
@@ -324,5 +355,59 @@ mod tests {
                 .any(|(k, v)| k == ACCESS_CONTROL_EXPOSE_HEADERS && v == "X-Trace-Id")
         );
         assert!(actual.iter().any(|(k, v)| k == VARY && v == "Origin"));
+    }
+
+    #[test]
+    fn gateway_gep1767_credentialed_wildcards_reflect_without_star() {
+        let policy = CorsPolicy {
+            allow_origins: vec!["*".into()],
+            allow_methods: vec!["*".into()],
+            allow_headers: vec!["*".into()],
+            expose_headers: vec![],
+            allow_credentials: true,
+            max_age: None,
+            reflect_credentialed_wildcards: true,
+        };
+        policy.validate().unwrap();
+        let compiled = policy.compile().unwrap();
+        let mut req = HeaderMap::new();
+        req.insert(ORIGIN, HeaderValue::from_static("https://other.foo.com"));
+        req.insert(
+            ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("PUT"),
+        );
+        req.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static("x-header-1, x-header-2"),
+        );
+        let mut out = HeaderMap::new();
+        assert!(compiled.write_preflight(&Method::OPTIONS, &req, &mut out));
+        assert_eq!(
+            out.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://other.foo.com"
+        );
+        assert_eq!(out.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(), "PUT");
+        assert_eq!(
+            out.get(ACCESS_CONTROL_ALLOW_HEADERS).unwrap(),
+            "x-header-1, x-header-2"
+        );
+        assert_eq!(out.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(), "true");
+
+        let mut actual = HeaderMap::new();
+        compiled.apply_response_headers(Some("https://other.foo.com"), &mut actual);
+        assert_eq!(
+            actual.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://other.foo.com"
+        );
+        assert_eq!(
+            actual.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(),
+            "true"
+        );
+        assert_eq!(actual.get(VARY).unwrap(), "Origin");
+
+        // exposeHeaders: ["*"] + allowCredentials: true remains rejected even in GEP-1767 mode.
+        let mut bad_expose = policy;
+        bad_expose.expose_headers = vec!["*".into()];
+        assert!(bad_expose.validate().is_err());
     }
 }

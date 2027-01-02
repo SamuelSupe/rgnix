@@ -155,7 +155,10 @@ pub struct Admin {
     pub extension: Option<Arc<dyn AdminExtension>>,
 }
 fn is_builtin_public_path(path: &str) -> bool {
-    matches!(path, "/healthz" | "/readyz" | "/metrics" | "/ui" | "/ui/")
+    matches!(
+        path,
+        "/healthz" | "/readyz" | "/readyz/synced" | "/metrics" | "/ui" | "/ui/"
+    )
 }
 
 fn is_builtin_admin_path(path: &str) -> bool {

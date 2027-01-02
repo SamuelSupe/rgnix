@@ -382,6 +382,83 @@ fn dec(mut n: u16, b: &mut [u8; 5]) -> &str {
     std::str::from_utf8(&b[i..]).unwrap()
 }
 
+fn has_any_supported_listener(gw: &Dyn) -> bool {
+    gw.data["spec"]["listeners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|l| {
+            let p = u16::try_from(l["port"].as_u64().unwrap_or(0)).unwrap_or(0);
+            let pr = text(l, "protocol", "");
+            let pass = pr == "TLS" && text(&l["tls"], "mode", "Terminate") == "Passthrough";
+            p > 0 && (matches!(pr, "HTTP" | "HTTPS" | "TCP") || pass)
+        })
+}
+
+fn gateway_rejection_status_patch(
+    gw: &Dyn,
+    acc_reason: &str,
+    acc_msg: &str,
+    prog_reason: &str,
+    prog_msg: &str,
+    listeners: Option<Vec<Value>>,
+) -> Value {
+    let cs = gw.data["status"]["conditions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let make_cond = |ty: &str, reason: &str, msg: &str| {
+        let mut c = condition(gw, ty, false, reason, msg);
+        if let Some(prev) = cs
+            .iter()
+            .find(|p| p["type"] == ty && p["status"] == "False")
+            && let Some(t) = prev["lastTransitionTime"].as_str()
+        {
+            c["lastTransitionTime"] = t.into();
+        }
+        c
+    };
+    let conds = vec![
+        make_cond("Accepted", acc_reason, acc_msg),
+        make_cond("Programmed", prog_reason, prog_msg),
+    ];
+    let mut status = Map::from_iter([("conditions".into(), Value::Array(conds))]);
+    if let Some(ls) = listeners {
+        status.insert("listeners".into(), Value::Array(ls));
+    }
+    j!({"status": (Value::Object(status))})
+}
+
+fn unsupported_listeners_status(gw: &Dyn) -> Vec<Value> {
+    let ls = gw.data["spec"]["listeners"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    ls.iter()
+        .map(|l| {
+            let name = text(l, "name", "");
+            let pr = text(l, "protocol", "");
+            let bad_p = !matches!(pr, "HTTP" | "HTTPS" | "TLS" | "TCP");
+            let reason = sel(bad_p, "UnsupportedProtocol", "UnsupportedValue");
+            let conds = vec![
+                condition(gw, "Accepted", false, reason, reason),
+                condition(
+                    gw,
+                    "ResolvedRefs",
+                    true,
+                    "ResolvedRefs",
+                    "References resolved",
+                ),
+                condition(gw, "Programmed", false, "Invalid", reason),
+            ];
+            j!({
+                "name": name,
+                "supportedKinds": [],
+                "attachedRoutes": 0,
+                "conditions": (Value::Array(conds))
+            })
+        })
+        .collect()
+}
+
 pub fn compute_listener_bindings(gw: &Dyn) -> GatewayPortPlan {
     compute_listener_bindings_with_admin(gw, 9090)
 }
@@ -511,7 +588,7 @@ fn static_subs() -> &'static [Value; 5] {
             j!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": true}),
             j!({"runAsNonRoot": true, "seccompProfile": {"type": "RuntimeDefault"}}),
             prb("/healthz", 5, 10),
-            prb("/readyz", 2, 5),
+            prb("/readyz/synced", 2, 5),
         ]
     })
 }
@@ -731,7 +808,10 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
         let c = (ap != 9090).then(|| j!({"httpGet": {"path": p, "port": ap}, "initialDelaySeconds": i, "periodSeconds": d}));
         c.unwrap_or_else(|| d90.clone())
     };
-    let (mut lp, mut rp) = (prb("/healthz", 5, 10, l90), prb("/readyz", 2, 5, r90));
+    let (mut lp, mut rp) = (
+        prb("/healthz", 5, 10, l90),
+        prb("/readyz/synced", 2, 5, r90),
+    );
     let mut sp_probe: Option<Value> = None;
     if let Some(probes) = cfg
         .and_then(|c| c.probes.as_ref())
@@ -1637,6 +1717,7 @@ trait OperatorBackend: Send + Sync + 'static {
         opts: &Opts,
         cfg: Option<&ProxyConfigSpec>,
     ) -> Result<()>;
+    async fn reject_gateway(&self, gw: &Dyn, opts: &Opts, patch: &Value) -> Result<()>;
 }
 
 struct KubeOperatorBackend {
@@ -1721,6 +1802,51 @@ impl OperatorBackend for KubeOperatorBackend {
         }
         res
     }
+
+    async fn reject_gateway(&self, gw: &Dyn, opts: &Opts, patch: &Value) -> Result<()> {
+        let (ns, name) = (nsf(gw), gw.name_any());
+        let fm = opts.effective_field_manager();
+        let res = managed_resource_name(&name);
+        cleanup_managed_gateway_children(&self.client, ns, &res, fm).await?;
+        let g = super::controller::resource("Gateway");
+        let gwa = Api::<Dyn>::namespaced_with(self.client.clone(), ns, &g);
+        gwa.patch_status(&name, &self.spp, &Patch::Merge(patch))
+            .await?;
+        Ok(())
+    }
+}
+
+async fn delete_if_managed<K>(c: &Client, ns: &str, res: &str, fm: &str) -> Result<()>
+where
+    K: kube::Resource<Scope = kube::core::NamespaceResourceScope>
+        + Clone
+        + serde::de::DeserializeOwned
+        + std::fmt::Debug,
+    K::DynamicType: Default,
+{
+    let api = Api::<K>::namespaced(c.clone(), ns);
+    if let Ok(Some(existing)) = api.get_opt(res).await
+        && existing
+            .labels()
+            .get("app.kubernetes.io/managed-by")
+            .map(String::as_str)
+            == Some(fm)
+    {
+        match api.delete(res, &DeleteParams::default()).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(err)) if err.code == 404 => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn cleanup_managed_gateway_children(c: &Client, ns: &str, res: &str, fm: &str) -> Result<()> {
+    delete_if_managed::<HorizontalPodAutoscaler>(c, ns, res, fm).await?;
+    delete_if_managed::<PodDisruptionBudget>(c, ns, res, fm).await?;
+    delete_if_managed::<Service>(c, ns, res, fm).await?;
+    delete_if_managed::<Deployment>(c, ns, res, fm).await?;
+    Ok(())
 }
 
 async fn reconcile_one(
@@ -2153,8 +2279,32 @@ async fn run_coordinator(
                             );
                         }
                         let res = match resolved_cfg {
-                            Ok(eff) => backend.reconcile_gateway(&gw, &opts, eff.as_ref()).await,
-                            Err(e) => Err(e),
+                            Ok(eff) if has_any_supported_listener(&gw) => {
+                                backend.reconcile_gateway(&gw, &opts, eff.as_ref()).await
+                            }
+                            Ok(_) => {
+                                let patch = gateway_rejection_status_patch(
+                                    &gw,
+                                    "ListenersNotValid",
+                                    "Invalid listener",
+                                    "Invalid",
+                                    "No valid listener",
+                                    Some(unsupported_listeners_status(&gw)),
+                                );
+                                backend.reject_gateway(&gw, &opts, &patch).await
+                            }
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                let patch = gateway_rejection_status_patch(
+                                    &gw,
+                                    "InvalidParameters",
+                                    &msg,
+                                    "InvalidParameters",
+                                    &msg,
+                                    None,
+                                );
+                                backend.reject_gateway(&gw, &opts, &patch).await
+                            }
                         };
                         (key, gk, res)
                     });
@@ -3101,6 +3251,9 @@ mod tests {
             ));
             Ok(())
         }
+        async fn reject_gateway(&self, _gw: &Dyn, _opts: &Opts, _patch: &Value) -> Result<()> {
+            Ok(())
+        }
     }
 
     fn channel_gc_stream(
@@ -4042,5 +4195,46 @@ mod tests {
         cfg2.replicas = Some(2);
         let bundle2 = desired_bundle(&gw, &opts, Some(&cfg2));
         assert!(bundle2.pdb.is_some());
+    }
+
+    #[test]
+    fn operator_rejects_unsupported_listeners_and_uses_synced_readiness_probe() {
+        let bad_gw: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "only-invalid", "namespace": "edge", "generation": 3},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{"name": "invalid", "port": 1111, "protocol": "INVALID"}]
+            }
+        }))
+        .unwrap();
+        assert!(!has_any_supported_listener(&bad_gw));
+        let ls = unsupported_listeners_status(&bad_gw);
+        assert_eq!(ls.len(), 1);
+        assert_eq!(ls[0]["conditions"][0]["reason"], "UnsupportedProtocol");
+        assert_eq!(ls[0]["conditions"][0]["observedGeneration"], 3);
+        let patch = gateway_rejection_status_patch(
+            &bad_gw,
+            "ListenersNotValid",
+            "Invalid listener",
+            "Invalid",
+            "No valid listener",
+            Some(ls),
+        );
+        assert_eq!(
+            patch["status"]["conditions"][0]["reason"],
+            "ListenersNotValid"
+        );
+        assert_eq!(patch["status"]["conditions"][0]["observedGeneration"], 3);
+
+        let good_gw = sample_gw("edge", "ok", 1);
+        assert!(has_any_supported_listener(&good_gw));
+        let bundle = desired_bundle(&good_gw, &OperatorOptions::default(), None);
+        assert_eq!(
+            bundle.deployment["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["httpGet"]
+                ["path"],
+            "/readyz/synced"
+        );
     }
 }

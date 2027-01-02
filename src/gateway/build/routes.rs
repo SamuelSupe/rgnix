@@ -980,6 +980,24 @@ pub(super) fn process_routes(
                         }
                     }
                 }
+                if !acc && rs == "NoMatchingParent" {
+                    let matched_other = ctx.listeners.iter().any(|l| {
+                        let sn = parent
+                            .section_name
+                            .as_deref()
+                            .is_none_or(|s| s == text(l, "name", ""));
+                        let pt = parent
+                            .port
+                            .is_none_or(|p| Some(u64::from(p)) == l["port"].as_u64());
+                        sn && pt
+                    });
+                    if matched_other {
+                        (rs, ms) = (
+                            "NotAllowedByListeners",
+                            "Listener does not allow this route".into(),
+                        );
+                    }
+                }
             } else if let Err(e) = &prepared {
                 (rs, ms) = ("UnsupportedValue", format!("{e:#}"));
             }

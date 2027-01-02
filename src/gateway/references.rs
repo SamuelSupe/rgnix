@@ -7,6 +7,7 @@ use openssl::x509::X509;
 use serde_json::{Value as Val, json};
 use std::{collections::*, hash::*, net::SocketAddr as Sa, sync::Arc};
 const CA: &str = "InvalidCACertificateRef";
+const CAK: &str = "InvalidCACertificateKind";
 const FV: &str = "InvalidFrontendValidation";
 type Obj = Arc<Dyn>;
 type GwL<'a> = (&'a Res, &'a Dyn, &'a Val);
@@ -197,6 +198,7 @@ pub(super) fn certificate((r, g, l): GwL<'_>, s: &mut Snap, a: Sa, c: &mut Tc<'_
         let crs = t["certificateRefs"].as_array().context("certRefs")?;
         ensure!((1..=8).contains(&crs.len()), "1..=8 certRefs required");
         let mut chosen: Option<Arc<Certificate>> = None;
+        let mut fallback: Option<Arc<Certificate>> = None;
         let mut last_err: Option<anyhow::Error> = None;
         for cr in crs {
             let sk =
@@ -227,8 +229,11 @@ pub(super) fn certificate((r, g, l): GwL<'_>, s: &mut Snap, a: Sa, c: &mut Tc<'_
             if !host.is_empty() && vh.as_deref() != Some(host) {
                 match cert.validate_name(host) {
                     Ok(()) => vh = Some(host.into()),
-                    Err(e) => {
-                        last_err = Some(e);
+                    Err(_) => {
+                        c.1.insert(key, (sec.clone(), cert.clone(), vh));
+                        if fallback.is_none() {
+                            fallback = Some(cert);
+                        }
                         continue;
                     }
                 }
@@ -238,7 +243,7 @@ pub(super) fn certificate((r, g, l): GwL<'_>, s: &mut Snap, a: Sa, c: &mut Tc<'_
                 chosen = Some(cert);
             }
         }
-        let cert = match chosen {
+        let cert = match chosen.or(fallback) {
             Some(cert) => cert,
             None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no valid certificate"))),
         };
@@ -269,9 +274,9 @@ fn resolve_frontend_mtls(r: &Res, g: &Dyn, gn: &str, l: &Val, c: &mut Tc<'_>) ->
     let fv = sel(!lfv.is_null(), lfv, fv);
     let (mut objs, mut h) = (vec![], c.2.hasher().build_hasher());
     let mut push = |k: &str, ns: &str, n: &str| -> Result<()> {
-        ensure!(matches!(k, "ConfigMap" | "Secret"), "{CA}");
+        ensure!(matches!(k, "ConfigMap" | "Secret"), "{CAK}");
         let perm = permitted(r, gn, "Gateway", ns, k, n);
-        ensure!(perm, "RefNotPermitted");
+        ensure!(perm, "RefNotPermitted: frontend CA");
         let o = find(r, k, ns, n).context(CA)?;
         h.write_usize(Arc::as_ptr(o) as usize);
         objs.push((k == "ConfigMap", o.clone()));
@@ -283,8 +288,14 @@ fn resolve_frontend_mtls(r: &Res, g: &Dyn, gn: &str, l: &Val, c: &mut Tc<'_>) ->
         for rf in a.filter(|a| !a.is_empty() && a.len() <= 8).context(CA)? {
             let s = |k, d| opt_str(rf, k, d);
             let (k, n, ns) = (s("kind", "ConfigMap")?, s("name", "")?, s("namespace", gn)?);
-            let ok = keys_only(rf, "group kind name namespace") && s("group", "")?.is_empty();
-            ensure!(ok && !n.is_empty(), "{CA}");
+            ensure!(
+                s("group", "")?.is_empty() && matches!(k, "ConfigMap" | "Secret"),
+                "{CAK}"
+            );
+            ensure!(
+                keys_only(rf, "group kind name namespace") && !n.is_empty(),
+                "{CA}"
+            );
             push(k, ns, n)?;
         }
         (true, opt_str(fv, "mode", "AllowValidOnly").ok())

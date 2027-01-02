@@ -520,7 +520,8 @@ pub fn filters(rule: &Rule, port: u16, prefix: bool) -> Result<Policy> {
                 policy.mirrors.push(mp);
             }
             "CORS" => {
-                let cors = filter.cors.clone().context("missing cors")?;
+                let mut cors = filter.cors.clone().context("missing cors")?;
+                cors.reflect_credentialed_wildcards = true;
                 cors.validate()?;
                 policy.cors = Some(cors);
             }

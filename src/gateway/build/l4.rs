@@ -316,6 +316,21 @@ pub(super) fn process_l4_routes(c: &L4Ctx<'_>, prev: &RtE, st: &mut L4Steady, o:
                     });
                     (!lst.0 && r_st.0).then(|| r_st = lst);
                 }
+                if !acc && rs == "NoMatchingParent" {
+                    let matched_other = c.pg.2.iter().any(|l| {
+                        let sn = p
+                            .section_name
+                            .as_deref()
+                            .is_none_or(|s| s == text(l, "name", ""));
+                        let pt = p
+                            .port
+                            .is_none_or(|x| Some(u64::from(x)) == l["port"].as_u64());
+                        sn && pt
+                    });
+                    if matched_other {
+                        (rs, ms) = ("NotAllowedByListeners", "Disallowed".into());
+                    }
+                }
             }
             let cs = conditions_at(obj, acc, rs, &ms, r_st.0, r_st.1, c.ts);
             sts.push(json!({"parentRef": p, "controllerName": c.opt.effective_controller_name(), "conditions": cs}));

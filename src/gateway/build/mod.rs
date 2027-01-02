@@ -210,6 +210,9 @@ impl History {
             .map(|(uid, script)| (uid.clone(), script.accepted.clone()))
             .collect()
     }
+    pub(super) fn is_synced(&self) -> bool {
+        self.pending_restores.is_empty()
+    }
 }
 
 pub(crate) struct Built {
@@ -519,7 +522,10 @@ pub(crate) fn build(
         prev_routes: &prev_routes,
     };
     let mut route_out = process_routes(&route_ctx, &mut history, &mut snapshot, &mut updates);
-    let next_l4_routes = if !prepared_gw.3.2.is_empty() {
+    let has_l4 = !prepared_gw.3.2.is_empty()
+        || !objects(resources, "TLSRoute").is_empty()
+        || !objects(resources, "TCPRoute").is_empty();
+    let next_l4_routes = if has_l4 {
         if l4::try_reuse_steady(
             &l4_steady,
             (

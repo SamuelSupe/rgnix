@@ -534,7 +534,7 @@ impl<'a> Migrator<'a> {
                     ao.extend(ao.is_empty().then(|| "*".into()));
                     let star = ao.iter().any(|o| o == "*");
                     if ac && star { (ac, ao) = (false, vec!["*".into()]); self.n("review", id, "Disabled allowCredentials with *"); }
-                    let cp = CorsPolicy { allow_origins: ao, allow_methods: gc(11), allow_headers: gc(12), expose_headers: gc(13), allow_credentials: ac, max_age };
+                    let cp = CorsPolicy { allow_origins: ao, allow_methods: gc(11), allow_headers: gc(12), expose_headers: gc(13), allow_credentials: ac, max_age, ..Default::default() };
                     cp.validate().context("invalid CORS")?;
                     let cp = Arc::new(cp);
                     if !(ac_raw && star) { self.cors_ok.insert(ck_key, cp.clone()); }

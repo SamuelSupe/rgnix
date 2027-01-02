@@ -981,10 +981,9 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
             options: options.clone(),
             history: history.clone(),
         });
-        let target_gw_gen = resources
-            .find("Gateway", &options.namespace, &options.name)
-            .and_then(|g| g.metadata.generation)
-            .unwrap_or(0);
+        let target_gw = resources.find("Gateway", &options.namespace, &options.name);
+        let gw_found = target_gw.is_some();
+        let target_gw_gen = target_gw.and_then(|g| g.metadata.generation).unwrap_or(0);
         shared
             .telemetry
             .controller
@@ -1049,6 +1048,10 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                     .telemetry
                     .controller
                     .record_gateway_generations(target_gw_gen, target_gw_gen);
+                shared
+                    .telemetry
+                    .controller_synced
+                    .store(gw_found && next_history.is_synced(), Ordering::Release);
                 observe_update("published");
             }
             Ok(false) => {
@@ -1056,6 +1059,10 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
                     .telemetry
                     .controller
                     .record_gateway_generations(target_gw_gen, target_gw_gen);
+                shared
+                    .telemetry
+                    .controller_synced
+                    .store(gw_found && next_history.is_synced(), Ordering::Release);
             }
             Err(error) => {
                 shared.reject_controller_publication("Gateway", &error);
@@ -1095,6 +1102,10 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         let _ = reports.send(updates);
     }
     shared.telemetry.ready.store(false, Ordering::Release);
+    shared
+        .telemetry
+        .controller_synced
+        .store(false, Ordering::Release);
     Ok(())
 }
 
