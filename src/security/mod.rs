@@ -50,15 +50,16 @@ pub struct External {
 fn auth_tls_client(
     resolve: Option<(&str, std::net::SocketAddr)>,
     ca_pem: Option<&str>,
-) -> std::result::Result<reqwest::Client, u16> {
+) -> std::result::Result<crate::http_client::Client, u16> {
     use sha2::Digest;
     type CacheKey = (
         Option<String>,
         Option<std::net::SocketAddr>,
         Option<[u8; 32]>,
     );
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<CacheKey, reqwest::Client>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<CacheKey, crate::http_client::Client>>,
+    > = OnceLock::new();
     let ca_digest = ca_pem.map(|p| -> [u8; 32] { sha2::Sha256::digest(p.as_bytes()).into() });
     let key: CacheKey = (
         resolve.map(|(h, _)| h.to_owned()),
@@ -82,8 +83,8 @@ fn auth_tls_client(
     let tls_cfg = crate::tls_policy::TlsPolicy::default()
         .rustls_client_config(ca_pem, None)
         .map_err(|_| 503u16)?;
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    let mut builder = crate::http_client::Client::builder()
+        .redirect(crate::http_client::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(connect_secs))
         .timeout(Duration::from_secs(request_secs))
         .pool_max_idle_per_host(idle_per_host)
@@ -226,7 +227,7 @@ impl External {
     }
     pub async fn authorize(
         &self,
-        client: &reqwest::Client,
+        client: &crate::http_client::Client,
         request: &crate::script::RequestData,
         uri: &str,
         trace: Option<&crate::otlp::trace::Trace>,
@@ -258,35 +259,36 @@ impl External {
                 None
             }
             .map(str::to_owned);
-            let active_client: std::borrow::Cow<'_, reqwest::Client> = if let Some(lease) = &lease {
-                if let Some(dns_host) = resolved_dns.as_deref() {
-                    url.set_host(Some(dns_host)).map_err(|_| 503u16)?;
-                    url.set_port(Some(lease.address.port()))
-                        .map_err(|_| 503u16)?;
-                    std::borrow::Cow::Owned(auth_tls_client(
-                        Some((dns_host, lease.address)),
-                        self.ca_pem.as_deref(),
-                    )?)
-                } else {
-                    url.set_ip_host(lease.address.ip()).map_err(|_| 503u16)?;
-                    url.set_port(Some(lease.address.port()))
-                        .map_err(|_| 503u16)?;
-                    if is_https && self.ca_pem.is_some() {
-                        std::borrow::Cow::Owned(auth_tls_client(None, self.ca_pem.as_deref())?)
+            let active_client: std::borrow::Cow<'_, crate::http_client::Client> =
+                if let Some(lease) = &lease {
+                    if let Some(dns_host) = resolved_dns.as_deref() {
+                        url.set_host(Some(dns_host)).map_err(|_| 503u16)?;
+                        url.set_port(Some(lease.address.port()))
+                            .map_err(|_| 503u16)?;
+                        std::borrow::Cow::Owned(auth_tls_client(
+                            Some((dns_host, lease.address)),
+                            self.ca_pem.as_deref(),
+                        )?)
                     } else {
-                        std::borrow::Cow::Borrowed(client)
+                        url.set_ip_host(lease.address.ip()).map_err(|_| 503u16)?;
+                        url.set_port(Some(lease.address.port()))
+                            .map_err(|_| 503u16)?;
+                        if is_https && self.ca_pem.is_some() {
+                            std::borrow::Cow::Owned(auth_tls_client(None, self.ca_pem.as_deref())?)
+                        } else {
+                            std::borrow::Cow::Borrowed(client)
+                        }
                     }
-                }
-            } else if is_https && self.ca_pem.is_some() {
-                std::borrow::Cow::Owned(auth_tls_client(None, self.ca_pem.as_deref())?)
-            } else {
-                std::borrow::Cow::Borrowed(client)
-            };
+                } else if is_https && self.ca_pem.is_some() {
+                    std::borrow::Cow::Owned(auth_tls_client(None, self.ca_pem.as_deref())?)
+                } else {
+                    std::borrow::Cow::Borrowed(client)
+                };
             let method_str = self.method.as_deref().unwrap_or("GET");
             let req_method = match method_str.to_ascii_uppercase().as_str() {
-                "POST" => reqwest::Method::POST,
-                "HEAD" => reqwest::Method::HEAD,
-                _ => reqwest::Method::GET,
+                "POST" => crate::http_client::Method::POST,
+                "HEAD" => crate::http_client::Method::HEAD,
+                _ => crate::http_client::Method::GET,
             };
             let mut span = trace.map(|t| {
                 t.client(

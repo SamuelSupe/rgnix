@@ -224,7 +224,7 @@ pub struct Jwt {
     id: u64,
     pub spec: Spec,
     ca_pem: Option<String>,
-    ca_client: OnceLock<std::result::Result<reqwest::Client, String>>,
+    ca_client: OnceLock<std::result::Result<crate::http_client::Client, String>>,
     digest: String,
     limits: JwtLimits,
     max_token_bytes: usize,
@@ -269,11 +269,11 @@ impl Jwt {
             let ca_clone = ca_pem.clone();
             let fetch = move || -> Result<Vec<u8>> {
                 crate::tls_policy::init_crypto_provider();
-                let mut builder = reqwest::blocking::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
+                let mut builder = crate::http_client::blocking::Client::builder()
+                    .redirect(crate::http_client::redirect::Policy::none())
                     .timeout(jwks_fetch_timeout());
                 if let Some(pem) = &ca_clone {
-                    for cert in reqwest::Certificate::from_pem_bundle(pem.as_bytes())? {
+                    for cert in crate::http_client::Certificate::from_pem_bundle(pem.as_bytes())? {
                         builder = builder.add_root_certificate(cert);
                     }
                 }
@@ -283,7 +283,7 @@ impl Jwt {
                 std::io::Read::take(&mut response, 1024 * 1024 + 1).read_to_end(&mut bytes)?;
                 Ok(bytes)
             };
-            // Dropping reqwest::blocking::Client inside a Tokio runtime context
+            // Dropping crate::http_client::blocking::Client inside a Tokio runtime context
             // (including spawn_blocking during SIGHUP reload) panics; isolate it
             // on a dedicated OS thread when a Tokio runtime is entered.
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -553,11 +553,12 @@ impl Jwt {
                 self.ca_client
                     .get_or_init(|| {
                         crate::tls_policy::init_crypto_provider();
-                        let mut builder = reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
+                        let mut builder = crate::http_client::Client::builder()
+                            .redirect(crate::http_client::redirect::Policy::none())
                             .timeout(jwks_fetch_timeout());
-                        let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
-                            .map_err(|e| e.to_string())?;
+                        let certs =
+                            crate::http_client::Certificate::from_pem_bundle(pem.as_bytes())
+                                .map_err(|e| e.to_string())?;
                         for cert in certs {
                             builder = builder.add_root_certificate(cert);
                         }
@@ -567,13 +568,14 @@ impl Jwt {
                     .map_err(|e| anyhow::anyhow!("build JWKS custom-CA HTTP client: {e}"))?
                     .clone()
             } else {
-                static JWKS_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
-                    OnceLock::new();
+                static JWKS_CLIENT: OnceLock<
+                    std::result::Result<crate::http_client::Client, String>,
+                > = OnceLock::new();
                 JWKS_CLIENT
                     .get_or_init(|| {
                         crate::tls_policy::init_crypto_provider();
-                        reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
+                        crate::http_client::Client::builder()
+                            .redirect(crate::http_client::redirect::Policy::none())
                             .timeout(jwks_fetch_timeout())
                             .build()
                             .map_err(|e| e.to_string())

@@ -94,7 +94,7 @@ pub struct Shared {
     pub config_dir: Option<PathBuf>,
     pub(crate) ingress_preview: Mutex<Option<crate::ingress::PreviewInput>>,
     pub(crate) gateway_preview: Mutex<Option<crate::gateway::PreviewInput>>,
-    auth_client: Arc<std::sync::OnceLock<reqwest::Client>>,
+    auth_client: Arc<std::sync::OnceLock<crate::http_client::Client>>,
     pub rls_client: Arc<crate::traffic::rls::Client>,
     pub upstream_max_fails: usize,
     pub upstream_fail_timeout: std::time::Duration,
@@ -123,10 +123,10 @@ impl Shared {
                 .is_some_and(|provider| provider.handles_gate(name))
     }
 
-    /// Lazily constructs the shared `reqwest::Client` used by `auth_request` and
+    /// Lazily constructs the shared `crate::http_client::Client` used by `auth_request` and
     /// rollout metric gates so deployments without external auth never load system
-    /// root CAs or rustls/reqwest pools at startup.
-    pub fn auth_client(&self) -> &reqwest::Client {
+    /// root CAs or TLS client pools at startup.
+    pub fn auth_client(&self) -> &crate::http_client::Client {
         self.auth_client.get_or_init(|| {
             crate::tls_policy::init_crypto_provider();
             let connect_secs =
@@ -140,15 +140,15 @@ impl Shared {
                 .is_some_and(|v| {
                     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
                 });
-            let mut builder = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+            let mut builder = crate::http_client::Client::builder()
+                .redirect(crate::http_client::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(connect_secs))
                 .timeout(std::time::Duration::from_secs(request_secs))
                 .pool_max_idle_per_host(idle_per_host);
             if !respect_proxy {
                 builder = builder.no_proxy();
             }
-            builder.build().expect("build auth reqwest client")
+            builder.build().expect("build auth HTTP client")
         })
     }
 

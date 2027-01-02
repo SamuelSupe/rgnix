@@ -371,7 +371,7 @@ pub fn inspect_route_from_admin(
             let get_json = |path: &str| -> Result<Value> {
                 let (status, val) = crate::defense::cli::send_admin_json(
                     client,
-                    reqwest::Method::GET,
+                    crate::http_client::Method::GET,
                     &format!("{base}{path}"),
                     token,
                     None,
@@ -2548,7 +2548,7 @@ fn run_gateway_preflight(
                 let kind = doc["kind"].as_str().unwrap_or("").to_owned();
                 let (status, body) = crate::defense::cli::send_admin_json(
                     client,
-                    reqwest::Method::POST,
+                    crate::http_client::Method::POST,
                     &format!("{base}/v1/validate-gateway"),
                     token,
                     Some(serde_json::to_vec(&doc)?),

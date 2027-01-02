@@ -652,6 +652,12 @@ pub(crate) fn tls_plain_verify_host_with_acme(
     if std::ptr::eq(sni_tls, req_tls) {
         return Some((nb, na));
     }
+    // Gateway API HTTPS listeners (GEP-3567) isolate connections per listener:
+    // a request whose Host selects a different Gateway listener than the TLS SNI
+    // must fall through to 421 Misdirected Request even when listeners share a cert.
+    if snapshot.gateway.is_some() {
+        return None;
+    }
     if sni_tls.client_auth.mode != crate::security::mtls::Mode::Off
         || sni_tls.client_auth.store_id != req_tls.client_auth.store_id
     {
@@ -712,6 +718,12 @@ pub(crate) fn tls_sni_matches_host_with_acme(
     };
     if std::ptr::eq(sni_tls, req_tls) {
         return true;
+    }
+    // Gateway API HTTPS listeners (GEP-3567) require 421 Misdirected Request whenever
+    // the request Host/authority selects a different Gateway listener than the TLS SNI,
+    // even if both listeners share the same certificate and mTLS policy.
+    if snapshot.gateway.is_some() {
+        return false;
     }
     if require_same_client_auth
         && (sni_tls.client_auth.mode != req_tls.client_auth.mode

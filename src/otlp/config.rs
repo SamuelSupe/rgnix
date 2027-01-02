@@ -1,9 +1,9 @@
-use anyhow::{Context, Result, ensure};
-use opentelemetry_proto::tonic::resource::v1::Resource;
-use reqwest::{
+use crate::http_client::{
     Client, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
+use anyhow::{Context, Result, ensure};
+use opentelemetry_proto::tonic::resource::v1::Resource;
 use std::{collections::BTreeMap, env, time::Duration};
 
 #[derive(Clone, clap::Args)]
@@ -128,7 +128,7 @@ impl Options {
         crate::tls_policy::init_crypto_provider();
         let mut builder = Client::builder()
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(crate::http_client::redirect::Policy::none())
             .connect_timeout(timeout)
             .timeout(timeout)
             .user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION")));
@@ -142,7 +142,7 @@ impl Options {
             let mut pem = Vec::new();
             (&mut file).take(1024 * 1024 + 1).read_to_end(&mut pem)?;
             ensure!(pem.len() <= 1024 * 1024, "OTLP CA file exceeds 1 MiB");
-            let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            let certificates = crate::http_client::Certificate::from_pem_bundle(&pem)
                 .context("invalid OTLP CA certificate bundle")?;
             ensure!(
                 !certificates.is_empty(),

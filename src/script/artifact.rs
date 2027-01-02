@@ -407,12 +407,12 @@ impl State {
 struct CachedCaClient {
     path: PathBuf,
     digest: [u8; 32],
-    client: reqwest::Client,
+    client: crate::http_client::Client,
 }
 
 pub struct ArtifactStore {
     state: Mutex<State>,
-    client: reqwest::Client,
+    client: crate::http_client::Client,
     ca_client: Mutex<Option<CachedCaClient>>,
     preview_only: bool,
 }
@@ -443,13 +443,13 @@ impl ArtifactStore {
         store
     }
 
-    fn build_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client> {
+    fn build_client(ca_pem: Option<&[u8]>) -> Result<crate::http_client::Client> {
         crate::tls_policy::init_crypto_provider();
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let mut builder = crate::http_client::Client::builder()
+            .redirect(crate::http_client::redirect::Policy::none())
             .timeout(fetch_timeout());
         if let Some(pem) = ca_pem {
-            let certs = reqwest::Certificate::from_pem_bundle(pem)
+            let certs = crate::http_client::Certificate::from_pem_bundle(pem)
                 .context("invalid artifact CA certificate bundle")?;
             ensure!(!certs.is_empty(), "artifact CA bundle has no certificates");
             for cert in certs {
@@ -459,7 +459,7 @@ impl ArtifactStore {
         builder.build().context("build artifact HTTPS client")
     }
 
-    fn client_for(&self, policy: &ArtifactPolicy) -> Result<reqwest::Client> {
+    fn client_for(&self, policy: &ArtifactPolicy) -> Result<crate::http_client::Client> {
         let Some(path) = policy.ca_cert_path.as_deref() else {
             return Ok(self.client.clone());
         };
@@ -863,7 +863,7 @@ async fn resolve_and_pin_direct_client(
     url: &Url,
     policy: &ArtifactPolicy,
     label: &str,
-) -> Result<Option<reqwest::Client>> {
+) -> Result<Option<crate::http_client::Client>> {
     if uses_env_https_proxy(url) {
         return Ok(None);
     }
@@ -890,7 +890,7 @@ async fn resolve_and_pin_direct_client(
             addr.ip()
         );
     }
-    // Pin verified socket addresses so reqwest cannot re-resolve to an internal IP (DNS rebinding).
+    // Pin verified socket addresses so the HTTP client cannot re-resolve to an internal IP (DNS rebinding).
     let ca_pem = policy
         .ca_cert_path
         .as_deref()
@@ -900,15 +900,15 @@ async fn resolve_and_pin_direct_client(
 }
 
 async fn send_ssrf_checked_get(
-    client: &reqwest::Client,
+    client: &crate::http_client::Client,
     origin_url: &Url,
     auth: Option<&PullAuth>,
     policy: &ArtifactPolicy,
     label: &str,
-) -> Result<reqwest::Response> {
+) -> Result<crate::http_client::Response> {
     let mut current_url = origin_url.clone();
     let mut hops = 0usize;
-    let mut pinned_client: Option<reqwest::Client> = None;
+    let mut pinned_client: Option<crate::http_client::Client> = None;
     loop {
         let send_auth = if same_origin(origin_url, &current_url) {
             auth
@@ -926,7 +926,7 @@ async fn send_ssrf_checked_get(
             );
             let location = resp
                 .headers()
-                .get(reqwest::header::LOCATION)
+                .get(crate::http_client::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .with_context(|| format!("{label} redirect missing valid Location header"))?;
             current_url = validate_oci_blob_redirect(&current_url, location, policy)?;
@@ -944,7 +944,7 @@ async fn send_ssrf_checked_get(
 }
 
 async fn download_https(
-    client: &reqwest::Client,
+    client: &crate::http_client::Client,
     url: &str,
     auth: Option<&PullAuth>,
     max_bytes: usize,
@@ -967,7 +967,7 @@ async fn download_https(
 }
 
 async fn download_signature(
-    client: &reqwest::Client,
+    client: &crate::http_client::Client,
     url: &str,
     auth: Option<&PullAuth>,
     policy: &ArtifactPolicy,
@@ -1093,7 +1093,7 @@ pub(crate) fn validate_oci_blob_redirect(
 }
 
 async fn download_oci(
-    client: &reqwest::Client,
+    client: &crate::http_client::Client,
     parsed: &ParsedArtifactUrl,
     auth: Option<&PullAuth>,
     max_bytes: usize,
@@ -1132,10 +1132,10 @@ async fn download_oci(
         Some("application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"),
     )
     .await?;
-    let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+    let resp = if resp.status() == crate::http_client::StatusCode::UNAUTHORIZED {
         let hdr = resp
             .headers()
-            .get(reqwest::header::WWW_AUTHENTICATE)
+            .get(crate::http_client::header::WWW_AUTHENTICATE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         if let Some(bearer) =
@@ -1205,16 +1205,16 @@ fn build_pinned_client(
     ca_pem: Option<&[u8]>,
     host: &str,
     addrs: &[std::net::SocketAddr],
-) -> Result<reqwest::Client> {
+) -> Result<crate::http_client::Client> {
     crate::tls_policy::init_crypto_provider();
     // Pinned client is only constructed for direct (non-proxied) SSRF-checked targets.
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    let mut builder = crate::http_client::Client::builder()
+        .redirect(crate::http_client::redirect::Policy::none())
         .timeout(fetch_timeout())
         .no_proxy()
         .resolve_to_addrs(host, addrs);
     if let Some(pem) = ca_pem {
-        let certs = reqwest::Certificate::from_pem_bundle(pem)
+        let certs = crate::http_client::Certificate::from_pem_bundle(pem)
             .context("invalid artifact CA certificate bundle")?;
         ensure!(!certs.is_empty(), "artifact CA bundle has no certificates");
         for cert in certs {
@@ -1227,14 +1227,14 @@ fn build_pinned_client(
 }
 
 async fn oci_get(
-    client: &reqwest::Client,
+    client: &crate::http_client::Client,
     url: &str,
     auth: Option<&PullAuth>,
     accept: Option<&str>,
-) -> Result<reqwest::Response> {
+) -> Result<crate::http_client::Response> {
     let mut rb = client.get(url);
     if let Some(accept) = accept {
-        rb = rb.header(reqwest::header::ACCEPT, accept);
+        rb = rb.header(crate::http_client::header::ACCEPT, accept);
     }
     rb = apply_auth(rb, auth);
     Ok(rb.send().await?)
@@ -1431,7 +1431,7 @@ pub(crate) fn validate_oci_auth_realm_with(
 }
 
 async fn exchange_oci_bearer(
-    client: &reqwest::Client,
+    client: &crate::http_client::Client,
     registry_url: &Url,
     www_auth: Option<&str>,
     auth: Option<&PullAuth>,
@@ -1503,7 +1503,10 @@ async fn exchange_oci_bearer(
         .map(str::to_owned))
 }
 
-fn apply_auth(rb: reqwest::RequestBuilder, auth: Option<&PullAuth>) -> reqwest::RequestBuilder {
+fn apply_auth(
+    rb: crate::http_client::RequestBuilder,
+    auth: Option<&PullAuth>,
+) -> crate::http_client::RequestBuilder {
     match auth {
         Some(PullAuth::Bearer(token)) => rb.bearer_auth(token),
         Some(PullAuth::Basic { username, password }) => rb.basic_auth(username, Some(password)),
@@ -1511,7 +1514,10 @@ fn apply_auth(rb: reqwest::RequestBuilder, auth: Option<&PullAuth>) -> reqwest::
     }
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+async fn read_bounded_body(
+    mut resp: crate::http_client::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         ensure!(
             len <= max_bytes as u64,

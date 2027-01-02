@@ -77,18 +77,18 @@ pub fn status(
             )
         })
         .transpose()?;
-    let mut builder = reqwest::blocking::Client::builder()
+    let mut builder = crate::http_client::blocking::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(crate::http_client::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs));
     if let Some(ca) = ca_file {
         let pem = crate::controls::read_bounded(ca, 1024 * 1024)?;
-        for cert in reqwest::Certificate::from_pem_bundle(&pem)? {
+        for cert in crate::http_client::Certificate::from_pem_bundle(&pem)? {
             builder = builder.add_root_certificate(cert);
         }
     }
     let client = builder.build()?;
-    let get = |path: &str| -> Result<reqwest::blocking::Response> {
+    let get = |path: &str| -> Result<crate::http_client::blocking::Response> {
         let mut req = client.get(format!("{base}/{path}"));
         if let Some(t) = token.as_deref() {
             req = req.bearer_auth(t);

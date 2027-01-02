@@ -724,7 +724,10 @@ async fn ce22_h3_rejects_conflicting_content_length_and_ext_auth_preserves_split
         )])),
         ..Default::default()
     };
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = crate::http_client::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     auth.authorize(&client, &rdata, "/api", None, None)
         .await
         .unwrap();

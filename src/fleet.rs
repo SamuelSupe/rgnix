@@ -989,9 +989,9 @@ impl WaitOptions {
             );
             let poll_ms =
                 crate::runtime::env_parse_clamped("RGNIX_FLEET_WAIT_POLL_MS", 500u64, 50, 10_000);
-            let mut builder = reqwest::blocking::Client::builder()
+            let mut builder = crate::http_client::blocking::Client::builder()
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(crate::http_client::redirect::Policy::none())
                 .timeout(req_timeout);
             if let Some(ca_path) = &ca_file {
                 for cert in crate::controls::load_ca_certs(ca_path, "admin")? {

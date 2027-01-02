@@ -20,6 +20,7 @@ pub mod fleet;
 pub mod gateway;
 mod headers;
 pub mod history;
+pub mod http_client;
 pub mod identity;
 pub mod ingress;
 pub mod io_uring;

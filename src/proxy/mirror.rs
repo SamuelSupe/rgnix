@@ -743,8 +743,8 @@ async fn send_one(ctx: Arc<Cfg>, body: Bytes, mut t: Target) {
             Err(err)
                 if err.chain().any(|e| {
                     e.is::<tokio::time::error::Elapsed>()
-                        || e.downcast_ref::<reqwest::Error>()
-                            .is_some_and(reqwest::Error::is_timeout)
+                        || e.downcast_ref::<crate::http_client::Error>()
+                            .is_some_and(crate::http_client::Error::is_timeout)
                         || e.downcast_ref::<std::io::Error>()
                             .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
                 }) =>

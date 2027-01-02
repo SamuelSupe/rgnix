@@ -34,11 +34,14 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn load_ca_certs(ca_path: &Path, label: &str) -> Result<Vec<reqwest::Certificate>> {
+pub(crate) fn load_ca_certs(
+    ca_path: &Path,
+    label: &str,
+) -> Result<Vec<crate::http_client::Certificate>> {
     use anyhow::Context;
     let pem = read_bounded(ca_path, 1024 * 1024)
         .with_context(|| format!("read {label} CA file {}", ca_path.display()))?;
-    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+    let certs = crate::http_client::Certificate::from_pem_bundle(&pem)
         .with_context(|| format!("invalid {label} CA bundle {}", ca_path.display()))?;
     ensure!(
         !certs.is_empty(),

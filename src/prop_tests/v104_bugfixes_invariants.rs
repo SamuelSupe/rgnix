@@ -656,7 +656,7 @@ async fn prop_a07_external_auth_dup_authorization_and_multi_headers() {
         response_headers: vec!["x-user".into()],
         ..Default::default()
     };
-    let client = reqwest::Client::new();
+    let client = crate::http_client::Client::new();
     let mut rng = Rng::from_env(0xa007);
     for _ in 0..32 {
         let mut hm = HeaderMap::new();

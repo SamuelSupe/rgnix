@@ -567,7 +567,7 @@ mod tests {
     async fn start_mock_otlp_server(
         responses: Vec<(Duration, String)>,
     ) -> (
-        reqwest::Url,
+        crate::http_client::Url,
         Arc<AtomicUsize>,
         Arc<Mutex<Vec<std::time::Instant>>>,
         tokio::task::JoinHandle<()>,
@@ -605,19 +605,19 @@ mod tests {
             }
         });
         (
-            reqwest::Url::parse(&format!("http://{addr}/v1/logs")).unwrap(),
+            crate::http_client::Url::parse(&format!("http://{addr}/v1/logs")).unwrap(),
             hits,
             timestamps,
             handle,
         )
     }
 
-    fn test_config(endpoint: reqwest::Url, timeout: Duration) -> config::Config {
+    fn test_config(endpoint: crate::http_client::Url, timeout: Duration) -> config::Config {
         crate::tls_policy::init_crypto_provider();
         config::Config {
             signal: config::Signal::Logs,
             endpoint,
-            client: reqwest::Client::builder()
+            client: crate::http_client::Client::builder()
                 .no_proxy()
                 .connect_timeout(timeout)
                 .timeout(timeout)

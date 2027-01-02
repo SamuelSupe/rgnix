@@ -450,11 +450,11 @@ pub struct Backend {
     pool: Mutex<Pool>,
     fast_selection: arc_swap::ArcSwapOption<Selection>,
     fixed_endpoint: OnceLock<Option<FixedEndpoint>>,
-    http_probe_client: OnceLock<reqwest::Client>,
-    https_probe_clients: Mutex<HashMap<(String, SocketAddr), reqwest::Client>>,
-    http_mirror_client: OnceLock<reqwest::Client>,
+    http_probe_client: OnceLock<crate::http_client::Client>,
+    https_probe_clients: Mutex<HashMap<(String, SocketAddr), crate::http_client::Client>>,
+    http_mirror_client: OnceLock<crate::http_client::Client>,
     h2c_mirror_client: OnceLock<H2cMirrorClient>,
-    tls_mirror_clients: Mutex<HashMap<(String, SocketAddr), reqwest::Client>>,
+    tls_mirror_clients: Mutex<HashMap<(String, SocketAddr), crate::http_client::Client>>,
 }
 #[derive(Debug)]
 struct Pool {
@@ -819,14 +819,14 @@ impl Backend {
             && (self.options.max_inflight == 0 || obs.active < self.options.max_inflight)
     }
 
-    /// Returns a pooled `reqwest::Client` suitable for async traffic mirroring to `address`,
+    /// Returns a pooled `crate::http_client::Client` suitable for async traffic mirroring to `address`,
     /// caching plain HTTP clients lock-free in `OnceLock` and TLS clients by `(server_name, addr)`.
     pub(crate) fn mirror_client(
         &self,
         transport: &crate::upstream::Transport,
         server_name: Option<&str>,
         address: SocketAddr,
-    ) -> Result<reqwest::Client> {
+    ) -> Result<crate::http_client::Client> {
         let same_profile = transport.pool_key() == self.profile.pool_key();
         if !self.tls && same_profile {
             if let Some(client) = self.http_mirror_client.get() {
@@ -1275,9 +1275,9 @@ impl Backend {
             .map(str::to_ascii_uppercase)
             .as_deref()
         {
-            Some("HEAD") => reqwest::Method::HEAD,
-            Some("POST") => reqwest::Method::POST,
-            _ => reqwest::Method::GET,
+            Some("HEAD") => crate::http_client::Method::HEAD,
+            Some("POST") => crate::http_client::Method::POST,
+            _ => crate::http_client::Method::GET,
         };
         let mut req = client.request(method, url).timeout(check.timeout);
         let send_host = !is_h2
@@ -1303,7 +1303,7 @@ impl Backend {
         name: &str,
         address: SocketAddr,
         pin_plain_host: bool,
-    ) -> Option<reqwest::Client> {
+    ) -> Option<crate::http_client::Client> {
         let pin_host = (self.tls || pin_plain_host) && name.parse::<std::net::IpAddr>().is_err();
         if !pin_host && let Some(client) = self.http_probe_client.get() {
             return Some(client.clone());

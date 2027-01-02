@@ -2413,14 +2413,14 @@ pub(crate) fn validate_admin_origin(admin_url: &str) -> Result<String> {
     Ok(admin_url.trim_end_matches('/').to_owned())
 }
 
-/// Runs a Tokio-safe blocking Admin HTTP client session (isolating `reqwest::blocking::Client`
+/// Runs a Tokio-safe blocking Admin HTTP client session (isolating `crate::http_client::blocking::Client`
 /// onto a scoped OS thread whenever invoked inside a Tokio runtime to avoid drop panics).
 pub(crate) fn with_admin_http<T: Send>(
     admin_url: &str,
     token_file: Option<&Path>,
     ca_file: Option<&Path>,
     timeout: Duration,
-    f: impl FnOnce(&reqwest::blocking::Client, &str, Option<&str>) -> Result<T> + Send,
+    f: impl FnOnce(&crate::http_client::blocking::Client, &str, Option<&str>) -> Result<T> + Send,
 ) -> Result<T> {
     let base = validate_admin_origin(admin_url)?;
     let token = token_file
@@ -2446,15 +2446,15 @@ pub(crate) fn with_admin_http<T: Send>(
         let respect_proxy = std::env::var("RGNIX_ADMIN_RESPECT_PROXY")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
-        let mut b = reqwest::blocking::Client::builder()
+        let mut b = crate::http_client::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(connect_secs))
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(crate::http_client::redirect::Policy::none());
         if !respect_proxy {
             b = b.no_proxy();
         }
         if let Some(pem) = &ca_pem {
-            for cert in reqwest::Certificate::from_pem_bundle(pem)? {
+            for cert in crate::http_client::Certificate::from_pem_bundle(pem)? {
                 b = b.add_root_certificate(cert);
             }
         }
@@ -2473,13 +2473,13 @@ pub(crate) fn with_admin_http<T: Send>(
 }
 
 pub(crate) fn send_admin_json(
-    client: &reqwest::blocking::Client,
-    method: reqwest::Method,
+    client: &crate::http_client::blocking::Client,
+    method: crate::http_client::Method,
     url: &str,
     token: Option<&str>,
     body: Option<Vec<u8>>,
     max_bytes: usize,
-) -> Result<(reqwest::StatusCode, Value)> {
+) -> Result<(crate::http_client::StatusCode, Value)> {
     use std::io::Read;
     let mut req = client.request(method.clone(), url);
     if let Some(t) = token {
@@ -2504,7 +2504,7 @@ pub(crate) fn send_admin_json(
 }
 
 fn admin_http_json(
-    method: reqwest::Method,
+    method: crate::http_client::Method,
     admin_url: &str,
     path_and_query: &str,
     token_file: Option<&Path>,
@@ -2514,7 +2514,7 @@ fn admin_http_json(
 }
 
 fn admin_http_json_with_reason(
-    method: reqwest::Method,
+    method: crate::http_client::Method,
     admin_url: &str,
     path_and_query: &str,
     token_file: Option<&Path>,
@@ -2573,7 +2573,13 @@ pub fn admin_taint_list(
     limit: usize,
 ) -> Result<Value> {
     let q = format!("/v1/defense/taint?limit={}", limit.clamp(1, 500));
-    admin_http_json(reqwest::Method::GET, admin_url, &q, token_file, ca_file)
+    admin_http_json(
+        crate::http_client::Method::GET,
+        admin_url,
+        &q,
+        token_file,
+        ca_file,
+    )
 }
 
 pub fn parse_discriminator_hash(raw: &str) -> Result<u64> {
@@ -2650,7 +2656,7 @@ pub fn admin_taint_clear_full(
     }
     let q = format!("/v1/defense/taint?{}", ser.finish());
     admin_http_json_with_reason(
-        reqwest::Method::DELETE,
+        crate::http_client::Method::DELETE,
         admin_url,
         &q,
         token_file,
@@ -2779,7 +2785,13 @@ pub fn admin_defense_events(
         ser.append_pair("ip", x);
     }
     let q = format!("/v1/defense/events?{}", ser.finish());
-    admin_http_json(reqwest::Method::GET, admin_url, &q, token_file, ca_file)
+    admin_http_json(
+        crate::http_client::Method::GET,
+        admin_url,
+        &q,
+        token_file,
+        ca_file,
+    )
 }
 
 #[cfg(test)]

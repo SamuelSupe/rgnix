@@ -260,7 +260,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder().no_proxy().build()?;
+        let client = crate::http_client::Client::builder().no_proxy().build()?;
         let ok_resp = client
             .get(format!("http://{addr}/v1/config"))
             .header("x-ext-jwt", "good-token")
@@ -421,7 +421,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder().no_proxy().build()?;
+        let client = crate::http_client::Client::builder().no_proxy().build()?;
         // 1. Custom /ui HTML is served with CSP headers.
         let ui_resp = client.get(format!("http://{addr}/ui")).send().await?;
         assert_eq!(ui_resp.status(), 200);
@@ -587,7 +587,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder().no_proxy().build()?;
+        let client = crate::http_client::Client::builder().no_proxy().build()?;
         let mk_review = |uid: &str, approved: bool| {
             serde_json::json!({
                 "request": {
@@ -870,7 +870,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder().no_proxy().build()?;
+        let client = crate::http_client::Client::builder().no_proxy().build()?;
 
         // 1. Built-in /healthz is NEVER shadowed by AdminExtension.
         let r_health = client.get(format!("http://{addr}/healthz")).send().await?;

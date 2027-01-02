@@ -22,6 +22,49 @@ fn cached_native_roots() -> &'static rustls::RootCertStore {
     })
 }
 
+pub(crate) fn build_http_client_tls_config(
+    use_native_roots: bool,
+    extra_ca_ders: &[Vec<u8>],
+    identity: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<rustls::ClientConfig> {
+    init_crypto_provider();
+    let policy = TlsPolicy::default();
+    let kx_groups = policy.rustls_client_kx_groups()?;
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = kx_groups;
+    let provider = Arc::new(provider);
+
+    let mut roots = if use_native_roots {
+        cached_native_roots().clone()
+    } else {
+        rustls::RootCertStore::empty()
+    };
+    for der in extra_ca_ders {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .context("add custom CA certificate to HTTP client trust store")?;
+    }
+
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_root_certificates(roots);
+
+    let mut config = if let Some((cert_chain_der, key_pkcs8_der)) = identity {
+        let chain: Vec<CertificateDer<'static>> = cert_chain_der
+            .iter()
+            .cloned()
+            .map(CertificateDer::from)
+            .collect();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der.clone()));
+        builder.with_client_auth_cert(chain, key_der)?
+    } else {
+        builder.with_no_client_auth()
+    };
+    config.alpn_protocols = alpn_protocols;
+    Ok(config)
+}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]

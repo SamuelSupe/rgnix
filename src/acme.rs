@@ -1,4 +1,5 @@
 //! Standalone built-in ACME v2 (RFC 8555) certificate manager (HTTP-01, TLS-ALPN-01, DNS-01).
+use crate::http_client::Client as Http;
 use crate::{
     certificates::normalize_sni as nsni, controls::now_unix_secs, model::Certificate,
     script::artifact::is_forbidden_redirect_ip as bad_ip,
@@ -9,7 +10,6 @@ use openssl::{
     asn1::Asn1Time, bn::*, ec::*, ecdsa::EcdsaSig, hash::MessageDigest, nid::Nid, rsa::Rsa,
 };
 use openssl::{pkey::*, sign::Signer, stack::Stack};
-use reqwest::Client as Http;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -520,7 +520,7 @@ pub struct AcmeClient(
     Arc<dyn AcmeStorage>,
 );
 afns! {
-    async fn read_body(mut r: reqwest::Response) -> Result<Vec<u8>> => {
+    async fn read_body(mut r: crate::http_client::Response) -> Result<Vec<u8>> => {
         ok(r.content_length().is_none_or(|n| n <= MAX_BODY as u64), "ACME body > max")?;
         let mut out = Vec::new();
         while let Some(c) = r.chunk().await? { ok(out.len().saturating_add(c.len()) <= MAX_BODY, "body")?; out.extend_from_slice(&c); }
@@ -648,14 +648,14 @@ fn build_acme_http_client(
     crate::tls_policy::init_crypto_provider();
     let mut b = Http::builder()
         .user_agent(concat!("rgnix/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(crate::http_client::redirect::Policy::none())
         .connect_timeout(acme_http_connect_timeout())
         .timeout(acme_http_timeout());
     if acme_no_proxy() {
         b = b.no_proxy();
     }
     if let Some(ca) = ca_pem {
-        for cert in reqwest::Certificate::from_pem_bundle(ca.as_bytes())? {
+        for cert in crate::http_client::Certificate::from_pem_bundle(ca.as_bytes())? {
             b = b.add_root_certificate(cert);
         }
     }
@@ -740,7 +740,7 @@ impl Sess<'_> {
     fns! { fn u(&self, v: &Value, k: &str) -> Result<String> => self.0.url(v[k].as_str().context("acme json")?); }
     afns! {
         async fn req(&mut self, u: &str, p: Option<&Value>) -> Result<Resp> => {
-            let (hdr, safe) = (|r: &reqwest::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), self.0.url(u)?);
+            let (hdr, safe) = (|r: &crate::http_client::Response, k| r.headers().get(k)?.to_str().ok().map(str::to_owned), self.0.url(u)?);
             let http = self.0.client_for_url(&safe, true).await?;
             let max_nonce_retries = acme_max_bad_nonce_retries();
             for i in 0..max_nonce_retries {

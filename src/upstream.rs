@@ -95,7 +95,7 @@ pub struct Transport {
 }
 /// Strictly validates a configured upstream TLS server name (`upstream-server-name`,
 /// `RoutePolicy.spec.upstream.serverName`, `proxy_ssl_name`) as a non-wildcard DNS hostname.
-/// Rejects IP literals (which bypass `reqwest::resolve`), `@` userinfo, `?`/`#`/`/`/`:`,
+/// Rejects IP literals (which bypass `crate::http_client::resolve`), `@` userinfo, `?`/`#`/`/`/`:`,
 /// whitespace, and control characters (including `\0` which panics OpenSSL `set_hostname`).
 pub(crate) fn validate_server_name(name: &str) -> Result<()> {
     ensure!(
@@ -176,19 +176,19 @@ impl Transport {
         self.identity_pem = Some((cert, normalized_key));
         Ok(())
     }
-    pub fn client_builder(&self) -> Result<reqwest::ClientBuilder> {
+    pub fn client_builder(&self) -> Result<crate::http_client::ClientBuilder> {
         self.client_builder_for(true)
     }
-    pub fn client_builder_for(&self, tls: bool) -> Result<reqwest::ClientBuilder> {
+    pub fn client_builder_for(&self, tls: bool) -> Result<crate::http_client::ClientBuilder> {
         crate::tls_policy::init_crypto_provider();
-        let builder = reqwest::Client::builder()
+        let builder = crate::http_client::Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(crate::http_client::redirect::Policy::none());
         if !tls {
             return Ok(builder.tls_built_in_root_certs(false));
         }
         // Always reuse our cached native root store via `rustls_client_config` instead of
-        // letting reqwest synchronously reload OS CA bundles on Tokio worker threads, and
+        // synchronously reloading OS CA bundles on Tokio worker threads, and
         // configure ALPN explicitly so HTTP/2 works under all TLS policies.
         let mut tls_config = self.tls_policy.rustls_client_config_with_sans(
             self.ca_pem.as_deref(),

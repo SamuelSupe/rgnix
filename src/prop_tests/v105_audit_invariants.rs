@@ -211,7 +211,7 @@ fn sec1_tls_sni_host_binding_prevents_mtls_bypass_and_cross_cert_fronting() {
             name: "admin.test".into(),
             ingress: false,
             default: false,
-            certificate: Some(cert_a),
+            certificate: Some(cert_a.clone()),
             client_auth: mtls_required,
         },
         TlsHost {
@@ -276,6 +276,82 @@ fn sec1_tls_sni_host_binding_prevents_mtls_bypass_and_cross_cert_fronting() {
         !tls_sni_matches_host(&snapshot, addr, "public.test", "withdrawn.test", true),
         "SEC-1: withdrawn host must never be served over another SNI connection"
     );
+
+    // Gateway API HTTPS listener isolation (GEP-3567): listeners sharing the same certificate
+    // must return 421 Misdirected Request when SNI and Host select different listeners.
+    let mut gw_snap = RuntimeSnapshot::empty(vec![]);
+    gw_snap.gateway = Some(crate::gateway::routes::Routing::default());
+    gw_snap.certificates = vec![
+        TlsHost {
+            listener: addr,
+            name: String::new(),
+            ingress: false,
+            default: true,
+            certificate: Some(cert_a.clone()),
+            client_auth: mtls::Policy::default(),
+        },
+        TlsHost {
+            listener: addr,
+            name: "second-example.org".into(),
+            ingress: false,
+            default: false,
+            certificate: Some(cert_a.clone()),
+            client_auth: mtls::Policy::default(),
+        },
+        TlsHost {
+            listener: addr,
+            name: "*.wildcard.org".into(),
+            ingress: false,
+            default: false,
+            certificate: Some(cert_a.clone()),
+            client_auth: mtls::Policy::default(),
+        },
+        TlsHost {
+            listener: addr,
+            name: "fourth-example.wildcard.org".into(),
+            ingress: false,
+            default: false,
+            certificate: Some(cert_a),
+            client_auth: mtls::Policy::default(),
+        },
+    ];
+    gw_snap.reindex();
+    for (sni, host, expect_ok) in [
+        ("example.org", "example.org", true),
+        ("example.org", "unknown-example.org", true),
+        ("example.org", "second-example.org", false),
+        ("second-example.org", "second-example.org", true),
+        ("second-example.org", "example.org", false),
+        ("second-example.org", "unknown-example.org", false),
+        (
+            "third-example.wildcard.org",
+            "fith-example.wildcard.org",
+            true,
+        ),
+        (
+            "third-example.wildcard.org",
+            "fourth-example.wildcard.org",
+            false,
+        ),
+        ("third-example.wildcard.org", "second-example.org", false),
+        (
+            "fourth-example.wildcard.org",
+            "fourth-example.wildcard.org",
+            true,
+        ),
+        (
+            "fourth-example.wildcard.org",
+            "fith-example.wildcard.org",
+            false,
+        ),
+        ("unknown-example.org", "example.org", true),
+    ] {
+        assert_eq!(
+            tls_sni_matches_host(&gw_snap, addr, sni, host, true),
+            expect_ok,
+            "Gateway 421 mismatch for sni={sni} host={host}"
+        );
+    }
 }
 
 // ===========================================================================

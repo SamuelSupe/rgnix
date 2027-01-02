@@ -495,7 +495,10 @@ mod tests {
         assert!(metrics.gates["with_ca"].custom_client.is_some());
 
         crate::tls_policy::init_crypto_provider();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::http_client::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
         // Default 64 KiB cap rejects 80 KiB payload; custom max_bytes accepts it.
         assert_eq!(metrics.evaluate("legacy_default", &client).await, None);
         assert_eq!(metrics.evaluate("large_allowed", &client).await, Some(true));
@@ -573,7 +576,10 @@ mod tests {
         .unwrap();
         let metrics = Metrics::load(Some(&cfg_path)).unwrap();
         crate::tls_policy::init_crypto_provider();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::http_client::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
         assert_eq!(metrics.evaluate("post_gate", &client).await, Some(true));
         srv.abort();
 
@@ -675,7 +681,7 @@ pub struct Gate {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(skip)]
-    custom_client: Option<reqwest::Client>,
+    custom_client: Option<crate::http_client::Client>,
 }
 
 fn metric_gate_respect_proxy() -> bool {
@@ -706,7 +712,7 @@ fn build_ca_client(
     ca_path: Option<&Path>,
     client_identity: Option<(&Path, &Path)>,
     pin: Option<(&str, &[std::net::SocketAddr])>,
-) -> Result<reqwest::Client> {
+) -> Result<crate::http_client::Client> {
     type Key = (
         Option<std::path::PathBuf>,
         Option<(std::path::PathBuf, std::path::PathBuf)>,
@@ -714,7 +720,7 @@ fn build_ca_client(
         bool,
     );
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<Key, reqwest::Client>>,
+        std::sync::Mutex<std::collections::HashMap<Key, crate::http_client::Client>>,
     > = std::sync::OnceLock::new();
     let respect_proxy = metric_gate_respect_proxy();
     let pin_key = pin.map(|(h, addrs)| {
@@ -735,7 +741,8 @@ fn build_ca_client(
         return Ok(existing.clone());
     }
     crate::tls_policy::init_crypto_provider();
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut builder = crate::http_client::Client::builder()
+        .redirect(crate::http_client::redirect::Policy::none());
     if !respect_proxy {
         builder = builder.no_proxy();
     }
@@ -751,7 +758,7 @@ fn build_ca_client(
         }
         let key_bytes = crate::controls::read_bounded(key_path, 512 * 1024)?;
         pem.extend_from_slice(&key_bytes);
-        let identity = reqwest::Identity::from_pem(&pem)
+        let identity = crate::http_client::Identity::from_pem(&pem)
             .map_err(|e| anyhow::anyhow!("invalid metric gate mTLS client certificate/key: {e}"))?;
         builder = builder.identity(identity);
     }
@@ -948,7 +955,7 @@ impl Metrics {
         }
         Ok(metrics)
     }
-    pub async fn evaluate(&self, name: &str, client: &reqwest::Client) -> Option<bool> {
+    pub async fn evaluate(&self, name: &str, client: &crate::http_client::Client) -> Option<bool> {
         let gate = self.gates.get(name)?;
         let timeout = std::time::Duration::from_secs(
             gate.timeout_secs
