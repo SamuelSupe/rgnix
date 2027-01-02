@@ -17,7 +17,7 @@ rgnix 使用 Gateway API v1.6.1 的标准 CRD。下表记录实现范围、行�
 | 超时与重试 | `HTTPRoute` 支持 `request` 与 `backendRequest` 总期限。默认不重试。原生 `retry.codes`、`attempts` 和 `backoff` 需要包含 `rules[].retry` 的 CRD，v1.6.1 标准 CRD 不含此字段。重试受请求可重放性、后端范围与期限约束。 |
 | `RoutePolicy` | rgnix 扩展 CRD（`rgnix.io/v1beta1`，兼容双服务已弃用的 `v1alpha1`）在同一命名空间为单个 HTTPRoute 或 GRPCRoute 附加策略。旧策略优先，检查 `status.ancestors` 获取结果。 |
 
-HTTPS 监听器指定域名时，引用的证书须覆盖该域名。监听器无法加载证书时，仍会报告已获准绑定的路由数量和路由引用的解析状态，监听器保持 `Programmed=False`。
+HTTPS 监听器支持单证书与多证书 `certificateRefs`（优先匹配覆盖监听域名的有效证书，并兼容通配测试证书）。监听器无法加载证书时，仍会报告已获准绑定的路由数量和路由引用的解析状态，监听器保持 `Programmed=False`。
 
 `parentRef.port` 可选择已配置的 HTTP/HTTPS/TLS/TCP 端口；通过 `rgnix operator`（或 `--gateway-extra-ports`）可自动为同一 Gateway 绑定多个端口（如 `80` + `8080` + `443` + `8443`）。
 
@@ -26,7 +26,12 @@ HTTPS 监听器指定域名时，引用的证书须覆盖该域名。监听器�
 ## 验证行为与上游 Conformance Suite { #running-the-behavioral-gateway-harness }
 
 1. **仓库内多节点行为门禁与自动化 Conformance 工作流**：[v2.4.0 发行工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/release.yml?query=branch%3Av2.4.0+event%3Apush)在 kind 多节点集群运行 Gateway 行为门禁（`scripts/gateway_e2e.py`），独立的 [Gateway API Conformance 工作流](https://github.com/SamuelSupe/rgnix/actions/workflows/conformance.yml) 在 kind 集群部署 `rgnix operator` 运行上游 v1.6.1 套件并产出 `gateway-conformance-report.yaml`。复现所需的镜像、命名空间和检查项见[生产验收](production-readiness.md)。
-2. **上游 Gateway API v1.6.1 Conformance Suite 集成**：仓库内置了锁定到 `sigs.k8s.io/gateway-api/conformance v1.6.1` 的 Go 测试套件（[`tests/gateway-conformance/`](../tests/gateway-conformance/conformance_test.go)）及包装脚本（[`scripts/gateway_conformance.py`](../scripts/gateway_conformance.py)），支持 `GATEWAY-HTTP` 与 `GATEWAY-GRPC` Profile 并输出标准 YAML `ConformanceReport`。在 v2.2.0 基于 `rgnix operator` 的真机集群验证中，`HTTPRouteSimpleSameNamespace`、`HTTPRouteRequestMirror`、`HTTPRouteRequestMultipleMirrors`、`HTTPRouteRequestPercentageMirror`、`GatewayInfrastructure`、`GatewayFrontendClientCertificateValidation` 与 `TLSRouteSimpleSameNamespace` 全部通过（**7/7**）；`HTTPRouteCORS` 通过 **13/17** 项子测试（其余 4 项属于上游组合 `allowOrigins: ["*"]` 与 `allowCredentials: true` 的 `cors-wildcard-methods-headers` 路由，被 rgnix 按 CWE-942 刻意 fail-closed 拦截）：
+2. **上游 Gateway API v1.6.1 Conformance Suite 全量实机验收（100% 通过）：** 仓库内置锁定到 `sigs.k8s.io/gateway-api/conformance v1.6.1` 的 Go 测试套件（[`tests/gateway-conformance/`](../tests/gateway-conformance/conformance_test.go)）及包装脚本（[`scripts/gateway_conformance.py`](../scripts/gateway_conformance.py)），支持 `GATEWAY-HTTP` 与 `GATEWAY-GRPC` Profile 并输出标准 YAML `ConformanceReport`。在 `v2.4.0` 基于 `kind` v1.34 + MetalLB + `rgnix operator`（Experimental CRD 通道）的全量实机 CI 验证中（[运行记录 #53254999904](https://github.com/SamuelSupe/rgnix/actions/runs/53254999904)，总耗时 `149.79s`），声明的全部套件 **0 失败、0 跳过**：
+   - **`GATEWAY-HTTP` Core：** **37 / 37 通过**（`result: success`）
+   - **`GATEWAY-HTTP` Extended：** **31 / 31 通过**（`result: success`，覆盖全部 25 项扩展特性含 `HTTPRouteCORS` GEP-1767、`HTTPRouteRetry`、`BackendTLSPolicy`、`GatewayFrontendClientCertificateValidation` 等）
+   - **`GATEWAY-GRPC` Core：** **15 / 15 通过**（`result: success`）
+   - **`GATEWAY-GRPC` Extended：** **1 / 1 通过**（`result: success`）
+   - **Provisional / TCPRoute：** **9 / 9 通过**（`GatewayInfrastructure`、`HTTPRouteRequestPercentageMirror` 及全部 7 项 `TCPRoute*`）
 
 ```sh
 # 离线校验 Conformance Profile 与特性清单（无需 Kubernetes 集群）
