@@ -54,7 +54,12 @@ def main():
     parser.add_argument("--libxdp", action="store_true", help="Also test real xdp-loader dispatcher coexistence")
     args = parser.parse_args()
     binary = args.binary.resolve()
-    restricted = ["setpriv", "--bounding-set=-all,+bpf,+net_admin,+perfmon", "--inh-caps=+bpf,+net_admin,+perfmon", "--ambient-caps=+bpf,+net_admin,+perfmon", "--no-new-privs"]
+    listed_caps = set(run("setpriv", "--list-caps", ok=False).stdout.split())
+    cap_bpf = "bpf" if "bpf" in listed_caps else "cap_39"
+    cap_perfmon = "perfmon" if "perfmon" in listed_caps else "cap_38"
+    cap_net_admin = "net_admin" if "net_admin" in listed_caps else "cap_12"
+    cap_spec = f"+{cap_bpf},+{cap_net_admin},+{cap_perfmon}"
+    restricted = ["setpriv", f"--bounding-set=-all,{cap_spec}", f"--inh-caps={cap_spec}", f"--ambient-caps={cap_spec}", "--no-new-privs"]
     if os.geteuid() != 0:
         raise SystemExit("Run as root in an isolated Linux test VM; BPF and veth creation are required.")
     results = []

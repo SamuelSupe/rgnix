@@ -72,6 +72,39 @@ jobs:
           echo "$SHA  /tmp/gateway-api.yaml" | sha256sum -c -
           kubectl apply --server-side -f /tmp/gateway-api.yaml
           kubectl apply --server-side -f charts/rgnix/crds/
+      - name: Install MetalLB for routable kind LoadBalancer Gateway IPs
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml
+          kubectl wait --namespace metallb-system --for=condition=ready pod --selector=app=metallb --timeout=120s
+          POOL_RANGE=$(python3 - <<'PY'
+          import ipaddress, json, subprocess
+          info = json.loads(subprocess.check_output(["docker", "network", "inspect", "kind"], text=True))
+          for cfg in info[0]["IPAM"]["Config"]:
+              net = ipaddress.ip_network(cfg["Subnet"], strict=False)
+              if net.version == 4:
+                  base = int(net.broadcast_address) - 55
+                  end = int(net.broadcast_address) - 5
+                  print(f"{ipaddress.IPv4Address(base)}-{ipaddress.IPv4Address(end)}")
+                  break
+          PY
+          )
+          echo "MetalLB IPAddressPool: $POOL_RANGE"
+          kubectl apply -f - <<EOF
+          apiVersion: metallb.io/v1beta1
+          kind: IPAddressPool
+          metadata:
+            name: kind-conformance-pool
+            namespace: metallb-system
+          spec:
+            addresses:
+              - ${POOL_RANGE}
+          ---
+          apiVersion: metallb.io/v1beta1
+          kind: L2Advertisement
+          metadata:
+            name: kind-conformance-l2
+            namespace: metallb-system
+          EOF
       - name: Deploy rgnix operator and GatewayClass
         run: |
           for ns in gateway-conformance-infra gateway-conformance-app-backend gateway-conformance-web-backend; do
@@ -82,7 +115,7 @@ jobs:
             --set mode=operator \
             --set replicaCount=1 \
             --set image.repository=rgnix --set image.tag=conformance-ci --set image.pullPolicy=Never \
-            --set service.type=ClusterIP \
+            --set service.type=LoadBalancer \
             --set operator.dataPlane.replicas=1 \
             --set operator.dataPlane.image=rgnix:conformance-ci \
             --set operator.dataPlane.imagePullPolicy=Never \
