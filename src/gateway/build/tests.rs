@@ -3118,4 +3118,64 @@ fn gateway_conformance_v161_status_reasons_and_cert_selection() {
         http_on_tls.status["parents"][0]["conditions"][0]["reason"],
         "NotAllowedByListeners"
     );
+
+    // 3. Invalid tls.frontend.default + perPort targeting HTTP port 80 impacts only HTTPS listener, not HTTP listener.
+    let mut r_def = Resources::new();
+    r_def.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
+    r_def.insert("Secret".into(), r.objects("Secret").to_vec());
+    r_def.insert(
+        "Gateway".into(),
+        vec![obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "edge", "namespace": "edge", "generation": 1},
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "tls": {
+                    "frontend": {
+                        "default": {"validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "does-not-exist"}]}},
+                        "perPort": [{"port": 80, "tls": {"validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "ca-80"}]}}}]
+                    }
+                },
+                "listeners": [
+                    {"name": "https", "port": 443, "protocol": "HTTPS", "tls": {"certificateRefs": [{"name": "gw-tls"}]}},
+                    {"name": "http", "port": 80, "protocol": "HTTP"}
+                ]
+            }
+        }))],
+    );
+    let mut def_snap = RuntimeSnapshot::empty(vec![
+        Listener::for_test("127.0.0.1:18080", false),
+        Listener::for_test("127.0.0.1:18443", true),
+    ]);
+    def_snap
+        .gateway_ports
+        .insert((false, 80), "127.0.0.1:18080".parse().unwrap());
+    def_snap
+        .gateway_ports
+        .insert((true, 443), "127.0.0.1:18443".parse().unwrap());
+    let (b_def, _) = build(
+        &r_def,
+        &opts,
+        &Shared::for_test(def_snap),
+        History::default(),
+    );
+    let def_ls = b_def
+        .updates
+        .iter()
+        .find(|u| u.kind == "Gateway")
+        .unwrap()
+        .status["listeners"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(def_ls[0]["conditions"][0]["reason"], "NoValidCACertificate");
+    assert_eq!(
+        def_ls[0]["conditions"][1]["reason"],
+        "InvalidCACertificateRef"
+    );
+    assert_eq!(def_ls[1]["conditions"][0]["status"], "True");
+    assert_eq!(def_ls[1]["conditions"][1]["status"], "True");
+    assert_eq!(def_ls[1]["conditions"][2]["status"], "True");
+    assert!(b_def.snapshot.ready);
 }

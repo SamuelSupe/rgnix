@@ -167,17 +167,14 @@ fn matches_selector(s: &Val, ls: &BTreeMap<String, String>) -> bool {
     let me = is_null_or(s.get("matchExpressions"), f_me);
     keys_only(s, "matchLabels matchExpressions") && ml && me
 }
-pub(super) fn validate_gateway_tls_spec(t: &Val, ls: &[Val]) -> bool {
+pub(super) fn validate_gateway_tls_spec(t: &Val, _ls: &[Val]) -> bool {
     let val = |v: &Val| keys_only(v, "validation") && v["validation"].is_object();
     let pp = |v: &Val| {
         let mut ps = BTreeSet::new();
         let mut ok = |it: &Val| -> Option<bool> {
             let p = u16::try_from(it["port"].as_u64()?).ok()?;
-            let nh = |l: &Val| {
-                l["port"].as_u64() == Some(u64::from(p)) && text(l, "protocol", "") != "HTTPS"
-            };
             let k = p > 0 && keys_only(it, "port tls") && ps.insert(p);
-            Some(k && val(&it["tls"]) && !ls.iter().any(nh))
+            Some(k && val(&it["tls"]))
         };
         let all = |a: &Vec<Val>| a.iter().all(|it| ok(it) == Some(true));
         v.as_array().is_some_and(all)
