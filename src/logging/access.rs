@@ -42,6 +42,8 @@ pub(crate) struct AccessJsonFields<'a> {
     pub pair_id: &'a str,
     pub script_decision: &'a str,
     pub script_reason: &'a str,
+    pub git_commit: &'a str,
+    pub warmup: bool,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -67,7 +69,7 @@ impl Default for Policy {
     }
 }
 impl Policy {
-    pub const ALLOWED_FIELDS: [&'static str; 29] = [
+    pub const ALLOWED_FIELDS: [&'static str; 31] = [
         "timestamp",
         "client",
         "method",
@@ -97,6 +99,8 @@ impl Policy {
         "service_version",
         "traffic_type",
         "variant",
+        "git_commit",
+        "warmup",
     ];
     pub fn validate_fields(&self) -> Result<()> {
         ensure!(
@@ -320,6 +324,8 @@ impl Policy {
         const BIT_SERVICE_VERSION: u32 = 1 << 26;
         const BIT_TRAFFIC_TYPE: u32 = 1 << 27;
         const BIT_VARIANT: u32 = 1 << 28;
+        const BIT_GIT_COMMIT: u32 = 1 << 29;
+        const BIT_WARMUP: u32 = 1 << 30;
         let include = |bit: u32| !FILTERED || (mask & bit) != 0;
         macro_rules! field_prefix {
             ($key:expr) => {{
@@ -353,6 +359,7 @@ impl Policy {
             BIT_CLIENT => "client" => client_str,
             BIT_CONFIG => "config" => f.config,
             BIT_EXP_ID => "exp_id" => f.exp_id,
+            BIT_GIT_COMMIT => "git_commit" => f.git_commit,
         );
         if include(BIT_GRPC_STATUS) {
             field_prefix!("grpc_status");
@@ -414,6 +421,10 @@ impl Policy {
             BIT_USER_AGENT => "user_agent" => f.user_agent,
             BIT_VARIANT => "variant" => f.variant,
         );
+        if include(BIT_WARMUP) {
+            field_prefix!("warmup");
+            out.push_str(if f.warmup { "true" } else { "false" });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -684,6 +695,8 @@ mod tests {
             pair_id: "pair-1",
             script_decision: "pass",
             script_reason: "ok\"\\line\n",
+            git_commit: "deadbeef",
+            warmup: false,
         }
     }
 
@@ -718,6 +731,8 @@ mod tests {
             "pair_id": f.pair_id,
             "script_decision": f.script_decision,
             "script_reason": f.script_reason,
+            "git_commit": f.git_commit,
+            "warmup": f.warmup,
         })
     }
 

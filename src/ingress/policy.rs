@@ -205,10 +205,42 @@ pub(crate) fn parse(
                     response_headers: value
                         .split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
                         .collect(),
                     ..Default::default()
                 };
                 auth.validate()?;
+            }
+            "auth-method" => {
+                ensure!(
+                    matches!(
+                        value.trim().to_ascii_uppercase().as_str(),
+                        "GET" | "POST" | "HEAD"
+                    ),
+                    "auth-method expects GET, POST, or HEAD"
+                );
+            }
+            "auth-forward-headers" => {
+                let auth = crate::security::External {
+                    url: "http://auth/".into(),
+                    timeout: Duration::from_secs(3),
+                    forward_headers: value
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    ..Default::default()
+                };
+                auth.validate()?;
+            }
+            "auth-ca-secret" => {
+                ensure!(
+                    crate::tenancy::dns_subdomain_name(value.trim()),
+                    "invalid auth-ca-secret name"
+                );
+            }
+            "auth-server-name" => {
+                crate::upstream::validate_server_name(value.trim())?;
             }
             "balance" => {
                 upstream.balance = backend::Balance::parse(value)?;
@@ -551,9 +583,30 @@ pub(crate) fn apply_resources(
         );
         let endpoints = backend.endpoints.iter().map(|e| e.address).collect();
         let address = backend.endpoints[0].address;
-        let scheme = if use_tls { "https" } else { "http" };
+        let server_name = if use_tls {
+            let name = values
+                .get("rgnix.io/auth-server-name")
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| backend.hostname.clone());
+            Some(name)
+        } else {
+            None
+        };
+        let ca_pem = if let Some(secret_name) = values.get("rgnix.io/auth-ca-secret") {
+            let bytes =
+                secret_indexed(resources, backends, namespace, secret_name.trim(), "ca.crt")
+                    .with_context(|| format!("auth-ca-secret {secret_name} missing ca.crt"))?;
+            Some(String::from_utf8(bytes.to_vec()).context("auth-ca-secret ca.crt must be UTF-8")?)
+        } else {
+            None
+        };
+        let url = if let Some(sn) = &server_name {
+            format!("https://{sn}:{}{path}", address.port())
+        } else {
+            format!("http://{address}{path}")
+        };
         let auth = crate::security::External {
-            url: format!("{scheme}://{address}{path}"),
+            url,
             endpoints,
             pool: Some(std::sync::Arc::new(backend)),
             timeout: values
@@ -566,10 +619,24 @@ pub(crate) fn apply_resources(
                 .map(|v| {
                     v.split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
                         .collect()
                 })
                 .unwrap_or_default(),
-            ..Default::default()
+            method: values
+                .get("rgnix.io/auth-method")
+                .map(|v| v.trim().to_ascii_uppercase()),
+            forward_headers: values
+                .get("rgnix.io/auth-forward-headers")
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            server_name,
+            ca_pem,
         };
         auth.validate()?;
         settings.security.external = Some(auth);
@@ -658,6 +725,7 @@ pub(crate) fn dependencies(
         "upstream-client-secret",
         "client-ca-secret",
         "jwt-secret",
+        "auth-ca-secret",
     ] {
         if let Some(name) = values.get(&format!("rgnix.io/{key}")) {
             secrets.insert((namespace.into(), name.clone()));

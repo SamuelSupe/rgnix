@@ -876,8 +876,8 @@ SecRule REQUEST_URI "@beginsWith /after" "id:104,phase:1,deny"
         .find(|r| r.id == "modsec-102")
         .unwrap();
     assert_eq!(r102.pattern, r"trailing_bs\\");
-    // Unclosed quote emits warning without breaking subsequent Rule 104
-    assert!(tr.findings.iter().any(|f| f.severity == "warning"));
+    // Unclosed quote emits blocker without breaking subsequent Rule 104
+    assert!(tr.findings.iter().any(|f| f.severity == "blocker"));
     assert!(tr.custom_rules.iter().any(|r| r.id == "modsec-104"));
 }
 

@@ -233,6 +233,9 @@ pub enum Command {
         /// Optional Server-Side Apply fieldManager and `managed-by` label override (defaults to `rgnix-operator`).
         #[arg(long, env = "RGNIX_OPERATOR_FIELD_MANAGER")]
         field_manager: Option<String>,
+        /// Optional XDP/eBPF ban Unix socket path forwarded to provisioned data-plane Pods (`--ebpf-ban-socket`).
+        #[arg(long, env = "RGNIX_DATA_PLANE_EBPF_BAN_SOCKET")]
+        data_plane_ebpf_ban_socket: Option<String>,
     },
     /// Run a pre-provisioned Gateway API data plane bound to namespace/name.
     Gateway {
@@ -520,7 +523,7 @@ pub enum DefenseCommand {
         against: PathBuf,
     },
     Verify {
-        #[arg(long)]
+        #[arg(short = 'f', long)]
         file: PathBuf,
         #[arg(long)]
         gateway_policy: Option<PathBuf>,
@@ -632,7 +635,7 @@ pub enum DefenseCommand {
         pattern: String,
         #[arg(long, default_value_t = 10)]
         score: u32,
-        #[arg(long, default_value = "high")]
+        #[arg(long, default_value = "medium")]
         severity: String,
         #[arg(long)]
         case_insensitive: bool,
@@ -792,12 +795,15 @@ pub enum DefenseTaintCommand {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
-    /// Emergency untaint/unban a false-positive IP (or all entries) via Admin API.
+    /// Emergency untaint/unban a false-positive IP, single composite/cookie actor (`--disc`), or all entries via Admin API.
     Clear {
         #[command(flatten)]
         admin: AdminClientArgs,
         #[arg(long)]
         ip: Option<String>,
+        /// Optional composite/cookie actor discriminator hash (decimal u64 or 0x hex) to untaint a single actor behind shared NAT.
+        #[arg(long)]
+        disc: Option<String>,
         #[arg(long)]
         route_hash: Option<u64>,
         #[arg(long)]
@@ -872,6 +878,7 @@ pub fn run_with_extensions(
             data_plane_binary_name,
             controller_name,
             field_manager,
+            data_plane_ebpf_ban_socket,
         } => {
             if let Some(sel) = secret_label_selector.as_deref() {
                 crate::gateway::validate_secret_label_selector(sel)?;
@@ -900,6 +907,7 @@ pub fn run_with_extensions(
                 data_plane_binary_name,
                 controller_name,
                 field_manager,
+                data_plane_ebpf_ban_socket,
                 ..Default::default()
             };
             if let Some(img) = data_plane_image {
@@ -1037,11 +1045,7 @@ pub fn run_with_extensions(
             live_auth,
         } => {
             let snapshot = config::load(&path, &Compiler::new()?, 1)?;
-            let bytes = std::fs::read(request)?;
-            anyhow::ensure!(
-                bytes.len() <= 1024 * 1024,
-                "simulation fixture exceeds 1 MiB"
-            );
+            let bytes = crate::controls::read_bounded(&request, 1024 * 1024)?;
             print_json(
                 &tokio::runtime::Runtime::new()?.block_on(crate::diagnostics::simulate(
                     &snapshot,
@@ -1264,16 +1268,17 @@ pub fn run_with_extensions(
                     .map(script::read_source)
                     .transpose()?
                     .unwrap_or_default();
+                let max_cfg = crate::script::config::max_plugin_config_bytes();
                 let report = script::agent::verify_rgl(script::agent::VerifyInput {
                     source: src,
-                    params: read_json(params.as_deref(), 256 * 1024)?,
+                    params: read_json(params.as_deref(), max_cfg)?,
                     contract: read_json(contract.as_deref(), 4 * 1024 * 1024)?,
                     strict,
                     tests: read_json(tests.as_deref(), 4 * 1024 * 1024)?,
                     fuzz_cases: fuzz,
                     max_fuel_pct,
                     before_source: before.as_deref().map(script::read_source).transpose()?,
-                    before_params: read_json(before_params.as_deref(), 256 * 1024)?,
+                    before_params: read_json(before_params.as_deref(), max_cfg)?,
                     corpus: corpus
                         .as_deref()
                         .map(|p| {
@@ -1331,6 +1336,7 @@ pub fn run_with_extensions(
         } => {
             if require_pqc {
                 crate::tls_policy::CryptoCapabilities::detect().verify_require_pqc()?;
+                crate::tls_policy::set_control_require_pqc(true);
             }
             let compiler = Compiler::new()?;
             let snapshot = config::bundle::Bundle::load(&path, &compiler, 1)?;
@@ -1790,16 +1796,26 @@ fn run_defense_command(
                 DefenseTaintCommand::Clear {
                     admin,
                     ip,
+                    disc,
                     route_hash,
                     all,
                     reason,
                 } => {
+                    let disc_val = disc
+                        .as_deref()
+                        .map(cli::parse_discriminator_hash)
+                        .transpose()?;
                     let g =
                         WriteGuard::cli_default(false, None).with_audit_sink(audit_sink.clone());
                     let target = if all {
                         "all".to_owned()
                     } else {
-                        ip.clone().unwrap_or_else(|| "unknown".into())
+                        match (ip.as_deref(), disc_val) {
+                            (Some(i), Some(d)) => format!("{i}#disc:{d}"),
+                            (Some(i), None) => i.to_owned(),
+                            (None, Some(d)) => format!("disc:{d}"),
+                            (None, None) => "unknown".into(),
+                        }
                     };
                     let detail = reason.as_deref().unwrap_or("cli-taint-clear");
                     let _ = cli::record_defense_audit(
@@ -1809,11 +1825,12 @@ fn run_defense_command(
                         "attempt",
                         Some(detail),
                     );
-                    let res = cli::admin_taint_clear_with_reason(
+                    let res = cli::admin_taint_clear_full(
                         &admin.admin_url,
                         admin.token_file.as_deref(),
                         admin.ca_file.as_deref(),
                         ip.as_deref(),
+                        disc_val,
                         route_hash,
                         all,
                         reason.as_deref(),
@@ -1981,6 +1998,8 @@ fn run_defense_command(
             PatchOp::RemoveExclusion {
                 path_prefix,
                 target,
+                rule_ids: None,
+                rulesets: None,
             },
         ),
         DefenseCommand::AddDecoy {
@@ -2029,11 +2048,17 @@ fn run_defense_command(
                     enabled,
                     scope,
                     inherit_gateway_taint,
+                    key_mode: None,
+                    key_header: None,
+                    key_cookie: None,
                     ttl,
                     trap_score,
                     ban_score,
+                    multi_class_trap_threshold: None,
+                    no_xdp_ban_cidrs: None,
                     xdp_ban_enabled,
                     xdp_ban_ttl,
+                    response_feedback: None,
                 },
             )
         }

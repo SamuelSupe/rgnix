@@ -345,25 +345,50 @@ fn serve_full<'a>(
         if advertise_h3
             && connection.tls
             && guard.ctx.snapshot.as_ref().is_some_and(|s| {
-                s.hyper
-                    .as_ref()
-                    .is_some_and(|p| p.quic.contains_key(&listener.address))
+                s.hyper.as_ref().is_some_and(|p| {
+                    p.quic.contains_key(&listener.address)
+                        && (p.http3_all
+                            || guard.ctx.route.as_ref().is_some_and(|r| r.settings.http3))
+                })
             })
             && !response.headers().contains_key("alt-svc")
         {
             static H3_ALT_SVC_MA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            static H3_ALT_SVC_PORT: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+            static H3_ALT_SVC_PORTS: std::sync::OnceLock<(
+                Option<u16>,
+                std::collections::BTreeMap<u16, u16>,
+            )> = std::sync::OnceLock::new();
             let ma = *H3_ALT_SVC_MA.get_or_init(|| {
                 crate::runtime::env_parse_clamped("RGNIX_H3_ALT_SVC_MAX_AGE_SECS", 60u64, 0, 86_400)
             });
             if ma > 0 {
-                let advertised_port = (*H3_ALT_SVC_PORT.get_or_init(|| {
-                    std::env::var("RGNIX_H3_ALT_SVC_PORT")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u16>().ok())
-                        .filter(|p| *p > 0)
-                }))
-                .unwrap_or(public_port);
+                let (global_port, per_listener) = H3_ALT_SVC_PORTS.get_or_init(|| {
+                    let mut global = None;
+                    let mut map = std::collections::BTreeMap::new();
+                    if let Ok(raw) = std::env::var("RGNIX_H3_ALT_SVC_PORT") {
+                        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some((local_s, pub_s)) = entry.split_once('=') {
+                                if let (Ok(lp), Ok(pp)) =
+                                    (local_s.trim().parse::<u16>(), pub_s.trim().parse::<u16>())
+                                    && lp > 0
+                                    && pp > 0
+                                {
+                                    map.insert(lp, pp);
+                                }
+                            } else if let Ok(pp) = entry.parse::<u16>()
+                                && pp > 0
+                            {
+                                global = Some(pp);
+                            }
+                        }
+                    }
+                    (global, map)
+                });
+                let advertised_port = per_listener
+                    .get(&listener.address.port())
+                    .copied()
+                    .or(*global_port)
+                    .unwrap_or(public_port);
                 let alt_svc = if advertised_port == 443 && ma == 60 {
                     http::HeaderValue::from_static("h3=\":443\"; ma=60")
                 } else {

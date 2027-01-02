@@ -61,6 +61,9 @@ pub enum Command {
         /// Populate all 8 built-in OWASP rulesets when no explicit attack tags are present.
         #[arg(long)]
         enable_owasp_defaults: bool,
+        /// Allow writing a partial SecurityPolicy even when Include/syntax/capacity blockers are present.
+        #[arg(long)]
+        allow_partial: bool,
     },
     /// Compare observable offline simulation results for a JSON array of request fixtures.
     Compare {
@@ -131,7 +134,8 @@ pub fn run_with_extensions(
             target_kind,
             target_name,
             enable_owasp_defaults,
-        } => modsec::convert(
+            allow_partial,
+        } => modsec::convert_with_options(
             &file,
             output.as_deref(),
             &name,
@@ -139,6 +143,7 @@ pub fn run_with_extensions(
             &target_kind,
             &target_name,
             enable_owasp_defaults,
+            allow_partial,
         )?,
         Command::History {
             history_dir,

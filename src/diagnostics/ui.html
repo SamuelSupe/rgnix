@@ -46,8 +46,23 @@
     $('topoSvg').replaceChildren(root);
   }
   function renderRoutes(t) {
-    const q = ($('routeFilter').value || '').toLowerCase(), rs = (t?.nodes || []).filter(n => n.kind === 'route' && (!q || JSON.stringify(n).toLowerCase().includes(q))), bes = S.backends && typeof S.backends === 'object' ? Object.entries(S.backends) : [];
-    $('routesBox').replaceChildren(tbl(['Route ID', 'Hosts / Path', 'Features', 'Namespace'], rs.map(r => el('tr', null, td(r.route_id, 'mono'), td(`${(r.hosts || []).join(', ')} ${r.label || ''}`.trim(), 'mono'), td([r.cors && tag('CORS', 'observe'), r.waf_mode && tag('WAF:' + r.waf_mode, r.waf_mode), r.rate_scope && tag('RL:' + r.rate_scope), r.has_experiment && tag('Experiment', 'observe'), r.has_script && tag('RGL/Wasm')].filter(Boolean)), td(r.namespace || '-', 'mono'))), 'No matching routes.'));
+    const q = ($('routeFilter').value || '').toLowerCase(), bes = S.backends && typeof S.backends === 'object' ? Object.entries(S.backends) : [];
+    let rs;
+    if (Array.isArray(S.routes)) {
+      rs = [];
+      for (const h of S.routes) {
+        const hs = Array.isArray(h?.names) ? h.names : [];
+        for (const r of (Array.isArray(h?.routes) ? h.routes : [])) {
+          const st = r?.settings || {}, m = r?.match || {};
+          const path = typeof m === 'string' ? m : (m.Prefix || m.Exact || m.Regex || m.GatewayPrefix || m.IngressPrefix || Object.values(m)[0] || '');
+          const row = { route_id: r.id, hosts: hs, label: String(path), namespace: h.source || '-', cors: Boolean(st.cors), waf_mode: st.defense?.policy?.mode || null, rate_scope: st.traffic?.rate?.scope || null, has_experiment: Boolean(st.experiment?.declarative || st.experiment?.experimentId), has_script: Boolean(r.script) };
+          if (!q || JSON.stringify(row).toLowerCase().includes(q)) rs.push(row);
+        }
+      }
+    } else {
+      rs = (t?.nodes || []).filter(n => n.kind === 'route' && (!q || JSON.stringify(n).toLowerCase().includes(q)));
+    }
+    $('routesBox').replaceChildren(tbl(['Route ID', 'Hosts / Path', 'Features', 'Namespace / Source'], rs.map(r => el('tr', null, td(r.route_id, 'mono'), td(`${(r.hosts || []).join(', ')} ${r.label || ''}`.trim(), 'mono'), td([r.cors && tag('CORS', 'observe'), r.waf_mode && tag('WAF:' + r.waf_mode, r.waf_mode), r.rate_scope && tag('RL:' + r.rate_scope), r.has_experiment && tag('Experiment', 'observe'), r.has_script && tag('RGL/Wasm')].filter(Boolean)), td(r.namespace || '-', 'mono'))), 'No matching routes.'));
     $('backendsBox').replaceChildren(tbl(['Backend', 'TLS', 'Healthy / Total', 'Endpoints'], bes.map(([name, info]) => { const eps = Array.isArray(info?.endpoints) ? info.endpoints : [], ok = e => !e.ejected && e.active_health !== false && (e.weight ?? 1) > 0; return el('tr', null, td(name, 'mono'), td(info?.tls ? tag('TLS', 'ok') : 'plain'), td(`${eps.filter(ok).length}/${eps.length}`, 'mono'), td(eps.map(e => `${e.address}(${ok(e) ? 'ok' : 'down'},active=${e.active ?? 0})`).join(', ') || '-', 'mono')); }), 'No backends configured.'));
   }
   function renderRollouts(t) {

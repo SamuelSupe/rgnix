@@ -207,15 +207,100 @@ impl IdentityPolicy {
             && self.trusts(peer)
             && proxy.is_none_or(|p| self.trusts(p));
         if trust_l7_proto {
-            let mut values = headers.get_all("x-forwarded-proto").iter();
-            if let Some(value) = values.next().and_then(|v| v.to_str().ok())
-                && values.next().is_none()
-                && matches!(value, "http" | "https")
+            if self.header == "forwarded"
+                && let Some(proto) = self.resolve_forwarded_proto(headers)
             {
-                return value;
+                return proto;
+            }
+            if let Some(proto) = self.resolve_xfp_proto(headers) {
+                return proto;
             }
         }
         if tls { "https" } else { "http" }
+    }
+
+    fn resolve_forwarded_proto(&self, headers: &http::HeaderMap) -> Option<&'static str> {
+        let values: Vec<&http::HeaderValue> = headers.get_all("forwarded").iter().collect();
+        if values.is_empty() {
+            return None;
+        }
+        let mut last_proto: Option<&'static str> = None;
+        let mut inspected_hops = 0usize;
+        let mut inspected_bytes = 0usize;
+        for value in values.into_iter().rev() {
+            let elements = split_quoted(value.as_bytes(), b',').ok()?;
+            for hop in elements.into_iter().rev() {
+                inspected_bytes = inspected_bytes.saturating_add(hop.len());
+                inspected_hops += 1;
+                if inspected_bytes > 8192 || inspected_hops > 64 {
+                    return None;
+                }
+                let hop_str = std::str::from_utf8(hop).ok()?;
+                if let Some(proto) = parse_forwarded_proto(hop_str) {
+                    last_proto = Some(proto);
+                }
+                let addr = parse_forwarded_for(hop_str)
+                    .ok()
+                    .and_then(|s| parse_address(s.trim_matches('"')));
+                if !self.recursive || !addr.is_some_and(|a| self.trusts(a)) {
+                    return last_proto;
+                }
+            }
+        }
+        last_proto
+    }
+
+    fn resolve_xfp_proto(&self, headers: &http::HeaderMap) -> Option<&'static str> {
+        let values: Vec<&http::HeaderValue> = headers.get_all("x-forwarded-proto").iter().collect();
+        if values.is_empty() {
+            return None;
+        }
+        let mut hops = Vec::new();
+        for v in values {
+            let s = v.to_str().ok()?;
+            for part in s.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    return None;
+                }
+                let norm = if p.eq_ignore_ascii_case("https") {
+                    "https"
+                } else if p.eq_ignore_ascii_case("http") {
+                    "http"
+                } else {
+                    return None;
+                };
+                hops.push(norm);
+                if hops.len() > 64 {
+                    return None;
+                }
+            }
+        }
+        if hops.is_empty() {
+            return None;
+        }
+        if !self.recursive || hops.len() == 1 {
+            return hops.last().copied();
+        }
+        // Under recursive multi-hop forwarding, align hop depth with trusted XFF entries when
+        // available; otherwise use the outermost trusted proxy's proto (first element if all
+        // intermediate XFF hops are trusted, else rightmost untrusted boundary).
+        let xff_addrs: Vec<IpAddr> = headers
+            .get_all(self.header.as_str())
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .filter_map(|h| parse_address(h.trim().trim_matches('"')))
+            .collect();
+        if xff_addrs.len() == hops.len() {
+            for idx in (0..xff_addrs.len()).rev() {
+                if !self.trusts(xff_addrs[idx]) {
+                    return Some(hops[idx]);
+                }
+            }
+            return hops.first().copied();
+        }
+        hops.last().copied()
     }
 }
 
@@ -281,6 +366,32 @@ fn parse_forwarded_for(hop: &str) -> std::result::Result<String, ()> {
         }
     }
     found.ok_or(())
+}
+
+fn parse_forwarded_proto(hop: &str) -> Option<&'static str> {
+    let mut found: Option<&'static str> = None;
+    for param in split_quoted(hop.as_bytes(), b';').ok()? {
+        let param = std::str::from_utf8(param).ok()?.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let (k, v) = param.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("proto") {
+            if found.is_some() {
+                return None;
+            }
+            let raw = v.trim().trim_matches('"');
+            let norm = if raw.eq_ignore_ascii_case("https") {
+                "https"
+            } else if raw.eq_ignore_ascii_case("http") {
+                "http"
+            } else {
+                return None;
+            };
+            found = Some(norm);
+        }
+    }
+    found
 }
 
 fn parse_address(value: &str) -> Option<IpAddr> {

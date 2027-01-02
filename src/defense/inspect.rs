@@ -56,7 +56,13 @@ pub(crate) fn classify_body(
     if duplicate {
         return BodyKind::Raw;
     }
-    if c.fast_json_ct && ct.len() >= 16 && ct[..16].eq_ignore_ascii_case(b"application/json") {
+    if c.fast_json_ct
+        && ct.len() >= 16
+        && ct[..16].eq_ignore_ascii_case(b"application/json")
+        && ct
+            .get(16)
+            .is_none_or(|&b| b == b';' || b.is_ascii_whitespace())
+    {
         return BodyKind::Json;
     }
     classify_body_slow(c, ct)
@@ -132,7 +138,12 @@ impl<'a> EvalState<'a> {
         if self.hits.len() < MAX_HITS_PER_REQUEST {
             let (ruleset, severity) = (waf::ALL_RULESETS[rs].into(), Severity::from_score(sc));
             let field = Self::format_target(target.0, target.1);
-            let sample = forensic::redact_hit_sample(&field, s, 200);
+            let sample = forensic::redact_hit_sample_with_extra(
+                &field,
+                s,
+                200,
+                &self.c.policy.forensic.extra_redact_headers,
+            );
             self.hits.push(RuleHit {
                 id,
                 ruleset,
@@ -242,7 +253,12 @@ impl<'a> EvalState<'a> {
                     self.tags.insert("custom");
                     if self.hits.len() < MAX_HITS_PER_REQUEST {
                         let field = Self::format_target(pfx, key);
-                        let sample = forensic::redact_hit_sample(&field, dec, 200);
+                        let sample = forensic::redact_hit_sample_with_extra(
+                            &field,
+                            dec,
+                            200,
+                            &self.c.policy.forensic.extra_redact_headers,
+                        );
                         self.hits.push(RuleHit {
                             id: r.spec.id.clone(),
                             ruleset: "custom".into(),
@@ -335,11 +351,21 @@ impl<'a> EvalState<'a> {
         name_pfx: &str,
         val_pfx: &str,
         hpp_hit: bool,
-    ) {
+    ) -> bool {
         let mut overflowed = false;
+        let mut raw_needed = memchr::memchr(b'=', bytes).is_none()
+            || bytes.windows(2).any(|w| w == b"&&")
+            || bytes.split(|&b| b == b'&').any(|seg| {
+                !seg.is_empty()
+                    && match memchr::memchr(b'=', seg) {
+                        None | Some(0) => true,
+                        Some(_) => false,
+                    }
+            });
         for (i, (key, val)) in url::form_urlencoded::parse(bytes).enumerate() {
             if i >= waf::max_extracted_fields() {
                 overflowed = true;
+                raw_needed = true;
                 self.tags.insert("hpp_overflow");
                 if hpp_hit {
                     self.emit_field_overflow(
@@ -371,6 +397,7 @@ impl<'a> EvalState<'a> {
             // so `+`-encoded form payloads past field 128 decode spaces before SQLi/XSS lexing.
             self.inspect_raw_windowed(FieldKind::FormArg, "body", &txt, false);
         }
+        raw_needed
     }
     /// Zero-DOM streaming JSON WAF inspector: borrows keys & string values directly from
     /// input bytes without allocating `serde_json::Value` maps/strings, while also inspecting
@@ -1309,7 +1336,10 @@ fn inspect_multipart_body(
             acc.last_header = LastHeader::None;
             if is_closing {
                 state = State::Preamble;
-                break;
+                if boundary.is_some() {
+                    break;
+                }
+                continue;
             }
             state = State::Headers;
             continue;
@@ -1441,14 +1471,25 @@ pub(crate) fn evaluate_slow_waf(
     if !req.query.is_empty()
         && (has_c || !waf::is_strictly_clean(req.query.as_bytes(), CleanMode::Query, e))
     {
-        st.inspect_raw_windowed(FieldKind::QueryRaw, "query", &req.query, !has_c);
-        st.inspect_form(
+        let raw_needed = st.inspect_form(
             req.query.as_bytes(),
             FieldKind::QueryArg,
             "arg_name:",
             "arg:",
             true,
         );
+        let custom_targets_raw_query = has_c
+            && c.custom_rules
+                .iter()
+                .any(|r| r.spec.targets.iter().any(|t| t == "query"));
+        if raw_needed || custom_targets_raw_query {
+            st.inspect_raw_windowed(
+                FieldKind::QueryRaw,
+                "query",
+                &req.query,
+                !has_c && raw_needed,
+            );
+        }
     }
     let (mut ct_hdr, mut ct_count, chk_scan, mut saw_host_hdr, mut req_enc, mut unsupported_enc) = (
         None::<Cow<'_, str>>,
@@ -1843,9 +1884,13 @@ impl CustomFastPrefilter {
                 mask |= 1 << 1;
             } else if t == "header" || t.starts_with("header:") {
                 mask |= 1 << 2;
-            } else if t == "cookie" {
+            } else if t == "cookie" || t.starts_with("cookie:") {
                 mask |= 1 << 3;
-            } else if t == "body" || t.starts_with("json:") {
+            } else if t == "body"
+                || t.starts_with("json:")
+                || t.starts_with("form:")
+                || t.starts_with("multipart:")
+            {
                 mask |= 1 << 4;
             } else {
                 mask |= 0x1f;
@@ -1951,7 +1996,7 @@ fn has_canary_cookie_candidate(c: &CompiledDefense, req: &RequestData) -> bool {
         && req
             .headers
             .iter_all("cookie")
-            .any(|v| v.contains(gossip::canary_prefix()))
+            .any(|v| v.contains(c.effective_canary_prefix()))
 }
 
 #[inline]
@@ -1960,6 +2005,55 @@ fn policy_watermark_parts(c: &CompiledDefense) -> (&str, &memchr::memmem::Finder
         (Some(pfx), Some(f)) => (pfx.as_str(), f),
         _ => (persona::watermark_prefix(), persona::watermark_finder()),
     }
+}
+
+#[inline]
+fn body_has_percent_encoded_prefix_byte(slice: &[u8], pfx: &[u8]) -> bool {
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pos in memchr::memchr_iter(b'%', slice) {
+        if pos + 2 < slice.len()
+            && let (Some(hi), Some(lo)) = (hex_val(slice[pos + 1]), hex_val(slice[pos + 2]))
+        {
+            let b = (hi << 4) | lo;
+            if pfx.contains(&b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_single_content_encoding(req: &RequestData) -> RequestEncoding {
+    let mut enc = RequestEncoding::Identity;
+    for raw in req.headers.iter_all("content-encoding") {
+        for tok in raw.split(',') {
+            let t = tok.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            let parsed = if t.eq_ignore_ascii_case("gzip") || t.eq_ignore_ascii_case("x-gzip") {
+                RequestEncoding::Gzip
+            } else if t.eq_ignore_ascii_case("deflate") {
+                RequestEncoding::Deflate
+            } else if t.eq_ignore_ascii_case("br") {
+                RequestEncoding::Brotli
+            } else {
+                RequestEncoding::Unsupported
+            };
+            enc = match enc {
+                RequestEncoding::Identity => parsed,
+                _ => RequestEncoding::Stacked,
+            };
+        }
+    }
+    enc
 }
 
 #[inline]
@@ -1985,14 +2079,23 @@ fn has_watermark_candidate_req(c: &CompiledDefense, req: &RequestData) -> bool {
     }
     let (pfx, finder) = policy_watermark_parts(c);
     let pfx_len = pfx.len();
-    if query_has_watermark_candidate(&req.query, pfx_len, finder) {
+    if query_has_watermark_candidate(&req.path, pfx_len, finder)
+        || query_has_watermark_candidate(&req.query, pfx_len, finder)
+    {
         return true;
     }
     let mut found = false;
+    let mut has_compressed_body = false;
     req.headers.visit_all(|name, val| {
+        if name == "content-encoding"
+            && !val.trim().is_empty()
+            && !val.trim().eq_ignore_ascii_case("identity")
+        {
+            has_compressed_body = true;
+        }
         if !found
             && (persona::bytes_contain_prefix_with_finder(val.as_bytes(), pfx_len, finder)
-                || (name == "authorization"
+                || (matches!(name, "authorization" | "proxy-authorization")
                     && persona::basic_auth_contains_watermark(val, pfx_len, finder)))
         {
             found = true;
@@ -2002,9 +2105,20 @@ fn has_watermark_candidate_req(c: &CompiledDefense, req: &RequestData) -> bool {
         return true;
     }
     if let Some(body) = &req.body
-        && persona::bytes_contain_prefix_with_finder(&body.bytes, pfx_len, finder)
+        && !body.bytes.is_empty()
     {
-        return true;
+        if has_compressed_body {
+            return true;
+        }
+        let cap = body.bytes.len().min(crate::body::max_inspect_bytes());
+        let slice = &body.bytes[..cap];
+        if persona::bytes_contain_prefix_with_finder(slice, pfx_len, finder)
+            || (slice.len() <= 65_536
+                && body_has_percent_encoded_prefix_byte(slice, pfx.as_bytes()))
+            || slice.windows(2).any(|w| w == b"\\u")
+        {
+            return true;
+        }
     }
     false
 }
@@ -2015,10 +2129,76 @@ fn has_watermark_candidate_http(c: &CompiledDefense, headers: &http::HeaderMap) 
     let pfx_len = pfx.len();
     headers.iter().any(|(name, v)| {
         persona::bytes_contain_prefix_with_finder(v.as_bytes(), pfx_len, finder)
-            || (*name == http::header::AUTHORIZATION
+            || ((*name == http::header::AUTHORIZATION
+                || *name == http::header::PROXY_AUTHORIZATION)
                 && v.to_str()
                     .is_ok_and(|s| persona::basic_auth_contains_watermark(s, pfx_len, finder)))
     })
+}
+
+fn find_watermark_in_json_value(
+    val: &serde_json::Value,
+    cluster_key: &[u8; 32],
+    pfx: &str,
+    finder: &memchr::memmem::Finder<'_>,
+    now_unix: u64,
+    max_age_secs: u64,
+    depth: usize,
+) -> Option<persona::WatermarkMatch> {
+    if depth >= 16 {
+        return None;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            if persona::bytes_contain_prefix_with_finder(s.as_bytes(), pfx.len(), finder) {
+                persona::find_verified_watermark_with_prefix(
+                    cluster_key,
+                    pfx,
+                    finder,
+                    s,
+                    now_unix,
+                    max_age_secs,
+                )
+            } else {
+                None
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().take(64).find_map(|item| {
+            find_watermark_in_json_value(
+                item,
+                cluster_key,
+                pfx,
+                finder,
+                now_unix,
+                max_age_secs,
+                depth + 1,
+            )
+        }),
+        serde_json::Value::Object(map) => map.iter().take(64).find_map(|(k, v)| {
+            if persona::bytes_contain_prefix_with_finder(k.as_bytes(), pfx.len(), finder)
+                && let Some(m) = persona::find_verified_watermark_with_prefix(
+                    cluster_key,
+                    pfx,
+                    finder,
+                    k,
+                    now_unix,
+                    max_age_secs,
+                )
+            {
+                return Some(m);
+            }
+            find_watermark_in_json_value(
+                v,
+                cluster_key,
+                pfx,
+                finder,
+                now_unix,
+                max_age_secs,
+                depth + 1,
+            )
+        }),
+        _ => None,
+    }
 }
 
 #[cold]
@@ -2032,31 +2212,33 @@ fn find_request_watermark(
 ) -> Option<(String, persona::WatermarkMatch)> {
     let (pfx, finder) = policy_watermark_parts(c);
     let pfx_len = pfx.len();
-    if persona::bytes_contain_prefix_with_finder(req.query.as_bytes(), pfx_len, finder)
-        && let Some(m) = persona::find_verified_watermark_with_prefix(
-            cluster_key,
-            pfx,
-            finder,
-            &req.query,
-            now_unix,
-            max_age_secs,
-        )
-    {
-        return Some(("query".into(), m));
-    }
-    if req.query.as_bytes().contains(&b'%') && req.query.len() <= 8192 {
-        let decoded = percent_encoding::percent_decode_str(&req.query).decode_utf8_lossy();
-        if persona::bytes_contain_prefix_with_finder(decoded.as_bytes(), pfx_len, finder)
+    for (field, raw_val) in [("path", req.path.as_str()), ("query", req.query.as_str())] {
+        if persona::bytes_contain_prefix_with_finder(raw_val.as_bytes(), pfx_len, finder)
             && let Some(m) = persona::find_verified_watermark_with_prefix(
                 cluster_key,
                 pfx,
                 finder,
-                decoded.as_ref(),
+                raw_val,
                 now_unix,
                 max_age_secs,
             )
         {
-            return Some(("query".into(), m));
+            return Some((field.into(), m));
+        }
+        if raw_val.as_bytes().contains(&b'%') && raw_val.len() <= 8192 {
+            let decoded = percent_encoding::percent_decode_str(raw_val).decode_utf8_lossy();
+            if persona::bytes_contain_prefix_with_finder(decoded.as_bytes(), pfx_len, finder)
+                && let Some(m) = persona::find_verified_watermark_with_prefix(
+                    cluster_key,
+                    pfx,
+                    finder,
+                    decoded.as_ref(),
+                    now_unix,
+                    max_age_secs,
+                )
+            {
+                return Some((field.into(), m));
+            }
         }
     }
     let mut hdr_hit: Option<(String, persona::WatermarkMatch)> = None;
@@ -2075,7 +2257,7 @@ fn find_request_watermark(
             )
         {
             hdr_hit = Some((format!("header:{name}"), m));
-        } else if name == "authorization"
+        } else if matches!(name, "authorization" | "proxy-authorization")
             && let Some(m) = persona::find_verified_watermark_in_basic_auth(
                 cluster_key,
                 pfx,
@@ -2085,26 +2267,83 @@ fn find_request_watermark(
                 max_age_secs,
             )
         {
-            hdr_hit = Some(("header:authorization:basic".into(), m));
+            hdr_hit = Some((format!("header:{name}:basic"), m));
         }
     });
     if hdr_hit.is_some() {
         return hdr_hit;
     }
     if let Some(body) = &req.body
-        && persona::bytes_contain_prefix_with_finder(&body.bytes, pfx_len, finder)
+        && !body.bytes.is_empty()
     {
-        let cap = body.bytes.len().min(65_536);
-        let text = String::from_utf8_lossy(&body.bytes[..cap]);
-        if let Some(m) = persona::find_verified_watermark_with_prefix(
-            cluster_key,
-            pfx,
-            finder,
-            text.as_ref(),
-            now_unix,
-            max_age_secs,
-        ) {
-            return Some(("body".into(), m));
+        let out_cap = match c.body_inspection {
+            Inspection::Prefix(n) | Inspection::Full(n) => n.min(crate::body::max_inspect_bytes()),
+            Inspection::Off => crate::body::max_inspect_bytes().min(65_536),
+        };
+        let enc = parse_single_content_encoding(req);
+        let decompressed: Option<Vec<u8>> = match enc {
+            RequestEncoding::Gzip | RequestEncoding::Deflate | RequestEncoding::Brotli => {
+                match decompress_request_body(enc, &body.bytes, out_cap, body.complete) {
+                    DecompressOutcome::Ok(buf)
+                    | DecompressOutcome::RatioExceeded(buf)
+                    | DecompressOutcome::Malformed(buf) => (!buf.is_empty()).then_some(buf),
+                }
+            }
+            _ => None,
+        };
+        let raw_cap = body.bytes.len().min(crate::body::max_inspect_bytes());
+        let slices: [&[u8]; 2] = [
+            &body.bytes[..raw_cap],
+            decompressed.as_deref().unwrap_or(&[]),
+        ];
+        for slice in slices {
+            if slice.is_empty() {
+                continue;
+            }
+            if persona::bytes_contain_prefix_with_finder(slice, pfx_len, finder) {
+                let text = String::from_utf8_lossy(slice);
+                if let Some(m) = persona::find_verified_watermark_with_prefix(
+                    cluster_key,
+                    pfx,
+                    finder,
+                    text.as_ref(),
+                    now_unix,
+                    max_age_secs,
+                ) {
+                    return Some(("body".into(), m));
+                }
+            }
+            // Also inspect percent-decoded form bodies and JSON-unescaped string payloads.
+            if slice.len() <= 65_536 && body_has_percent_encoded_prefix_byte(slice, pfx.as_bytes())
+            {
+                let decoded = percent_encoding::percent_decode(slice).decode_utf8_lossy();
+                if persona::bytes_contain_prefix_with_finder(decoded.as_bytes(), pfx_len, finder)
+                    && let Some(m) = persona::find_verified_watermark_with_prefix(
+                        cluster_key,
+                        pfx,
+                        finder,
+                        decoded.as_ref(),
+                        now_unix,
+                        max_age_secs,
+                    )
+                {
+                    return Some(("body".into(), m));
+                }
+            }
+            if slice.windows(2).any(|w| w == b"\\u")
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(slice)
+                && let Some(m) = find_watermark_in_json_value(
+                    &val,
+                    cluster_key,
+                    pfx,
+                    finder,
+                    now_unix,
+                    max_age_secs,
+                    0,
+                )
+            {
+                return Some(("body".into(), m));
+            }
         }
     }
     None
@@ -2178,7 +2417,7 @@ pub(crate) fn fast_check_clean(
         }
         let m = match (nb.len(), nb.first().copied().unwrap_or(0)) {
             (6, b'c') if name == "cookie" => {
-                if has_canary && val.contains(gossip::canary_prefix()) {
+                if has_canary && val.contains(c.effective_canary_prefix()) {
                     ovf = true;
                 }
                 Some((CleanMode::Cookie, 1u8 << 3))
@@ -2273,7 +2512,7 @@ pub(crate) fn extract_taint_discriminator(c: &CompiledDefense, req: &RequestData
             req.headers
                 .get("user-agent")
                 .filter(|s| !s.is_empty())
-                .map_or(0, taint::discriminator_hash),
+                .map_or(taint::DISC_MISSING_HEADER, taint::discriminator_hash),
             false,
         ),
         taint::TaintKeyMode::IpHeader => (
@@ -2281,22 +2520,25 @@ pub(crate) fn extract_taint_discriminator(c: &CompiledDefense, req: &RequestData
                 .as_deref()
                 .and_then(|h| req.headers.get(h))
                 .filter(|s| !s.is_empty())
-                .map_or(0, taint::discriminator_hash),
+                .map_or(taint::DISC_MISSING_HEADER, taint::discriminator_hash),
             false,
         ),
         taint::TaintKeyMode::Cookie => {
-            if let Some(val) = c
-                .policy
-                .taint
-                .key_cookie
-                .as_deref()
-                .and_then(|ck| req.headers.cookie(ck))
-                .filter(|s| !s.is_empty())
-            {
-                (taint::discriminator_hash(val), true)
-            } else {
-                (0, false)
+            if let Some(ck) = c.policy.taint.key_cookie.as_deref() {
+                for raw in req.headers.iter_all("cookie") {
+                    for part in raw.split(';') {
+                        if let Some((k, v)) = part.trim().split_once('=')
+                            && k.trim() == ck
+                        {
+                            let val = v.trim();
+                            if !val.is_empty() {
+                                return (taint::discriminator_hash(val), true);
+                            }
+                        }
+                    }
+                }
             }
+            (0, false)
         }
     }
 }
@@ -2317,7 +2559,7 @@ pub(crate) fn scan_http_header_flag(name: &http::HeaderName, value: &http::Heade
     };
     let mut flags = 0u8;
     if persona::bytes_contain_watermark_prefix(val.as_bytes())
-        || (*name == http::header::AUTHORIZATION
+        || ((*name == http::header::AUTHORIZATION || *name == http::header::PROXY_AUTHORIZATION)
             && persona::basic_auth_contains_watermark(
                 val,
                 persona::watermark_prefix().len(),
@@ -2381,7 +2623,7 @@ fn has_canary_cookie_candidate_http(c: &CompiledDefense, headers: &http::HeaderM
     !c.canary_cookie_names.is_empty()
         && headers.get_all(http::header::COOKIE).iter().any(|v| {
             v.to_str()
-                .map_or(true, |s| s.contains(gossip::canary_prefix()))
+                .map_or(true, |s| s.contains(c.effective_canary_prefix()))
         })
 }
 
@@ -2403,14 +2645,14 @@ pub(crate) fn extract_taint_discriminator_http(
     match c.policy.taint.key_mode {
         taint::TaintKeyMode::Ip => (0, false),
         taint::TaintKeyMode::IpUa => (
-            last_utf8("user-agent").map_or(0, taint::discriminator_hash),
+            last_utf8("user-agent").map_or(taint::DISC_MISSING_HEADER, taint::discriminator_hash),
             false,
         ),
         taint::TaintKeyMode::IpHeader => (
             c.key_header_lower
                 .as_deref()
                 .and_then(last_utf8)
-                .map_or(0, taint::discriminator_hash),
+                .map_or(taint::DISC_MISSING_HEADER, taint::discriminator_hash),
             false,
         ),
         taint::TaintKeyMode::Cookie => {
@@ -2517,7 +2759,7 @@ pub(crate) fn fast_check_clean_http(c: &CompiledDefense, view: &HttpDefenseView<
             }
             let m = match (nb.len(), nb.first().copied().unwrap_or(0)) {
                 (6, b'c') if name == "cookie" => {
-                    if has_canary && val.contains(gossip::canary_prefix()) {
+                    if has_canary && val.contains(c.effective_canary_prefix()) {
                         return false;
                     }
                     Some((CleanMode::Cookie, 1u8 << 3))
@@ -2614,7 +2856,12 @@ pub(crate) fn try_fast_allow_http(
     }
     if c.has_watermarked_decoys {
         let (pfx, finder) = policy_watermark_parts(c);
-        if query_has_watermark_candidate(view.query, pfx.len(), finder) {
+        if query_has_watermark_candidate(view.path, pfx.len(), finder)
+            || query_has_watermark_candidate(view.query, pfx.len(), finder)
+            || view
+                .raw_uri
+                .is_some_and(|u| query_has_watermark_candidate(u, pfx.len(), finder))
+        {
             return FastDefenseOutcome::FallbackSlow;
         }
         let has_wm = if c.custom_watermark_finder.is_some() {
@@ -2650,6 +2897,9 @@ pub(crate) fn try_fast_allow_http(
     if c.decoy_index
         .might_match_http(view.path, view.query, view.headers, pre_has_cookie)
     {
+        return FastDefenseOutcome::FallbackSlow;
+    }
+    if view.pre_scan.is_some_and(|p| (p & WAF_PRE_FALLBACK) != 0) {
         return FastDefenseOutcome::FallbackSlow;
     }
     let has_waf = !c.enabled_rulesets.is_empty() || !c.custom_rules.is_empty();
@@ -2933,7 +3183,12 @@ fn evaluate_slow(
                 if d.canary_cookie.is_none()
                     && let Some(cname) = extra_canary
                 {
-                    let token = gossip::sign_canary_token(tt.cluster_key(), cname, ts);
+                    let token = gossip::sign_canary_token_with_prefix(
+                        tt.cluster_key(),
+                        cname,
+                        ts,
+                        c.effective_canary_prefix(),
+                    );
                     let hdr = format!("{cname}={token}; Path=/; HttpOnly; SameSite=Lax");
                     reply.headers.push(("set-cookie".into(), hdr, true));
                 }
@@ -2988,12 +3243,13 @@ fn evaluate_slow(
             let mut matched_val: Option<String> = None;
             if req.headers.any_cookie(cname, |val| {
                 let candidate = val.trim_matches('"');
-                if gossip::verify_canary_token(
+                if gossip::verify_canary_token_with_prefix(
                     tt.cluster_key(),
                     cname,
                     candidate,
                     now_unix,
                     max_age,
+                    c.effective_canary_prefix(),
                 ) {
                     matched_val = Some(truncate_utf8(candidate, 64).into());
                     true
@@ -3059,10 +3315,11 @@ fn evaluate_slow(
         && let Some(f) = det.hits.first()
     {
         det.primary_field = Some(f.field.clone());
-        det.primary_sample = forensic::redact_sample(
+        det.primary_sample = forensic::redact_sample_with_extra(
             Some(f.field.as_str()),
             Some(f.sample.as_str()),
             v.capture_credentials,
+            &c.policy.forensic.extra_redact_headers,
         );
     }
     // In-gateway simulated writes (Shadow CRUD) for trapped actors so origin never sees writes.
@@ -3071,22 +3328,24 @@ fn evaluate_slow(
         && v.was_trapped
         && v.taint_level != TL::Banned
         && !c.policy.deception.shadow_writes.is_empty()
-        && let Some(rule) = c
-            .policy
-            .deception
-            .shadow_writes
-            .iter()
-            .find(|r| r.matches_path(&req.path))
+        && let Some(rule) = c.policy.deception.shadow_writes.iter().find(|r| {
+            r.matches_path_or_item(&req.path)
+                && (r.matches_write_method(&req.method)
+                    || (req.method.eq_ignore_ascii_case("GET") && r.allow_get_readback))
+        })
     {
+        let canon_addr = taint::parse_ip_fast(&req.remote_addr)
+            .map(|ip| crate::identity::canonical_ip(ip).to_string())
+            .unwrap_or_else(|| req.remote_addr.clone());
         let actor_key = if c.has_composite_taint_key {
             let (disc, cookie_only) = extract_taint_discriminator(c, req);
             if cookie_only {
                 format!("ck:{disc:x}")
             } else {
-                format!("{}:{disc:x}", req.remote_addr)
+                format!("{canon_addr}:{disc:x}")
             }
         } else {
-            req.remote_addr.clone()
+            canon_addr
         };
         if rule.matches_write_method(&req.method) {
             let ts = get_now_unix();
@@ -3126,13 +3385,18 @@ fn evaluate_slow(
             v.tags.insert("decoy");
             let det = v.details_mut();
             det.decoy_name = Some(format!("shadow-{}", rule.name));
+            let sample = truncate_utf8(&req.path, 256).to_owned();
+            if det.primary_field.is_none() {
+                det.primary_field = Some("path".into());
+                det.primary_sample = Some(sample.clone());
+            }
             det.hits.push(RuleHit {
                 id: format!("SHADOW-WRITE-{}", rule.name),
                 ruleset: "decoy".into(),
                 severity: Severity::High,
                 score: 0,
                 field: "path".into(),
-                sample: truncate_utf8(&req.path, 256).into(),
+                sample,
             });
             det.decoy_reply = Some(reply);
             det.decoy_delay_ms = c.policy.deception.timing.sample_delay_ms();
@@ -3147,6 +3411,10 @@ fn evaluate_slow(
             v.tags.insert("decoy");
             let det = v.details_mut();
             det.decoy_name = Some(format!("shadow-readback-{}", rule.name));
+            if det.primary_field.is_none() {
+                det.primary_field = Some("path".into());
+                det.primary_sample = Some(truncate_utf8(&req.path, 256).into());
+            }
             det.decoy_reply = Some(reply);
             det.decoy_delay_ms = c.policy.deception.timing.sample_delay_ms();
             shadow_write_absorbed = true;
@@ -3194,7 +3462,7 @@ fn evaluate_slow(
     let write_t = mode == DefenseMode::Enforce
         && c.policy.taint.enabled
         && d_act != Some(DecA::Decoy)
-        && (v.request_score > 0 || d_act.is_some() || canary_triggered);
+        && (v.request_score > 0 || d_act.is_some() || canary_triggered || shadow_write_absorbed);
     if write_t {
         let ip = *ip_cache.get_or_insert_with(|| taint::parse_ip_fast(&req.remote_addr));
         let (disc, cookie_only) = if c.has_composite_taint_key {
@@ -3202,7 +3470,9 @@ fn evaluate_slow(
         } else {
             (0, false)
         };
-        let ml = if canary_triggered && d_act.is_none() && dec != DefenseAction::Block {
+        let ml = if (shadow_write_absorbed && d_act.is_none() && v.request_score == 0)
+            || (canary_triggered && d_act.is_none() && dec != DefenseAction::Block)
+        {
             TL::Trapped
         } else {
             match d_act {

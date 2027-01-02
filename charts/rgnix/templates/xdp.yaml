@@ -6,7 +6,15 @@
 {{- $xdpProbes := mergeOverwrite (dict "readiness" (dict "periodSeconds" 5) "liveness" (dict "periodSeconds" 10)) (dig "probes" (dict) $xdp) }}
 {{- $xdpPullSecrets := default .Values.imagePullSecrets $xdp.imagePullSecrets }}
 {{- $xdpInitRes := ternary $xdp.initResources $xdp.resources (gt (len (default dict $xdp.initResources)) 0) }}
+{{- $xdpOtlpCa := default dict $xdp.otlpCaConfigMap }}
+{{- $xdpSm := default dict $xdp.serviceMonitor }}
+{{- $xdpAdminPort := last (splitList ":" (default "127.0.0.1:9191" $xdp.admin)) | int }}
+{{- $xdpScBase := dict "runAsUser" 0 "runAsGroup" 0 "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL") "add" (list "BPF" "NET_ADMIN" "PERFMON")) "seccompProfile" (dict "type" "Unconfined") }}
+{{- $xdpSc := mergeOverwrite (deepCopy $xdpScBase) (default dict $xdp.securityContext) }}
 {{- $banGid := 10101 }}
+{{- if and (kindIs "map" .Values.podSecurityContext) (ne (dig "runAsGroup" nil .Values.podSecurityContext) nil) }}
+{{- $banGid = dig "runAsGroup" 10101 .Values.podSecurityContext }}
+{{- end }}
 {{- if ne (dig "banSocketGid" nil $xdp) nil }}
 {{- $banGid = dig "banSocketGid" 10101 $xdp }}
 {{- end }}
@@ -98,6 +106,10 @@ spec:
             - {{ .Values.xdp.admin | quote }}
             - --watch-interval
             - {{ .Values.xdp.watchInterval | quote }}
+            - --pin-dir
+            - {{ printf "%s/rgnix-%s" (trimSuffix "/" $xdpHostPaths.bpf) .Release.Name | quote }}
+            - --lock-dir
+            - {{ $xdpHostPaths.locks | quote }}
             {{- if .Values.xdp.persist }}
             - --persist
             {{- end }}
@@ -120,7 +132,7 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
             - name: OTEL_SERVICE_NAME
-              value: rgnix-xdp
+              value: {{ default "rgnix-xdp" .Values.xdp.otlpServiceName | quote }}
             - name: OTEL_RESOURCE_ATTRIBUTES
               value: "k8s.node.name=$(NODE_NAME)"
             {{- if .Values.xdp.otlpLogsEndpoint }}
@@ -134,19 +146,21 @@ spec:
                   name: {{ .Values.xdp.otlpHeadersSecret | quote }}
                   key: {{ default "headers" .Values.xdp.otlpHeadersSecretKey | quote }}
             {{- end }}
+            {{- if $xdpOtlpCa.name }}
+            - name: OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE
+              value: /etc/rgnix/otlp-ca/ca.crt
+            {{- end }}
             {{- with .Values.xdp.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if $xdpSm.enabled }}
+          ports:
+            - name: xdp-admin
+              containerPort: {{ $xdpAdminPort }}
+              protocol: TCP
+          {{- end }}
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-              add: [BPF, NET_ADMIN, PERFMON]
-            seccompProfile:
-              type: Unconfined
+            {{- toYaml $xdpSc | nindent 12 }}
           resources:
             {{- toYaml .Values.xdp.resources | nindent 12 }}
           readinessProbe:
@@ -179,6 +193,11 @@ spec:
             - name: ban-socket
               mountPath: {{ $xdpBan.hostPath | quote }}
             {{- end }}
+            {{- if $xdpOtlpCa.name }}
+            - name: otlp-ca
+              mountPath: /etc/rgnix/otlp-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: policy
           configMap:
@@ -203,4 +222,46 @@ spec:
             path: {{ $xdpBan.hostPath | quote }}
             type: DirectoryOrCreate
         {{- end }}
+        {{- if $xdpOtlpCa.name }}
+        - name: otlp-ca
+          configMap:
+            name: {{ $xdpOtlpCa.name | quote }}
+            items:
+              - key: {{ default "ca.crt" $xdpOtlpCa.key | quote }}
+                path: ca.crt
+        {{- end }}
+{{- if $xdpSm.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ .Release.Name }}-xdp
+  namespace: {{ .Release.Namespace }}
+  {{- with $xdpSm.labels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rgnix-xdp
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  podMetricsEndpoints:
+    - port: xdp-admin
+      path: /metrics
+      interval: {{ default "30s" $xdpSm.interval | quote }}
+      scrapeTimeout: {{ default "10s" $xdpSm.scrapeTimeout | quote }}
+      honorLabels: {{ default false $xdpSm.honorLabels }}
+      {{- with $xdpSm.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $xdpSm.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
 {{- end }}

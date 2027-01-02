@@ -23,6 +23,7 @@ pub(crate) struct Connector {
     connect: Duration,
     tls: Option<openssl::ssl::SslConnector>,
     hostname: String,
+    subject_alt_names: std::sync::Arc<[crate::upstream::SubjectAltName]>,
     http2: bool,
     telemetry: Option<std::sync::Arc<crate::telemetry::Telemetry>>,
 }
@@ -51,9 +52,10 @@ impl Connector {
         let mut http = self.http.clone();
         let connecting = http.call(uri);
         let (read, write, timeout) = (self.read, self.write, self.connect);
-        let (tls, hostname, http2, telemetry) = (
+        let (tls, hostname, sans, http2, telemetry) = (
             self.tls.clone(),
             self.hostname.clone(),
+            self.subject_alt_names.clone(),
             self.http2,
             self.telemetry.clone(),
         );
@@ -62,7 +64,9 @@ impl Connector {
                 let stream = connecting.await?.into_inner();
                 let stream = match tls {
                     Some(tls) => {
-                        let stream = super::tls::connect(&tls, &hostname, stream, http2).await?;
+                        let stream =
+                            super::tls::connect_with_sans(&tls, &hostname, stream, http2, &sans)
+                                .await?;
                         if let (Some(tel), super::tls::Stream::Tls(s)) = (&telemetry, &stream) {
                             let ssl = s.ssl();
                             let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
@@ -116,6 +120,7 @@ impl Connector {
                 .server_name
                 .clone()
                 .unwrap_or_else(|| backend.hostname.clone()),
+            subject_alt_names: std::sync::Arc::from(transport.subject_alt_names.clone()),
             http2: transport.protocol == crate::upstream::Protocol::Http2,
             telemetry,
         })

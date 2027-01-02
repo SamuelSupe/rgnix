@@ -353,6 +353,21 @@ impl Policies {
                         auth.response_headers.join(","),
                     );
                 }
+                if let Some(method) = &auth.method {
+                    synthetic_annotations.insert("rgnix.io/auth-method".into(), method.clone());
+                }
+                if !auth.forward_headers.is_empty() {
+                    synthetic_annotations.insert(
+                        "rgnix.io/auth-forward-headers".into(),
+                        auth.forward_headers.join(","),
+                    );
+                }
+                if let Some(ca_ref) = &auth.ca_secret_ref {
+                    synthetic_annotations.insert("rgnix.io/auth-ca-secret".into(), ca_ref.clone());
+                }
+                if let Some(sn) = &auth.server_name {
+                    synthetic_annotations.insert("rgnix.io/auth-server-name".into(), sn.clone());
+                }
             }
         }
         if let Some(up) = &policy.spec.upstream {

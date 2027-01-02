@@ -158,12 +158,80 @@ impl KxGroup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMinVersion {
+    Tls12,
+    Tls13,
+}
+
+impl TlsMinVersion {
+    pub fn parse_protocols(args: &[String]) -> Result<Self> {
+        let mut saw_12 = false;
+        let mut saw_13 = false;
+        for raw in args {
+            let t = raw.trim();
+            if t.eq_ignore_ascii_case("TLSv1.2") || t == "1.2" {
+                saw_12 = true;
+            } else if t.eq_ignore_ascii_case("TLSv1.3") || t == "1.3" {
+                saw_13 = true;
+            } else {
+                bail!("unsupported TLS protocol {raw:?}; only TLSv1.2 and TLSv1.3 are permitted");
+            }
+        }
+        if saw_12 {
+            Ok(Self::Tls12)
+        } else if saw_13 {
+            Ok(Self::Tls13)
+        } else {
+            bail!("ssl_protocols must include TLSv1.2 or TLSv1.3");
+        }
+    }
+}
+
+static CONTROL_REQUIRE_PQC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_control_require_pqc(required: bool) {
+    CONTROL_REQUIRE_PQC.store(required, std::sync::atomic::Ordering::Release);
+}
+
+/// Effective TLS policy for control-plane, admin, metrics, and admission HTTPS listeners.
+/// Honors `--require-pqc`, `RGNIX_CONTROL_TLS_MIN_VERSION`, and `RGNIX_CONTROL_TLS_CIPHERS`.
+pub fn control_tls_policy() -> TlsPolicy {
+    let mut pol = TlsPolicy::default();
+    if CONTROL_REQUIRE_PQC.load(std::sync::atomic::Ordering::Acquire) {
+        pol.pqc = PqcMode::Required;
+    }
+    if let Ok(raw) = std::env::var("RGNIX_CONTROL_TLS_MIN_VERSION") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("1.3") || trimmed.eq_ignore_ascii_case("TLSv1.3") {
+            pol.min_version = Some(TlsMinVersion::Tls13);
+        } else if trimmed.eq_ignore_ascii_case("1.2") || trimmed.eq_ignore_ascii_case("TLSv1.2") {
+            pol.min_version = Some(TlsMinVersion::Tls12);
+        }
+    }
+    if let Ok(raw) = std::env::var("RGNIX_CONTROL_TLS_CIPHERS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 1024 && !trimmed.chars().any(char::is_control) {
+            pol.ciphers = Some(trimmed.to_owned());
+        }
+    }
+    pol
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TlsPolicy {
     pub pqc: PqcMode,
     /// Ordered list of explicit key exchange groups; `None` expands defaults from `pqc`.
     pub groups: Option<Vec<KxGroup>>,
+    /// Optional explicit minimum TLS protocol version (`TLSv1.2` or `TLSv1.3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<TlsMinVersion>,
+    /// Optional OpenSSL cipher string (TLS 1.2 cipher list and/or TLS 1.3 `TLS_*` ciphersuites).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphers: Option<String>,
 }
 
 const DEFAULT_PREFERRED_GROUPS: &[KxGroup] = &[
@@ -214,7 +282,9 @@ impl TlsPolicy {
     }
 
     pub fn requires_tls13(&self) -> bool {
-        self.pqc == PqcMode::Required || self.effective_groups().iter().all(|g| g.is_pqc())
+        self.min_version == Some(TlsMinVersion::Tls13)
+            || self.pqc == PqcMode::Required
+            || self.effective_groups().iter().all(|g| g.is_pqc())
     }
 
     pub fn validate(&self, for_http3: bool) -> Result<()> {
@@ -237,6 +307,15 @@ impl TlsPolicy {
                 );
             }
             PqcMode::Preferred => {}
+        }
+        if let Some(ciphers) = &self.ciphers {
+            let trimmed = ciphers.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed.len() <= 1024
+                    && !trimmed.chars().any(char::is_control),
+                "invalid TLS cipher specification"
+            );
         }
         if for_http3 {
             for g in &groups {
@@ -315,7 +394,34 @@ impl TlsPolicy {
         if self.requires_tls13() {
             builder
                 .set_min_proto_version(Some(SslVersion::TLS1_3))
-                .context("set minimum TLS 1.3 for strict PQC policy")?;
+                .context("set minimum TLS 1.3 for TLS policy")?;
+        }
+        if let Some(raw_ciphers) = &self.ciphers {
+            let mut tls12 = Vec::new();
+            let mut tls13 = Vec::new();
+            for item in raw_ciphers
+                .split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if item.starts_with("TLS_") {
+                    tls13.push(item);
+                } else {
+                    tls12.push(item);
+                }
+            }
+            if !tls12.is_empty() {
+                let list = tls12.join(":");
+                builder
+                    .set_cipher_list(&list)
+                    .with_context(|| format!("apply OpenSSL TLS 1.2 cipher list `{list}`"))?;
+            }
+            if !tls13.is_empty() {
+                let suites = tls13.join(":");
+                builder
+                    .set_ciphersuites(&suites)
+                    .with_context(|| format!("apply OpenSSL TLS 1.3 ciphersuites `{suites}`"))?;
+            }
         }
         builder
             .set_groups_list(&groups)
@@ -372,6 +478,15 @@ impl TlsPolicy {
         ca_pem: Option<&str>,
         identity_pem: Option<&(String, String)>,
     ) -> Result<rustls::ClientConfig> {
+        self.rustls_client_config_with_sans(ca_pem, identity_pem, &[])
+    }
+
+    pub fn rustls_client_config_with_sans(
+        &self,
+        ca_pem: Option<&str>,
+        identity_pem: Option<&(String, String)>,
+        subject_alt_names: &[crate::upstream::SubjectAltName],
+    ) -> Result<rustls::ClientConfig> {
         let kx_groups = self.rustls_client_kx_groups()?;
         let mut provider = aws_lc_rs::default_provider();
         provider.kx_groups = kx_groups;
@@ -392,9 +507,38 @@ impl TlsPolicy {
             cached_native_roots().clone()
         };
 
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)?
-            .with_root_certificates(roots);
+        let builder = if subject_alt_names.is_empty() {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)?
+                .with_root_certificates(roots)
+        } else {
+            let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .context("build rustls WebPKI verifier for subjectAltNames")?;
+            let mut store_builder = openssl::x509::store::X509StoreBuilder::new()?;
+            let mut verify_param = openssl::x509::verify::X509VerifyParam::new()?;
+            verify_param.set_purpose(openssl::x509::X509PurposeId::SSL_SERVER)?;
+            store_builder.set_param(&verify_param)?;
+            if let Some(pem) = ca_pem {
+                for cert in openssl::x509::X509::stack_from_pem(pem.as_bytes())? {
+                    store_builder.add_cert(cert)?;
+                }
+            } else {
+                store_builder.set_default_paths()?;
+            }
+            let verifier = Arc::new(SanServerCertVerifier {
+                inner: webpki,
+                openssl_store: store_builder.build(),
+                sans: subject_alt_names.to_vec(),
+            });
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+        };
 
         if let Some((cert_pem, key_pem)) = identity_pem {
             let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())?;
@@ -409,6 +553,102 @@ impl TlsPolicy {
         } else {
             Ok(builder.with_no_client_auth())
         }
+    }
+}
+
+struct SanServerCertVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    openssl_store: openssl::x509::store::X509Store,
+    sans: Vec<crate::upstream::SubjectAltName>,
+}
+
+impl std::fmt::Debug for SanServerCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SanServerCertVerifier")
+            .field("sans", &self.sans)
+            .finish()
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let leaf = openssl::x509::X509::from_der(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        if !crate::upstream::SubjectAltName::matches_any_x509(&self.sans, &leaf) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ));
+        }
+        // If a Hostname SAN matched, run full WebPKI chain + name verification against it.
+        for san in &self.sans {
+            if let crate::upstream::SubjectAltName::Hostname { hostname } = san
+                && san.matches_x509(&leaf)
+                && let Ok(sn) = rustls::pki_types::ServerName::try_from(hostname.as_str())
+            {
+                return self.inner.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    &sn,
+                    ocsp_response,
+                    now,
+                );
+            }
+        }
+        // Matched a URI SAN (e.g. SPIFFE): verify the full X.509 trust chain, expiry,
+        // and SSL server purpose via OpenSSL's X509StoreContext.
+        let mut chain = openssl::stack::Stack::new()
+            .map_err(|_| rustls::Error::General("allocate cert chain".into()))?;
+        for inter in intermediates {
+            let x = openssl::x509::X509::from_der(inter.as_ref()).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+            })?;
+            chain
+                .push(x)
+                .map_err(|_| rustls::Error::General("push intermediate".into()))?;
+        }
+        let mut ctx = openssl::x509::X509StoreContext::new()
+            .map_err(|_| rustls::Error::General("create X509StoreContext".into()))?;
+        let ok = ctx
+            .init(&self.openssl_store, &leaf, &chain, |c| c.verify_cert())
+            .map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            })?;
+        if !ok {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 
@@ -722,18 +962,21 @@ mod tests {
         let conflict_required = TlsPolicy {
             pqc: PqcMode::Required,
             groups: Some(vec![KxGroup::X25519MLKEM768, KxGroup::X25519]),
+            ..Default::default()
         };
         assert!(conflict_required.validate(false).is_err());
 
         let conflict_disabled = TlsPolicy {
             pqc: PqcMode::Disabled,
             groups: Some(vec![KxGroup::X25519MLKEM768]),
+            ..Default::default()
         };
         assert!(conflict_disabled.validate(false).is_err());
 
         let h3_unsupported = TlsPolicy {
             pqc: PqcMode::Preferred,
             groups: Some(vec![KxGroup::SecP384r1MLKEM1024, KxGroup::X25519]),
+            ..Default::default()
         };
         assert!(h3_unsupported.validate(false).is_ok());
         assert!(h3_unsupported.validate(true).is_err());
@@ -756,6 +999,7 @@ mod tests {
         let req = TlsPolicy {
             pqc: PqcMode::Required,
             groups: None,
+            ..Default::default()
         };
         assert!(req.requires_tls13());
         assert_eq!(
@@ -766,6 +1010,7 @@ mod tests {
         let all_pqc_explicit = TlsPolicy {
             pqc: PqcMode::Preferred,
             groups: Some(vec![KxGroup::X25519MLKEM768]),
+            ..Default::default()
         };
         assert!(all_pqc_explicit.requires_tls13());
 

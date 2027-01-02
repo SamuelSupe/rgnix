@@ -162,7 +162,15 @@ pub fn http_rgl_builtins() -> Vec<BuiltinContract> {
 }
 
 const MAX_YAML_DOCS: usize = 256;
-const MAX_ADMIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn agent_max_admin_response_bytes() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
+        crate::diagnostics::DEFAULT_ADMIN_MAX_RESPONSE_BYTES,
+        256 * 1024,
+        128 * 1024 * 1024,
+    )
+}
 
 pub fn parse_k8s_yaml_docs(raw: &str) -> Result<Vec<Value>> {
     crate::defense::cli::parse_yaml_docs(raw, MAX_YAML_DOCS)
@@ -367,7 +375,7 @@ pub fn inspect_route_from_admin(
                     &format!("{base}{path}"),
                     token,
                     None,
-                    MAX_ADMIN_RESPONSE_BYTES,
+                    agent_max_admin_response_bytes(),
                 )?;
                 ensure!(status.is_success(), "admin API returned {status}: {val}");
                 Ok(val)
@@ -415,8 +423,11 @@ pub fn inspect_route_from_admin(
             let healthy = b_diag
                 .and_then(|b| b["endpoints"].as_array())
                 .is_some_and(|eps| {
-                    eps.iter()
-                        .any(|e| e["weight"].as_u64().unwrap_or(0) > 0 && e["ejected"] != true)
+                    eps.iter().any(|e| {
+                        e["weight"].as_u64().unwrap_or(0) > 0
+                            && e["ejected"] != true
+                            && e["active_health"] != false
+                    })
                 });
             BackendContract {
                 alias: alias.clone(),
@@ -448,15 +459,26 @@ pub fn inspect_route_from_admin(
         route: route_id,
         namespace: ns,
         allowed_backends,
-        strict_null_check: sp["strict_null_check"].as_bool().unwrap_or(false),
-        on_error: sp["on_error"].as_str().unwrap_or("failClosed").to_owned(),
-        fallback_backend: sp["fallback_backend"].as_str().map(str::to_owned),
+        strict_null_check: sp["strictNullCheck"]
+            .as_bool()
+            .or_else(|| sp["strict_null_check"].as_bool())
+            .unwrap_or(false),
+        on_error: sp["onError"]
+            .as_str()
+            .or_else(|| sp["on_error"].as_str())
+            .unwrap_or("failClosed")
+            .to_owned(),
+        fallback_backend: sp["fallbackBackend"]
+            .as_str()
+            .or_else(|| sp["fallback_backend"].as_str())
+            .map(str::to_owned),
         capabilities: serde_json::from_value(sp["capabilities"].clone()).unwrap_or_default(),
         fuel_limit,
         body_mode,
         body_max_bytes,
-        max_experiment_ttl_secs: route_val["settings"]["experiment"]["max_experiment_ttl_secs"]
-            .as_u64(),
+        max_experiment_ttl_secs: route_val["settings"]["experiment"]["maxExperimentTtlSecs"]
+            .as_u64()
+            .or_else(|| route_val["settings"]["experiment"]["max_experiment_ttl_secs"].as_u64()),
         rgl_builtins: http_rgl_builtins(),
         current_script: None,
         current_params: None,
@@ -1055,11 +1077,13 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
                     match crate::model::ExperimentPolicy::validate_expires_at(exp_str, max_ttl) {
                         Ok(ts) => exp_unix_opt = Some(ts),
                         Err(e) => {
-                            let code = if e.to_string().contains("maxExperimentTtl") {
-                                "RGL_TTL_EXCEEDED"
-                            } else {
-                                "RGL_INVALID_PARAMS"
-                            };
+                            let code =
+                                match e.downcast_ref::<crate::model::ExperimentValidationError>() {
+                                    Some(crate::model::ExperimentValidationError::TtlExceeded(
+                                        _,
+                                    )) => "RGL_TTL_EXCEEDED",
+                                    _ => "RGL_INVALID_PARAMS",
+                                };
                             diagnostics.push(diag(code, e.to_string(), None));
                         }
                     }
@@ -1134,10 +1158,11 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
                 if let Err(e) = decl
                     .validate_against(caps, |b| allowed_set.as_ref().is_none_or(|s| s.contains(b)))
                 {
-                    let code = if e.to_string().contains("bad_backend") {
-                        "RGL_UNKNOWN_BACKEND"
-                    } else {
-                        "RGL_CAPABILITY_FORBIDDEN"
+                    let code = match e.downcast_ref::<crate::model::ExperimentValidationError>() {
+                        Some(crate::model::ExperimentValidationError::UnknownBackend(_)) => {
+                            "RGL_UNKNOWN_BACKEND"
+                        }
+                        _ => "RGL_CAPABILITY_FORBIDDEN",
                     };
                     diagnostics.push(diag(code, format!("{e:#}"), None));
                 }
@@ -1181,6 +1206,14 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
                 gateway_preflight: None,
             });
         };
+        let unit_tests = input
+            .tests
+            .map(|v| {
+                let suite: TestSuite =
+                    serde_json::from_value(v).context("parse unit test suite JSON")?;
+                tools::run_tests_declarative("<declarative>", &decl, suite)
+            })
+            .transpose()?;
         let fuzz = (input.fuzz_cases > 0).then(|| {
             run_declarative_fuzz_suite(
                 &decl,
@@ -1218,6 +1251,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
             None
         };
         let ok = diagnostics.is_empty()
+            && unit_tests.as_ref().is_none_or(|t| t.failed == 0)
             && fuzz
                 .as_ref()
                 .is_none_or(|f| f.traps == 0 && f.capability_violations == 0)
@@ -1230,7 +1264,7 @@ pub fn verify_rgl(input: VerifyInput) -> Result<VerifyReport> {
             diagnostics,
             wasm_bytes: Some(0),
             sha256: Some(decl.digest),
-            unit_tests: None,
+            unit_tests,
             fuzz,
             diff,
             gateway_preflight,
@@ -1429,7 +1463,13 @@ struct FuzzCorpusHints {
     host: String,
     paths: Vec<String>,
     header_pairs: Vec<(String, String)>,
+    query_pairs: Vec<(String, String)>,
+    cookie_pairs: Vec<(String, String)>,
+    claim_pairs: Vec<(String, String)>,
+    defense_tags: Vec<String>,
+    uses_defense: bool,
     bodies: Vec<Option<crate::body::BodyView>>,
+    matched_json_body_idx: Option<usize>,
 }
 
 #[inline]
@@ -1469,38 +1509,241 @@ fn insert_json_pointer(root: &mut Value, pointer: &str, val: Value) {
     }
 }
 
-fn extract_rgl_call_first_str_args(source: &str, fn_prefix: &str) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    let mut rest = source;
-    while let Some(pos) = rest.find(fn_prefix) {
-        let after = &rest[pos + fn_prefix.len()..];
-        let trimmed = after.trim_start();
-        if let Some(inner) = trimmed.strip_prefix('(') {
-            let inner = inner.trim_start();
-            if let Some(quote) = inner.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                let tail = &inner[1..];
-                if let Some(end) = tail.find(quote) {
-                    let arg = tail[..end].to_owned();
-                    let post = &tail[end + 1..];
-                    // Optionally extract an immediately compared string literal (`== "v"` / `~= "v"`).
-                    let cmp_val = post
-                        .find("==")
-                        .or_else(|| post.find("~="))
-                        .filter(|&p| p < 48)
-                        .and_then(|p| {
-                            let rhs = post[p + 2..].trim_start();
-                            let q = rhs.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-                            let t = &rhs[1..];
-                            let e = t.find(q)?;
-                            Some(t[..e].to_owned())
-                        });
-                    out.push((arg, cmp_val));
+#[derive(Default)]
+struct AstFuzzExtractor {
+    paths: Vec<String>,
+    headers: Vec<(String, Option<String>)>,
+    queries: Vec<(String, Option<String>)>,
+    cookies: Vec<(String, Option<String>)>,
+    claims: Vec<(String, Option<String>)>,
+    json_ptrs: Vec<(String, String, Option<String>)>,
+    defense_tags: Vec<String>,
+    uses_defense: bool,
+    /// Tracks local variable bindings to calls such as `local p = req.path()` or `local h = req.header("x-tier")`.
+    var_origin: BTreeMap<String, (String, Option<String>)>,
+}
+
+impl AstFuzzExtractor {
+    fn push_path(&mut self, p: &str) {
+        if p.starts_with('/') && !self.paths.iter().any(|x| x == p) {
+            self.paths.push(p.to_owned());
+        }
+    }
+
+    fn push_pair(target: &mut Vec<(String, Option<String>)>, key: String, val: Option<String>) {
+        if key.is_empty() {
+            return;
+        }
+        if let Some(existing) = target.iter_mut().find(|(k, _)| k == &key) {
+            if existing.1.is_none() && val.is_some() {
+                existing.1 = val;
+            }
+        } else {
+            target.push((key, val));
+        }
+    }
+
+    fn expr_origin(&self, expr: &super::syntax::Expr) -> Option<(String, Option<String>)> {
+        use super::syntax::Expr;
+        match expr {
+            Expr::Call(name, args) => {
+                let first_str = args.first().and_then(|a| match a {
+                    Expr::Str(s) => Some(s.clone()),
+                    _ => None,
+                });
+                Some((name.clone(), first_str))
+            }
+            Expr::Var(v) => self.var_origin.get(v).cloned(),
+            _ => None,
+        }
+    }
+
+    fn record_origin_cmp(&mut self, origin: &(String, Option<String>), cmp_lit: Option<&str>) {
+        let (fn_name, arg0) = origin;
+        match fn_name.as_str() {
+            "req.path" => {
+                if let Some(v) = cmp_lit {
+                    self.push_path(v);
+                }
+            }
+            "req.header" | "req.header_or" => {
+                if let Some(k) = arg0 {
+                    Self::push_pair(
+                        &mut self.headers,
+                        k.to_ascii_lowercase(),
+                        cmp_lit.map(str::to_owned),
+                    );
+                }
+            }
+            "req.arg" | "req.arg_or" => {
+                if let Some(k) = arg0 {
+                    Self::push_pair(&mut self.queries, k.clone(), cmp_lit.map(str::to_owned));
+                }
+            }
+            "req.cookie" => {
+                if let Some(k) = arg0 {
+                    Self::push_pair(&mut self.cookies, k.clone(), cmp_lit.map(str::to_owned));
+                }
+            }
+            "req.claim" => {
+                if let Some(k) = arg0 {
+                    Self::push_pair(&mut self.claims, k.clone(), cmp_lit.map(str::to_owned));
+                }
+            }
+            "req.json_string" | "req.json_string_or" | "req.json_bool" | "req.json_int"
+            | "req.json_has" => {
+                if let Some(ptr) = arg0
+                    && ptr.starts_with('/')
+                {
+                    if let Some(slot) = self
+                        .json_ptrs
+                        .iter_mut()
+                        .find(|(f, p, _)| f == fn_name && p == ptr)
+                    {
+                        if slot.2.is_none() && cmp_lit.is_some() {
+                            slot.2 = cmp_lit.map(str::to_owned);
+                        }
+                    } else {
+                        self.json_ptrs.push((
+                            fn_name.clone(),
+                            ptr.clone(),
+                            cmp_lit.map(str::to_owned),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &super::syntax::Expr) {
+        use super::syntax::Expr;
+        match expr {
+            Expr::Call(name, args) => {
+                match name.as_str() {
+                    "req.header" | "req.header_or" => {
+                        if let Some(Expr::Str(k)) = args.first() {
+                            Self::push_pair(&mut self.headers, k.to_ascii_lowercase(), None);
+                        }
+                    }
+                    "req.arg" | "req.arg_or" => {
+                        if let Some(Expr::Str(k)) = args.first() {
+                            Self::push_pair(&mut self.queries, k.clone(), None);
+                        }
+                    }
+                    "req.cookie" => {
+                        if let Some(Expr::Str(k)) = args.first() {
+                            Self::push_pair(&mut self.cookies, k.clone(), None);
+                        }
+                    }
+                    "req.claim" => {
+                        if let Some(Expr::Str(k)) = args.first() {
+                            Self::push_pair(&mut self.claims, k.clone(), None);
+                        }
+                    }
+                    "req.json_string" | "req.json_string_or" | "req.json_bool" | "req.json_int"
+                    | "req.json_has" => {
+                        if let Some(Expr::Str(ptr)) = args.first()
+                            && ptr.starts_with('/')
+                            && !self.json_ptrs.iter().any(|(f, p, _)| f == name && p == ptr)
+                        {
+                            self.json_ptrs.push((name.clone(), ptr.clone(), None));
+                        }
+                    }
+                    "sec.has_tag" => {
+                        self.uses_defense = true;
+                        if let Some(Expr::Str(tag)) = args.first()
+                            && !tag.is_empty()
+                            && !self.defense_tags.contains(tag)
+                        {
+                            self.defense_tags.push(tag.clone());
+                        }
+                    }
+                    "sec.waf_score" | "sec.is_trapped" => {
+                        self.uses_defense = true;
+                    }
+                    "str.eq" | "str.starts_with" | "str.ends_with" | "str.contains"
+                        if args.len() == 2 =>
+                    {
+                        if let (Some(origin), Expr::Str(lit)) =
+                            (self.expr_origin(&args[0]), &args[1])
+                        {
+                            if origin.0 == "req.path" {
+                                if lit.starts_with('/') {
+                                    self.push_path(lit);
+                                    self.push_path(&format!(
+                                        "{}/sample",
+                                        lit.trim_end_matches('/')
+                                    ));
+                                } else if name == "str.ends_with" {
+                                    self.push_path(&format!(
+                                        "/sample/{}",
+                                        lit.trim_start_matches('/')
+                                    ));
+                                } else if name == "str.contains" {
+                                    self.push_path(&format!("/{}/sample", lit.trim_matches('/')));
+                                }
+                            } else {
+                                self.record_origin_cmp(&origin, Some(lit));
+                            }
+                        } else if let (Expr::Str(lit), Some(origin)) =
+                            (&args[0], self.expr_origin(&args[1]))
+                            && name == "str.eq"
+                        {
+                            self.record_origin_cmp(&origin, Some(lit));
+                        }
+                    }
+                    _ => {}
+                }
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                if matches!(op.as_str(), "==" | "~=") {
+                    if let (Some(origin), Expr::Str(lit)) = (self.expr_origin(lhs), rhs.as_ref()) {
+                        self.record_origin_cmp(&origin, Some(lit));
+                    } else if let (Expr::Str(lit), Some(origin)) =
+                        (lhs.as_ref(), self.expr_origin(rhs))
+                    {
+                        self.record_origin_cmp(&origin, Some(lit));
+                    }
+                }
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+            }
+            Expr::Unary(_, inner) => self.visit_expr(inner),
+            _ => {}
+        }
+    }
+
+    fn visit_stmts(&mut self, stmts: &[super::syntax::Stmt]) {
+        use super::syntax::Stmt;
+        for stmt in stmts {
+            match stmt {
+                Stmt::Local(name, expr) | Stmt::Assign(name, expr) => {
+                    if let Some(origin) = self.expr_origin(expr) {
+                        self.var_origin.insert(name.clone(), origin);
+                    }
+                    self.visit_expr(expr);
+                }
+                Stmt::Call(expr) => self.visit_expr(expr),
+                Stmt::Return(Some(expr)) => self.visit_expr(expr),
+                Stmt::Return(None) => {}
+                Stmt::If(branches, else_body) => {
+                    for (cond, body) in branches {
+                        self.visit_expr(cond);
+                        self.visit_stmts(body);
+                    }
+                    self.visit_stmts(else_body);
+                }
+                Stmt::While(cond, body) => {
+                    self.visit_expr(cond);
+                    self.visit_stmts(body);
                 }
             }
         }
-        rest = &rest[pos + fn_prefix.len()..];
     }
-    out
 }
 
 fn derive_fuzz_host(contract: Option<&RouteContract>) -> String {
@@ -1535,56 +1778,61 @@ fn build_rgl_fuzz_hints(source: &str, contract: Option<&RouteContract>) -> FuzzC
         ("x-tenant-id".to_owned(), "tenant-1".to_owned()),
         ("x-canary".to_owned(), "1".to_owned()),
     ];
+    let mut query_pairs = Vec::new();
+    let mut cookie_pairs = Vec::new();
+    let mut claim_pairs = Vec::new();
+    let mut defense_tags = Vec::new();
+    let mut uses_defense = false;
     let mut json_obj = serde_json::Map::new();
     let mut json_alt = serde_json::Map::new();
-    for fn_name in ["req.header", "req.header_or"] {
-        for (h, cmp) in extract_rgl_call_first_str_args(source, fn_name) {
-            let key = h.to_ascii_lowercase();
-            if !key.is_empty() && !header_pairs.iter().any(|(k, _)| k == &key) {
-                header_pairs.push((key, cmp.unwrap_or_else(|| "sample-val".into())));
+
+    if let Ok(funcs) = super::syntax::parse(source) {
+        let mut ext = AstFuzzExtractor::default();
+        for f in &funcs {
+            ext.visit_stmts(&f.body);
+        }
+        for p in ext.paths {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        for (h, cmp) in ext.headers {
+            if !header_pairs.iter().any(|(k, _)| k == &h) {
+                header_pairs.push((h, cmp.unwrap_or_else(|| "sample-val".into())));
+            }
+        }
+        for (q, cmp) in ext.queries {
+            query_pairs.push((q, cmp.unwrap_or_else(|| "sample".into())));
+        }
+        for (c, cmp) in ext.cookies {
+            cookie_pairs.push((c, cmp.unwrap_or_else(|| "sample".into())));
+        }
+        for (cl, cmp) in ext.claims {
+            claim_pairs.push((cl, cmp.unwrap_or_else(|| "sample".into())));
+        }
+        defense_tags = ext.defense_tags;
+        uses_defense = ext.uses_defense;
+        for (fn_name, ptr, cmp) in ext.json_ptrs {
+            let mut root = Value::Object(json_obj.clone());
+            let matched = if fn_name == "req.json_bool" {
+                Value::Bool(true)
+            } else if fn_name == "req.json_int" {
+                Value::from(100)
+            } else {
+                Value::String(cmp.unwrap_or_else(|| "sample".into()))
+            };
+            insert_json_pointer(&mut root, &ptr, matched);
+            if let Value::Object(m) = root {
+                json_obj = m;
+            }
+            let mut alt = Value::Object(json_alt.clone());
+            insert_json_pointer(&mut alt, &ptr, Value::String("other".into()));
+            if let Value::Object(m) = alt {
+                json_alt = m;
             }
         }
     }
-    for (prefix, val) in extract_rgl_call_first_str_args(source, "req.path") {
-        if prefix.starts_with('/') && !paths.contains(&prefix) {
-            paths.push(prefix);
-        }
-        if let Some(v) = val
-            && v.starts_with('/')
-            && !paths.contains(&v)
-        {
-            paths.push(v);
-        }
-    }
-    for fn_name in [
-        "req.json_string",
-        "req.json_string_or",
-        "req.json_bool",
-        "req.json_int",
-        "req.json_has",
-    ] {
-        for (ptr, cmp) in extract_rgl_call_first_str_args(source, fn_name) {
-            if ptr.starts_with('/') {
-                let mut root = Value::Object(json_obj.clone());
-                let matched = if fn_name == "req.json_bool" {
-                    Value::Bool(true)
-                } else if fn_name == "req.json_int" {
-                    Value::from(100)
-                } else {
-                    Value::String(cmp.unwrap_or_else(|| "sample".into()))
-                };
-                insert_json_pointer(&mut root, &ptr, matched);
-                if let Value::Object(m) = root {
-                    json_obj = m;
-                }
-                let mut alt = Value::Object(json_alt.clone());
-                insert_json_pointer(&mut alt, &ptr, Value::String("other".into()));
-                if let Value::Object(m) = alt {
-                    json_alt = m;
-                }
-            }
-        }
-    }
+
     let mut bodies = vec![
         None,
         Some(crate::body::BodyView {
@@ -1612,9 +1860,11 @@ fn build_rgl_fuzz_hints(source: &str, contract: Option<&RouteContract>) -> FuzzC
             complete: true,
         }),
     ];
+    let mut matched_json_body_idx = None;
     if !json_obj.is_empty() {
         let matched_bytes = serde_json::to_vec(&Value::Object(json_obj)).unwrap_or_default();
         let truncated = matched_bytes[..matched_bytes.len().saturating_sub(2)].to_vec();
+        matched_json_body_idx = Some(bodies.len());
         bodies.push(Some(crate::body::BodyView {
             bytes: bytes::Bytes::from(matched_bytes),
             complete: true,
@@ -1634,7 +1884,13 @@ fn build_rgl_fuzz_hints(source: &str, contract: Option<&RouteContract>) -> FuzzC
         host: derive_fuzz_host(contract),
         paths,
         header_pairs,
+        query_pairs,
+        cookie_pairs,
+        claim_pairs,
+        defense_tags,
+        uses_defense,
         bodies,
+        matched_json_body_idx,
     }
 }
 
@@ -1710,6 +1966,7 @@ fn build_declarative_fuzz_hints(
         paths,
         header_pairs,
         bodies,
+        ..Default::default()
     }
 }
 
@@ -1727,12 +1984,21 @@ fn run_fuzz_suite(
     let hints = build_rgl_fuzz_hints(source, contract);
     let long_q = format!("q={}", "x".repeat(512));
     let methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"];
-    let queries = [
-        "",
-        "limit=10&tenant=vip",
-        "empty=&x=1+2&dup=a&dup=b",
-        long_q.as_str(),
+    let mut queries = vec![
+        String::new(),
+        "limit=10&tenant=vip".to_owned(),
+        "empty=&x=1+2&dup=a&dup=b".to_owned(),
+        long_q,
     ];
+    if !hints.query_pairs.is_empty() {
+        let joined = hints
+            .query_pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        queries.push(joined);
+    }
     let backend_names: Vec<String> = allowed_backends
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
@@ -1751,6 +2017,15 @@ fn run_fuzz_suite(
             for (hk, hv) in &hints.header_pairs {
                 headers.insert(hk.clone(), vec![hv.clone()]);
             }
+            if !hints.cookie_pairs.is_empty() {
+                let cstr = hints
+                    .cookie_pairs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                headers.insert("cookie".into(), vec![cstr]);
+            }
         } else {
             for (hk, hv) in &hints.header_pairs {
                 if !next().is_multiple_of(3) {
@@ -1764,7 +2039,11 @@ fn run_fuzz_suite(
             }
         }
         if i >= 2 && next().is_multiple_of(5) {
-            headers.insert("cookie".into(), vec![format!("sid=user-{i}; theme=dark")]);
+            let mut parts = vec![format!("sid=user-{i}"), "theme=dark".into()];
+            for (ck, cv) in &hints.cookie_pairs {
+                parts.push(format!("{ck}={cv}"));
+            }
+            headers.insert("cookie".into(), vec![parts.join("; ")]);
         }
         if i >= 2 && next().is_multiple_of(7) {
             headers.insert("authorization".into(), vec!["Bearer tok-123".into()]);
@@ -1800,21 +2079,68 @@ fn run_fuzz_suite(
         } else {
             hints.paths[next() % hints.paths.len()].clone()
         };
-        let body = if i < 2 && hints.bodies.len() > 7 {
-            // Index 7 is the first complete script-derived matched JSON body.
-            hints.bodies[7].clone()
+        let body = if i < 2
+            && let Some(idx) = hints.matched_json_body_idx
+        {
+            hints.bodies[idx].clone()
         } else {
             hints.bodies[next() % hints.bodies.len()].clone()
         };
+        let claims = if i < 2 && !hints.claim_pairs.is_empty() {
+            let mut m = BTreeMap::new();
+            for (k, v) in &hints.claim_pairs {
+                m.insert(k.clone(), v.clone());
+            }
+            m.into()
+        } else if next().is_multiple_of(6) {
+            let mut m = BTreeMap::from([("sub".into(), format!("u-{i}"))]);
+            for (k, v) in &hints.claim_pairs {
+                m.insert(k.clone(), v.clone());
+            }
+            m.into()
+        } else {
+            Default::default()
+        };
+        let defense = if hints.uses_defense || next().is_multiple_of(8) {
+            let score = match i % 4 {
+                0 => 0,
+                1 => 15,
+                2 => 40,
+                _ => 80,
+            };
+            let trapped = score >= 40;
+            let mut tags = crate::defense::TagMask::default();
+            if score > 0 {
+                for t in &hints.defense_tags {
+                    tags.insert(t);
+                }
+                if hints.defense_tags.is_empty() {
+                    tags.insert("sqli");
+                }
+            }
+            crate::defense::DefenseContext {
+                score,
+                trapped,
+                tags,
+                action: if trapped {
+                    crate::defense::DefenseAction::Honeypot
+                } else {
+                    crate::defense::DefenseAction::Allow
+                },
+            }
+        } else {
+            Default::default()
+        };
+        let query = if i < 2 && !hints.query_pairs.is_empty() {
+            queries.last().cloned().unwrap_or_default()
+        } else {
+            queries[next() % queries.len()].clone()
+        };
         let req = Arc::new(RequestData {
-            claims: if next().is_multiple_of(6) {
-                BTreeMap::from([("sub".into(), format!("u-{i}"))]).into()
-            } else {
-                Default::default()
-            },
+            claims,
             method: method.to_owned(),
             path,
-            query: queries[next() % queries.len()].to_owned(),
+            query,
             host: hints.host.clone(),
             remote_addr: format!("10.0.{}.{}", (i / 255) % 255, (i % 254) + 1),
             scheme: if next().is_multiple_of(2) {
@@ -1823,11 +2149,13 @@ fn run_fuzz_suite(
                 "http"
             }
             .into(),
-            now_ms: 1_766_000_000_000 + (i as u64) * 1000,
+            now_ms: (crate::controls::now_unix_secs() as u64)
+                .saturating_mul(1000)
+                .saturating_add((i as u64) * 1000),
             headers: RequestHeaders::from_multi(headers),
             body,
             backend_health,
-            defense: Default::default(),
+            defense,
         });
         let eval_res = if script.has_response_hook {
             script
@@ -1945,6 +2273,16 @@ fn run_declarative_fuzz_suite(
             }
         }
     }
+    let mut target_names: BTreeSet<String> = allowed_backends.cloned().unwrap_or_default();
+    for rule in &decl.rules {
+        for m in &rule.mirrors {
+            target_names.insert(m.clone());
+        }
+        if let Some(p) = &rule.proxy {
+            target_names.insert(p.clone());
+        }
+    }
+    let backend_names: Vec<String> = target_names.into_iter().collect();
     let mut decision_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut mirror_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cap_violations = 0usize;
@@ -2020,18 +2358,42 @@ fn run_declarative_fuzz_suite(
                 hints.bodies[next() % hints.bodies.len()].clone(),
             )
         };
+        let base_now_ms = (crate::controls::now_unix_secs() as u64).saturating_mul(1000);
+        let queries = ["", "a=1&b=2", "canary=true", "page=1&limit=25"];
+        let backend_health: BTreeMap<String, bool> = backend_names
+            .iter()
+            .enumerate()
+            .map(|(bi, name)| {
+                let ok = if i < decl.rules.len().max(2) {
+                    true
+                } else {
+                    match (i + bi) % 4 {
+                        0 => true,
+                        1 => bi % 2 == 0,
+                        2 => false,
+                        _ => bi == 0,
+                    }
+                };
+                (name.clone(), ok)
+            })
+            .collect();
         let req = RequestData {
             method,
             path,
+            query: queries[i % queries.len()].to_owned(),
             host: hints.host.clone(),
+            remote_addr: format!("10.0.{}.{}", (i / 255) % 255, (i % 254) + 1),
+            scheme: if i % 2 == 0 { "https" } else { "http" }.into(),
+            now_ms: base_now_ms.saturating_add((i as u64) * 1000),
             headers: RequestHeaders::from_gateway(&h),
             body,
+            backend_health,
             ..Default::default()
         };
         let mut roll_state = (i as u32).wrapping_mul(2654435761);
         let outcome = decl.evaluate(
             &req,
-            |_| true,
+            |b| req.backend_health.get(b).copied().unwrap_or(true),
             || {
                 roll_state = roll_state.wrapping_add(1013904223);
                 roll_state % 10_000
@@ -2111,11 +2473,12 @@ fn run_declarative_corpus_diff(
 ) -> CorpusDiffReport {
     diff_corpus(corpus, allowed_backends, |idx, req| {
         let det_roll = ((idx as u32).wrapping_mul(1103515245).wrapping_add(12345)) % 10_000;
+        let is_healthy = |b: &str| req.backend_health.get(b).copied().unwrap_or(true);
         let b_label = before.map_or_else(
             || "pass".to_owned(),
-            |d| decision_signature(&d.evaluate(req, |_| true, || det_roll)),
+            |d| decision_signature(&d.evaluate(req, is_healthy, || det_roll)),
         );
-        let a_label = decision_signature(&after.evaluate(req, |_| true, || det_roll));
+        let a_label = decision_signature(&after.evaluate(req, is_healthy, || det_roll));
         (b_label, a_label, false)
     })
 }
@@ -2189,7 +2552,7 @@ fn run_gateway_preflight(
                     &format!("{base}/v1/validate-gateway"),
                     token,
                     Some(serde_json::to_vec(&doc)?),
-                    MAX_ADMIN_RESPONSE_BYTES,
+                    agent_max_admin_response_bytes(),
                 )?;
                 let valid = status.is_success() && body["valid"] == true;
                 all_valid &= valid;
@@ -2816,6 +3179,7 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
                 "before_source",
                 "validate_admin_url",
                 "validate_token_file",
+                "validate_ca_file",
                 "validate_manifest_yaml",
             ],
             &[
@@ -2824,7 +3188,7 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
                 ("strict", def("boolean", json!(true))),
                 (
                     "fuzz_cases",
-                    json!({"type": "integer", "default": 100, "minimum": 0, "maximum": 1000}),
+                    json!({"type": "integer", "default": 100, "minimum": 0, "maximum": mcp_max_fuzz_cases()}),
                 ),
                 ("max_fuel_pct", def("number", json!(50.0))),
                 ("tests", ty("object")),
@@ -2931,6 +3295,7 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
                 "manifest_yaml",
                 "manifest_path",
                 "openapi_yaml",
+                "openapi_path",
             ],
             &[
                 ("policy_json", ty("object")),
@@ -2953,7 +3318,7 @@ pub fn builtin_mcp_tools(guard: &crate::defense::cli::WriteGuard) -> Vec<McpTool
             tool("rgnix_defense_apply", "Write a full validated WAF + honeypot SecurityPolicy to K8s (SSA) or allowlisted Standalone file with CAS, dry-run, downgrade guard, and audit reason.", &["reason"], &["k8s_namespace", "policy", "target_file", "manifest_yaml", "expected_sha256", "reason"], &[("spec", ty("object")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
             tool("rgnix_defense_patch", "Atomically patch a SecurityPolicy or Standalone defense policy using typed incremental ops.", &["ops", "reason"], &["k8s_namespace", "policy", "target_file", "expected_sha256", "reason"], &[("ops", ty("array")), ("dry_run", def("boolean", json!(false))), ("allow_downgrade", def("boolean", json!(false)))]),
             tool("rgnix_defense_rollback", "Roll back a SecurityPolicy or Standalone defense policy to its previous revision (or emergency observe mode).", &["reason"], &["k8s_namespace", "policy", "target_file", "history_dir", "to_sha256", "reason"], &[("emergency_observe", def("boolean", json!(false)))]),
-            tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP (or all entries) via the server-pinned rgnix Admin API, propagating gossip clear and XDP unban.", &["reason"], &["admin_url", "token_file", "ca_file", "ip", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
+            tool("rgnix_defense_taint_clear", "Emergency untaint/unban a false-positive source IP, single composite/cookie actor (via disc), or all entries via the server-pinned rgnix Admin API, propagating gossip clear and XDP unban.", &["reason"], &["admin_url", "token_file", "ca_file", "ip", "disc", "reason"], &[("route_hash", ty("integer")), ("all", def("boolean", json!(false)))]),
         ]);
     }
     tools
@@ -3516,6 +3881,13 @@ fn dispatch_defense_mcp_tool(
                 terrain.read_paths.extend(t.read_paths);
                 terrain.write_paths.extend(t.write_paths);
                 has_terrain = true;
+            } else if let Some(p) = args["openapi_path"].as_str() {
+                let safe = policy.resolve_read_path(Path::new(p), true)?;
+                let raw = String::from_utf8(read_bounded(&safe, 4 * 1024 * 1024)?)?;
+                let t = crate::defense::intel::extract_terrain_from_openapi(&raw)?;
+                terrain.read_paths.extend(t.read_paths);
+                terrain.write_paths.extend(t.write_paths);
+                has_terrain = true;
             }
             let min_pct = args["min_percent"].as_u64().unwrap_or(0).min(100) as u8;
             let report = crate::defense::intel::audit_coverage(
@@ -3603,42 +3975,69 @@ fn dispatch_defense_mcp_tool(
                 args["ca_file"].as_str(),
             )?;
             let ip = args["ip"].as_str();
+            let disc = match args.get("disc") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => Some(
+                    n.as_u64()
+                        .filter(|&v| v != 0)
+                        .ok_or_else(|| anyhow::anyhow!("disc must be a positive u64"))?,
+                ),
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    Some(cli::parse_discriminator_hash(s)?)
+                }
+                _ => anyhow::bail!("invalid disc parameter"),
+            };
             let route_hash = args["route_hash"].as_u64();
             let all = args["all"].as_bool().unwrap_or(false);
             let target = if all {
                 "all".to_owned()
             } else {
                 format!(
-                    "{}{}",
+                    "{}{}{}",
                     ip.unwrap_or(""),
+                    disc.map(|d| format!("#disc:{d}")).unwrap_or_default(),
                     route_hash.map(|r| format!(":{r}")).unwrap_or_default()
                 )
             };
             let detail = format!("reason={reason}");
             cli::record_defense_audit(
                 &policy.guard,
-                "defense/taint-clear",
+                "taint_clear",
                 &target,
                 "attempt",
                 Some(&detail),
             )?;
-            let cleared = cli::admin_taint_clear_with_reason(
+            let cleared = match cli::admin_taint_clear_full(
                 &admin_url,
                 token_file.as_deref(),
                 ca_file.as_deref(),
                 ip,
+                disc,
                 route_hash,
                 all,
                 Some(reason),
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_detail = format!("{detail} error={e:#}");
+                    let _ = cli::record_defense_audit(
+                        &policy.guard,
+                        "taint_clear",
+                        &target,
+                        "error",
+                        Some(&err_detail),
+                    );
+                    return Err(e);
+                }
+            };
             if let Err(e) = cli::record_defense_audit(
                 &policy.guard,
-                "defense/taint-clear",
+                "taint_clear",
                 &target,
                 "committed",
                 Some(&detail),
             ) {
-                log::error!("defense taint-clear audit: {e}");
+                log::error!("defense taint_clear audit: {e}");
             }
             Ok((cleared, true))
         }
@@ -3657,7 +4056,24 @@ fn dispatch_defense_mcp_tool(
             let rsn = req_write()?;
             let res = if let Some(f) = args["target_file"].as_str() {
                 let cand = if let Some(y) = args["manifest_yaml"].as_str() {
-                    cli::parse_policy_document(y)?.0
+                    let manifest = cli::parse_policy_documents(y)?;
+                    let picked = if let Some(req_name) = args["policy"].as_str() {
+                        manifest
+                            .policies
+                            .iter()
+                            .find(|e| e.name.as_deref() == Some(req_name))
+                            .with_context(|| {
+                                format!("SecurityPolicy {req_name:?} not found in manifest_yaml")
+                            })?
+                    } else {
+                        ensure!(
+                            manifest.policies.len() == 1,
+                            "manifest_yaml contains {} policies; specify `policy` name",
+                            manifest.policies.len()
+                        );
+                        &manifest.policies[0]
+                    };
+                    picked.policy.clone()
                 } else if let Some(v) = args.get("spec").filter(|v| !v.is_null()) {
                     parse_json(v)?
                 } else {
@@ -3666,11 +4082,29 @@ fn dispatch_defense_mcp_tool(
                 cli::apply_to_file(Path::new(f), &cand, guard, exp, dry, down, None)?
             } else if let Some(ns) = args["k8s_namespace"].as_str() {
                 let (pn, spec) = if let Some(y) = args["manifest_yaml"].as_str() {
-                    let obj = cli::parse_policy_document(y)?
-                        .1
-                        .context("manifest_yaml must be SecurityPolicy")?;
-                    let pn = args["policy"]
-                        .as_str()
+                    let manifest = cli::parse_policy_documents(y)?;
+                    let req_name = args["policy"].as_str();
+                    let picked = if let Some(nm) = req_name {
+                        manifest
+                            .policies
+                            .iter()
+                            .find(|e| e.name.as_deref() == Some(nm))
+                            .with_context(|| {
+                                format!("SecurityPolicy {nm:?} not found in manifest_yaml")
+                            })?
+                    } else {
+                        ensure!(
+                            manifest.policies.len() == 1,
+                            "manifest_yaml contains {} SecurityPolicies; specify `policy` name",
+                            manifest.policies.len()
+                        );
+                        &manifest.policies[0]
+                    };
+                    let obj = picked
+                        .k8s_doc
+                        .as_ref()
+                        .context("manifest_yaml entry must be a Kubernetes SecurityPolicy")?;
+                    let pn = req_name
                         .or_else(|| obj["metadata"]["name"].as_str())
                         .context("policy name required")?
                         .to_owned();

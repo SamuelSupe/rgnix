@@ -66,7 +66,7 @@ fn tenancy_max_timeout_secs() -> u64 {
     crate::runtime::env_parse_clamped("RGNIX_TENANCY_MAX_TIMEOUT_SECS", 3600u64, 1, 86_400)
 }
 
-fn tenancy_max_namespaces() -> usize {
+pub(crate) fn tenancy_max_namespaces() -> usize {
     crate::runtime::env_parse_clamped("RGNIX_TENANCY_MAX_NAMESPACES", 1024usize, 16, 16_384)
 }
 

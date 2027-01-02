@@ -87,8 +87,8 @@ pub(crate) fn translate_with_config(
                     let protocols = config.scope.protocols.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
                     let rate_mode = u8::from(matches!(config.rate_mode, RateMode::PerCpu));
                     format!(
-                        "#define DISPATCHER 1\nstatic const struct settings dispatcher_settings = {{.observe={},.malformed={},.unsupported={},.fragments={},.port_count={},.protocol_count={},.ceiling_rate={},.ceiling_burst={},.rate_mode={},.ceiling_id={}ULL,.syncookie_enabled={},.syncookie_mss={},.dynamic_bans_enabled={},.encap_mode={},.vxlan_port={},.rate_divisor=1,.ports={{{ports}}},.protocols={{{protocols}}}}};\nstatic __always_inline int dispatcher_destination(struct packet *p) {{ return {destinations}; }}\n",
-                        u8::from(config.observe), config.malformed.code(), config.unsupported.code(), config.fragments.code(), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, rate_mode, config.ceiling_id(), u8::from(config.syncookie.enabled), config.syncookie.mss, u8::from(config.dynamic_bans.enabled), config.scope.encap.code(), config.scope.vxlan_port
+                        "#define DISPATCHER 1\nstatic const struct settings dispatcher_settings = {{.observe={},.malformed={},.unsupported={},.fragments={},.port_count={},.protocol_count={},.ceiling_rate={},.ceiling_burst={},.rate_mode={},.ceiling_id={}ULL,.syncookie_enabled={},.syncookie_mss={},.dynamic_bans_enabled={},.encap_mode={},.vxlan_port={},.geneve_port={},.rate_divisor=1,.ports={{{ports}}},.protocols={{{protocols}}}}};\nstatic __always_inline int dispatcher_destination(struct packet *p) {{ return {destinations}; }}\n",
+                        u8::from(config.observe), config.malformed.code(), config.unsupported.code(), config.fragments.code(), config.scope.ports.len(), config.scope.protocols.len(), config.ceiling_pps, config.ceiling_burst, rate_mode, config.ceiling_id(), u8::from(config.syncookie.enabled), config.syncookie.mss, u8::from(config.dynamic_bans.enabled), config.scope.encap.code(), config.scope.vxlan_port, config.scope.geneve_port
                     )
                 } else { String::new() };
                 let mut defines = format!(
@@ -344,12 +344,25 @@ impl Builder {
                 "rate/burst must be 1..1000000000"
             );
             let (kind, prefix4, prefix6) = match key.as_str() {
-                "global" => (0, 0, 0),
+                "global" => (0u32, 0u32, 0u32),
                 "src_ip" => (1, 32, 128),
                 "src_subnet" => (1, 24, 64),
                 "dst_port" => (2, 0, 0),
                 "src_ip_dst_port" => (3, 32, 128),
-                _ => bail!("key must be global, src_ip, src_subnet, dst_port or src_ip_dst_port"),
+                other => {
+                    if let Some(rest) = other.strip_prefix("src_subnet/")
+                        && let Some((v4s, v6s)) = rest.split_once('/')
+                        && let (Ok(v4), Ok(v6)) = (v4s.parse::<u32>(), v6s.parse::<u32>())
+                        && (1..=32).contains(&v4)
+                        && (1..=128).contains(&v6)
+                    {
+                        (1, v4, v6)
+                    } else {
+                        bail!(
+                            "key must be global, src_ip, src_subnet, src_subnet/<v4>/<v6>, dst_port or src_ip_dst_port"
+                        );
+                    }
+                }
             };
             self.metadata.keyed_rates |= kind != 0;
             let id = config::id(format!("{name}:{label}:{key}:{rate}:{burst}").as_bytes());
@@ -1555,6 +1568,7 @@ static struct set_value g_vip_val = {{ .expires = 0 }};
 
 static const u8 VIP4[4]       = {{ 198, 51, 100, 10 }};
 static const u8 NON_VIP4[4]   = {{ 198, 51, 100, 99 }};
+static const u8 SRC4[4]       = {{ 10, 0, 0, 2 }};
 static const u8 UNDERLAY4[4]  = {{ 10, 0, 0, 1 }};
 static const u8 UNDERLAY6[16] = {{ 0x20,0x01,0x0d,0xb8,0x00,0x10,0,0,0,0,0,0,0,0,0,1 }};
 
@@ -1788,6 +1802,45 @@ int main(void) {{
 
     g_cfg.unsupported = 2;
     assert(run_pkt(v6_long, sizeof(v6_long)) == 2);
+
+    // 8. Geneve (encap_mode=4) TEB Ethernet + 4-byte Geneve option decapsulation!
+    g_cfg.encap_mode = 4;
+    g_cfg.geneve_port = 6081;
+    g_cfg.unsupported = 1;
+    g_cfg.fragments = 1;
+    u8 geneve_teb[14 + 20 + 8 + 12 + 14 + 20 + 20];
+    memset(geneve_teb, 0, sizeof(geneve_teb));
+    geneve_teb[12] = 0x08; geneve_teb[13] = 0x00;
+    // Outer IPv4 UDP
+    geneve_teb[14] = 0x45;
+    u16 g_outer_tot = (u16)(sizeof(geneve_teb) - 14);
+    geneve_teb[16] = (u8)(g_outer_tot >> 8); geneve_teb[17] = (u8)(g_outer_tot & 0xff);
+    geneve_teb[23] = 17;
+    memcpy(geneve_teb + 26, SRC4, 4);
+    memcpy(geneve_teb + 30, UNDERLAY4, 4);
+    // UDP dst=6081
+    u16 g_udp_len = (u16)(sizeof(geneve_teb) - 34);
+    geneve_teb[34] = 0x30; geneve_teb[35] = 0x39;
+    geneve_teb[36] = (u8)(6081 >> 8); geneve_teb[37] = (u8)(6081 & 0xff);
+    geneve_teb[38] = (u8)(g_udp_len >> 8); geneve_teb[39] = (u8)(g_udp_len & 0xff);
+    // Geneve header: ver=0, opt_len=1 (4 bytes), proto=0x6558 (TEB)
+    geneve_teb[42] = 0x01;
+    geneve_teb[44] = 0x65; geneve_teb[45] = 0x58;
+    // Inner Ethernet (at 54..68): EtherType 0x0800
+    geneve_teb[66] = 0x08; geneve_teb[67] = 0x00;
+    // Inner IPv4 TCP to VIP4 (at 68..88)
+    geneve_teb[68] = 0x45;
+    geneve_teb[70] = 0; geneve_teb[71] = 40;
+    geneve_teb[77] = 6;
+    memcpy(geneve_teb + 80, SRC4, 4);
+    memcpy(geneve_teb + 84, VIP4, 4);
+    // Inner TCP (at 88..108)
+    geneve_teb[90] = 0; geneve_teb[91] = 80;
+    geneve_teb[100] = 0x50;
+    assert(run_pkt(geneve_teb, sizeof(geneve_teb)) == 1);
+    // Inner IPv4 TCP to NON_VIP4 passes via destination scope bypass
+    memcpy(geneve_teb + 84, NON_VIP4, 4);
+    assert(run_pkt(geneve_teb, sizeof(geneve_teb)) == 2);
 
     printf("OUTER_ENCAP_FRAGMENT_REGRESSION_PASSED\n");
     return 0;

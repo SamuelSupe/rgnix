@@ -1,6 +1,6 @@
 # RGL XDP packet policies
 
-Available on Linux amd64/arm64. **v2.3.8 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition. When paired with the built-in [Fast-Path WAF & Active Honeypot](waf-honeypot.md) via `--ebpf-ban-socket`, `Gateway`-scoped bans and `DELETE /v1/bans` emergency unbans synchronize directly with the XDP ban map.
+Available on Linux amd64/arm64. **v2.4.0 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition. When paired with the built-in [Fast-Path WAF & Active Honeypot](waf-honeypot.md) via `--ebpf-ban-socket` (authorized by primary or supplemental GID via `/proc/<pid>/status`), `Gateway`-scoped bans and `DELETE /v1/bans` emergency unbans synchronize directly with the XDP ban map. `--interface` accepts a single NIC, `auto` (default-route NIC discovery), or a comma-separated multi-NIC list.
 
 `on_xdp()` is an administrator-owned packet hook compiled through RGL → C/Clang → eBPF → Linux verifier/JIT. Packets stay in the kernel. A separate node agent owns one interface while HTTP services and tenant plugins run unprivileged. XDP matches packet IPs and ports, including a supported inner packet when tunnel parsing is enabled.
 
@@ -52,7 +52,7 @@ end
 | `xdp.pass("rule")`, `xdp.drop("rule")` | Final verdict with optional stable rule name. Implicit completion passes. |
 | `xdp.allow_rate(PPS)` | Compatibility API: one-second shared fixed window per call site; new policies should use named token buckets. |
 
-Keys: `global`, `src_ip`, `src_subnet` (IPv4 /24, IPv6 /64), `dst_port`, `src_ip_dst_port`. Packet/byte rate and burst are literal integers from 1 through 1,000,000,000. Rate budgets apply per interface. The default `rate_mode: exact` shares each budget across CPUs using atomic timestamps. The optional `per_cpu` mode uses per-CPU state and is sensitive to RX queue and CPU distribution. Use `exact` when the interface-wide quota must be enforced without per-CPU approximation. A false check does not itself drop: the RGL code decides its verdict. Short circuit evaluation determines which budgets are consumed; consuming an earlier budget is not rolled back if a later check fails.
+Keys: `global`, `src_ip`, `src_subnet` (default IPv4 /24, IPv6 /64; or custom `src_subnet/<v4>/<v6>` such as `src_subnet/20/56`), `dst_port`, `src_ip_dst_port`. Packet/byte rate and burst are literal integers from 1 through 1,000,000,000. Rate budgets apply per interface. The default `rate_mode: exact` shares each budget across CPUs using atomic timestamps. The optional `per_cpu` mode uses per-CPU state and is sensitive to RX queue and CPU distribution. Use `exact` when the interface-wide quota must be enforced without per-CPU approximation. A false check does not itself drop: the RGL code decides its verdict. Short circuit evaluation determines which budgets are consumed; consuming an earlier budget is not rolled back if a later check fails.
 
 Named buckets use conservative GCRA token accounting. A burst costs tokens immediately; time replenishes them up to the burst capacity. Nanosecond rounding can slightly under-admit high rates. Eight failed CAS attempts deny conservatively and increment a separate contention metric. A packet larger than a byte bucket's burst is rejected.
 
@@ -73,7 +73,7 @@ JSON version 1 rejects unknown fields. [Example](../examples/xdp-policy.json):
 | `revision` | Operator label, up to 128 characters; status also reports content digests. |
 | `observe` | Evaluate the complete policy and budgets, but turn drops into passes. Record `would_drop`. |
 | `scope.destinations`, `scope.ports`, `scope.protocols` | OR within each list, AND across lists. Empty list means unrestricted. Bounds 32 CIDRs, 32 ports, 16 numeric IP protocols (6 TCP, 17 UDP). |
-| `scope.encap`, `scope.vxlan_port` | Select `none` (default), `ipip`, `gre` or `vxlan`. When the selected tunnel header is recognized, the policy matches the inner IP packet. The VXLAN UDP destination port defaults to 4789. |
+| `scope.encap`, `scope.vxlan_port`, `scope.geneve_port` | Select `none` (default), `ipip`, `gre`, `vxlan`, or `geneve` (RFC 8926 TEB + options). When the selected tunnel header is recognized, the policy matches the inner IP packet. Default ports: VXLAN `4789`, Geneve `6081`. |
 | `malformed`, `unsupported` | `pass` or `drop`; default `drop`. |
 | `fragments` | `pass`, `drop`, or `policy` (default). A policy with `fragments: drop` and a nonempty `scope.ports` is rejected. |
 | `rate_mode` | `exact` (default) or `per_cpu`. |
@@ -153,7 +153,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## Kubernetes rollout
 
-Setting Helm `xdp.enabled: true` deploys a separate DaemonSet with minimal capabilities, no API token, host bpffs/locks, optional node-local history and convergence-aware probes. Set `xdp.image.tag: "2.3.8"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
+Setting Helm `xdp.enabled: true` deploys a separate DaemonSet with minimal capabilities, no API token, release-scoped host bpffs `--pin-dir`, host locks, optional node-local history, `xdp.otlpCaConfigMap`, `xdp.serviceMonitor`, `banSocketGid` inheriting `podSecurityContext.runAsGroup` by default, and convergence-aware probes. Set `xdp.image.tag: "2.4.0"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
 
 Use disjoint node labels such as `rgnix.io/xdp-ring=canary|stable` and separate Helm releases/ConfigMaps. Start canaries in observe mode; inspect rule counters and node `/status`, enforce on canaries, then promote the same immutable artifact digest. `maxUnavailable: 1`, `minReadySeconds: 10` and `/readyz` convergence stop progression on rejected updates. A persistent link can cover binary restart intervals; plan explicit detach before node/interface/CNI removal. Node-local history is not replicated across nodes.
 
@@ -161,7 +161,7 @@ See [the standalone DaemonSet example](../examples/xdp-daemonset.yaml). Seccomp 
 
 ## Replay and verification
 
-Run these checks with an ABI 3 object and the v2.3.8 executable before enabling enforcement on target nodes.
+Run these checks with an ABI 3 object and the v2.4.0 executable before enabling enforcement on target nodes.
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000

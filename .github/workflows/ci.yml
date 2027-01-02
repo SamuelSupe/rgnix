@@ -22,19 +22,49 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/check.sh
       - run: cargo clippy --locked --all-targets -j 2 -- -D warnings
-      - name: XDP kernel and isolated network regression
-        run: |
-          mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
-          sudo python3 scripts/xdp_integration.py target/debug/rgnix --libxdp --output .local/xdp-validation.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: xdp-validation
-          include-hidden-files: true
-          path: .local/xdp-validation.json
       - uses: azure/setup-helm@v4
       - run: helm lint charts/rgnix
       - run: python3 scripts/helm_matrix_test.py
+  xdp-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XDP and native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl curl python3 clang iproute2
+          sudo apt-get install -y xdp-tools || true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: xdp-${{ matrix.runner }}
+      - name: Build rgnix for kernel XDP tests
+        run: cargo build --locked --bin rgnix -j 2
+      - name: XDP kernel and isolated veth regression (${{ matrix.runner }})
+        run: |
+          uname -a
+          mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
+          extra_args=()
+          if command -v xdp-loader >/dev/null 2>&1; then
+            extra_args+=(--libxdp)
+          fi
+          mkdir -p .local
+          sudo python3 scripts/xdp_integration.py target/debug/rgnix "${extra_args[@]}" --output ".local/xdp-validation-${{ matrix.runner }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xdp-validation-${{ matrix.runner }}
+          include-hidden-files: true
+          path: .local/xdp-validation-${{ matrix.runner }}.json
   security:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

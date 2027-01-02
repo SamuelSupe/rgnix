@@ -341,21 +341,31 @@ impl BanClient {
         self.upsert_tx.is_some()
     }
 
-    fn ip_to_ban_cidr(&self, ip: IpAddr) -> String {
+    fn ip_to_ban_cidr_with_prefix(&self, ip: IpAddr, v6_prefix: u8) -> String {
         match crate::identity::canonical_ip(ip) {
             IpAddr::V4(v4) => format!("{v4}/32"),
             IpAddr::V6(v6) => {
-                let net = mask_ipv6_prefix(v6, self.ipv6_prefix);
-                format!("{net}/{}", self.ipv6_prefix)
+                let pfx = v6_prefix.clamp(48, 128);
+                let net = mask_ipv6_prefix(v6, pfx);
+                format!("{net}/{pfx}")
             }
         }
     }
 
+    #[cfg(test)]
+    fn ip_to_ban_cidr(&self, ip: IpAddr) -> String {
+        self.ip_to_ban_cidr_with_prefix(ip, self.ipv6_prefix)
+    }
+
     pub fn ban_ip(&self, ip: IpAddr, ttl_secs: u64, reason: &str) {
+        self.ban_ip_with_v6_prefix(ip, ttl_secs, reason, self.ipv6_prefix);
+    }
+
+    pub fn ban_ip_with_v6_prefix(&self, ip: IpAddr, ttl_secs: u64, reason: &str, v6_prefix: u8) {
         let Some(tx) = &self.upsert_tx else {
             return;
         };
-        let cidr = self.ip_to_ban_cidr(ip);
+        let cidr = self.ip_to_ban_cidr_with_prefix(ip, v6_prefix);
         let _ = tx.try_send(BanOp::Upsert(BanRequest {
             cidr,
             ttl_secs,
@@ -366,10 +376,14 @@ impl BanClient {
     /// Prioritized asynchronous XDP unban (`DELETE /v1/bans`) using a dedicated delete channel
     /// so an upsert burst cannot drop operator/untaint unban operations.
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
+        self.unban_ip_with_v6_prefix(ip, self.ipv6_prefix)
+    }
+
+    pub fn unban_ip_with_v6_prefix(&self, ip: IpAddr, v6_prefix: u8) -> bool {
         let Some(tx) = &self.delete_tx else {
             return false;
         };
-        let cidr = self.ip_to_ban_cidr(ip);
+        let cidr = self.ip_to_ban_cidr_with_prefix(ip, v6_prefix);
         tx.try_send(cidr).is_ok()
     }
 }
@@ -525,6 +539,26 @@ pub fn validate_ban_request(
     cfg: &super::config::DynamicBanConfig,
     scope: &super::config::Scope,
 ) -> Result<(IpNet, u64)> {
+    let opted_in_private: Vec<IpNet> = std::env::var("RGNIX_XDP_BAN_ALLOW_CIDRS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| s.trim().parse::<IpNet>().ok())
+                .map(crate::identity::canonical_net)
+                .filter(|n| n.prefix_len() > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    validate_ban_request_with_opt_in(cidr_str, ttl_secs, cfg, scope, &opted_in_private)
+}
+
+fn validate_ban_request_with_opt_in(
+    cidr_str: &str,
+    ttl_secs: u64,
+    cfg: &super::config::DynamicBanConfig,
+    scope: &super::config::Scope,
+    opted_in_private: &[IpNet],
+) -> Result<(IpNet, u64)> {
     ensure!(
         cfg.enabled,
         "dynamic bans are disabled in active XDP config"
@@ -548,13 +582,11 @@ pub fn validate_ban_request(
             );
         }
     }
-    const FORBIDDEN: [&str; 16] = [
+    // Unconditionally forbidden ranges (unspecified, loopback, link-local/IMDS, multicast,
+    // broadcast, IPv4-mapped, NAT64) can never be banned even via `RGNIX_XDP_BAN_ALLOW_CIDRS`.
+    const ALWAYS_FORBIDDEN: [&str; 11] = [
         "0.0.0.0/8",
-        "100.64.0.0/10",
         "127.0.0.0/8",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
         "169.254.0.0/16",
         "224.0.0.0/4",
         "240.0.0.0/4",
@@ -563,15 +595,33 @@ pub fn validate_ban_request(
         "::ffff:0:0/96",
         "64:ff9b::/96",
         "fe80::/10",
-        "fc00::/7",
         "ff00::/8",
     ];
-    for reserved in FORBIDDEN {
+    for reserved in ALWAYS_FORBIDDEN {
         let reserved: IpNet = reserved.parse().expect("valid static CIDR");
         ensure!(
             !cidrs_overlap(net, reserved),
             "refusing dynamic ban overlapping reserved range {reserved}"
         );
+    }
+    // Private/internal enterprise ranges (RFC1918, CGNAT, ULA) are forbidden by default,
+    // but operators on internal networks may opt in to specific sub-ranges via `RGNIX_XDP_BAN_ALLOW_CIDRS`.
+    const PRIVATE_RANGES: [&str; 5] = [
+        "100.64.0.0/10",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+    ];
+    let explicitly_allowed = opted_in_private.iter().any(|allow| allow.contains(&net));
+    if !explicitly_allowed {
+        for reserved in PRIVATE_RANGES {
+            let reserved: IpNet = reserved.parse().expect("valid static CIDR");
+            ensure!(
+                !cidrs_overlap(net, reserved),
+                "refusing dynamic ban overlapping reserved range {reserved}"
+            );
+        }
     }
     for allowed in cfg
         .allowlist
@@ -591,6 +641,18 @@ pub fn validate_ban_request(
     };
     ensure!(ttl <= 2_592_000, "dynamic ban TTL exceeds 30 days maximum");
     Ok((net, ttl))
+}
+
+/// Parses `/proc/<pid>/status` and returns `true` when `target_gid` appears in the `Groups:` line.
+pub(crate) fn proc_status_has_group(status_text: &str, target_gid: u32) -> bool {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Groups:") {
+            return rest
+                .split_whitespace()
+                .any(|tok| tok.parse::<u32>().ok() == Some(target_gid));
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -792,7 +854,21 @@ pub mod ban_server {
             return false;
         }
         let euid = unsafe { libc::geteuid() };
-        cred.uid == 0 || cred.uid == euid || allowed_gid.is_some_and(|g| cred.gid == g)
+        if cred.uid == 0 || cred.uid == euid {
+            return true;
+        }
+        if let Some(g) = allowed_gid {
+            if cred.gid == g {
+                return true;
+            }
+            if cred.pid > 0
+                && let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", cred.pid))
+                && super::proc_status_has_group(&status, g)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn err_json(msg: impl std::fmt::Display) -> String {
@@ -846,9 +922,9 @@ pub mod ban_server {
                 .map_err(|_| anyhow::anyhow!("XDP state poisoned"))?;
             Ok(match (method.as_str(), target.as_str()) {
                 ("GET", "/v1/bans/stats") => {
-                    let (entries, _) = active.loaded.prune_dynamic_bans().unwrap_or((0, 0));
+                    let (entries, _) = active.prune_dynamic_bans().unwrap_or((0, 0));
                     active.dynamic_ban_entries = entries;
-                    let stats = active.loaded.all_stats().unwrap_or([0; 32]);
+                    let stats = active.all_stats().unwrap_or([0; 32]);
                     let drops = active.previous[13].saturating_add(stats[13]);
                     (
                         200,
@@ -871,7 +947,7 @@ pub mod ban_server {
                             &cfg.dynamic_bans,
                             &cfg.scope,
                         ) {
-                            Ok((net, ttl)) => match active.loaded.upsert_dynamic_ban(net, ttl) {
+                            Ok((net, ttl)) => match active.upsert_dynamic_ban(net, ttl) {
                                 Ok(()) => (
                                     200,
                                     serde_json::json!({
@@ -906,7 +982,7 @@ pub mod ban_server {
                         Err(anyhow::anyhow!("missing target cidr"))
                     };
                     match target_cidr.and_then(|raw| parse_cidr_or_ip(&raw)) {
-                        Ok(net) => match active.loaded.delete_dynamic_ban(net) {
+                        Ok(net) => match active.delete_dynamic_ban(net) {
                             Ok(()) => (
                                 200,
                                 serde_json::json!({ "status": "deleted", "cidr": net.to_string() })
@@ -933,6 +1009,15 @@ pub mod ban_server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_status_has_group_matches_supplemental_groups() {
+        let status = "Name:\trgnix\nUid:\t10101\t10101\t10101\t10101\nGid:\t10101\t10101\t10101\t10101\nGroups:\t100 10101 20050 \n";
+        assert!(proc_status_has_group(status, 20050));
+        assert!(proc_status_has_group(status, 100));
+        assert!(!proc_status_has_group(status, 9999));
+        assert!(!proc_status_has_group("Name:\trgnix\n", 100));
+    }
 
     #[test]
     fn flood_tracker_respects_config_threshold_ipv6_prefix_and_oldest_eviction() {
@@ -1101,6 +1186,53 @@ mod tests {
         assert_eq!(
             parse_cidr_or_ip(&decoded).unwrap(),
             "2001:db8::1/128".parse::<IpNet>().unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_ban_request_private_opt_in_and_ipv6_prefix_helper() {
+        let cfg = super::super::config::DynamicBanConfig {
+            enabled: true,
+            default_ttl_secs: 300,
+            min_prefix_v4: 24,
+            min_prefix_v6: 64,
+            ..Default::default()
+        };
+        let scope = super::super::config::Scope::default();
+
+        // Private RFC1918 rejected by default, permitted when explicitly opted in.
+        assert!(validate_ban_request_with_opt_in("10.20.30.40/32", 60, &cfg, &scope, &[]).is_err());
+        let opt_in: Vec<IpNet> = vec!["10.20.0.0/16".parse().unwrap()];
+        let (net, ttl) =
+            validate_ban_request_with_opt_in("10.20.30.40/32", 60, &cfg, &scope, &opt_in).unwrap();
+        assert_eq!(net, "10.20.30.40/32".parse::<IpNet>().unwrap());
+        assert_eq!(ttl, 60);
+        // Outside opted-in subrange remains rejected.
+        assert!(
+            validate_ban_request_with_opt_in("10.99.1.1/32", 60, &cfg, &scope, &opt_in).is_err()
+        );
+        // Loopback & link-local/IMDS remain unconditionally forbidden even if placed in opt-in list.
+        let evil_opt: Vec<IpNet> = vec![
+            "127.0.0.0/8".parse().unwrap(),
+            "169.254.0.0/16".parse().unwrap(),
+        ];
+        assert!(
+            validate_ban_request_with_opt_in("127.0.0.1/32", 60, &cfg, &scope, &evil_opt).is_err()
+        );
+        assert!(
+            validate_ban_request_with_opt_in("169.254.169.254/32", 60, &cfg, &scope, &evil_opt)
+                .is_err()
+        );
+
+        let client = BanClient::disabled();
+        let v6: IpAddr = "2001:db8:abcd:1234::99".parse().unwrap();
+        assert_eq!(
+            client.ip_to_ban_cidr_with_prefix(v6, 64),
+            "2001:db8:abcd:1234::/64"
+        );
+        assert_eq!(
+            client.ip_to_ban_cidr_with_prefix(v6, 128),
+            "2001:db8:abcd:1234::99/128"
         );
     }
 }

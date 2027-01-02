@@ -337,7 +337,11 @@ impl Compiler {
         wait: bool,
     ) -> Result<Arc<CompiledScript>> {
         let wasm = format.is_wasm();
-        let max_bytes = if wasm { 2 * 1024 * 1024 } else { 1024 * 1024 };
+        let max_bytes = if wasm {
+            super::artifact::max_artifact_bytes()
+        } else {
+            1024 * 1024
+        };
         ensure!(bytes.len() <= max_bytes, "tenant script exceeds limit");
         if wasm {
             ensure!(

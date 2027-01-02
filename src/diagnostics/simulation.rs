@@ -76,8 +76,8 @@ pub async fn simulate(
     live_auth: bool,
 ) -> Result<Value> {
     ensure!(
-        input.path.len() <= 8192
-            && input.body.len() <= crate::body::MAX_INSPECT_BYTES
+        input.path.len() <= crate::proxy::max_uri_bytes()
+            && input.body.len() <= crate::body::max_inspect_bytes()
             && (1..=1000).contains(&input.repeat),
         "simulation input exceeds URI/body/repeat limits"
     );
@@ -392,60 +392,127 @@ pub async fn simulate(
                     _ => {}
                 }
             }
-            if !defense_diverted && let Some(script) = &route.script {
-                run.body = plugin_policy.view(shared_body.as_ref());
-                for (alias, key) in &route.allowed_backends {
-                    let healthy = snapshot
-                        .backends
-                        .get(key)
-                        .is_some_and(|b| b.is_healthy_for_routing());
-                    run.backend_health.insert(alias.clone(), healthy);
-                }
-                match script.request_with_config(Arc::new(run.clone()), route.plugin_config.clone())
-                {
-                    Ok((_, outcome)) => {
-                        let decision = match outcome.decision {
-                            Decision::Pass => json!({"pass":true}),
-                            Decision::Proxy(name) => {
-                                ensure!(
-                                    route.allowed_backends.contains_key(&name),
-                                    "plugin selected undeclared backend"
-                                );
-                                backend = route.allowed_backends.get(&name).cloned();
-                                json!({"backend":name})
-                            }
-                            Decision::Reply {
-                                status,
-                                headers,
-                                body,
-                                reason,
-                            } => {
-                                forwarded = false;
-                                let body_str = String::from_utf8_lossy(&body).into_owned();
-                                result["outbound"] = json!({"kind":"return","status":status,"headers":headers,"body":body_str,"reason":reason});
-                                json!({"status":status,"headers":headers,"body":body_str,"reason":reason})
-                            }
-                        };
-                        result["plugin"] = json!({
-                            "decision": decision,
-                            "mirrors": outcome.mirrors,
-                            "fuel_used": outcome.fuel_used,
-                            "path": outcome.edits.path,
-                            "query": outcome.edits.query,
-                            "headers": outcome.edits.headers
-                        });
-                        if let Some(path) = outcome.edits.path {
-                            edits.path = Some(path);
-                        }
-                        if let Some(query) = outcome.edits.query {
-                            edits.query = Some(query);
-                        }
-                        edits.headers.extend(outcome.edits.headers);
+            let mut plugin_mirrors: Vec<String> = Vec::new();
+            let apply_plugin_err = |err: anyhow::Error,
+                                    result: &mut Value,
+                                    backend: &mut Option<String>,
+                                    forwarded: &mut bool| {
+                use crate::model::ScriptErrorMode;
+                let sp = &route.settings.script_policy;
+                match sp.on_error {
+                    ScriptErrorMode::FailOpen => {
+                        result["plugin"] =
+                            json!({"error": err.to_string(), "on_error": "failOpen"});
                     }
-                    Err(e) => {
-                        forwarded = false;
+                    ScriptErrorMode::Fallback => {
+                        if let Some(fb) = sp
+                            .fallback_backend
+                            .as_deref()
+                            .and_then(|alias| route.allowed_backends.get(alias))
+                        {
+                            *backend = Some(fb.clone());
+                            result["plugin"] = json!({
+                                "error": err.to_string(),
+                                "on_error": "fallback",
+                                "fallback_backend": sp.fallback_backend
+                            });
+                        } else {
+                            *forwarded = false;
+                            result["status"] = json!(500);
+                            result["error"] = json!(err.to_string());
+                        }
+                    }
+                    ScriptErrorMode::FailClosed => {
+                        *forwarded = false;
                         result["status"] = json!(500);
-                        result["error"] = json!(e.to_string());
+                        result["error"] = json!(err.to_string());
+                    }
+                }
+            };
+            if !defense_diverted
+                && (route.settings.experiment.declarative.is_some() || route.script.is_some())
+            {
+                if route.experiment_bypassed() {
+                    result["plugin"] = json!({"bypassed": true});
+                } else {
+                    run.body = plugin_policy.view(shared_body.as_ref());
+                    for (alias, key) in &route.allowed_backends {
+                        let healthy = snapshot
+                            .backends
+                            .get(key)
+                            .is_some_and(|b| b.is_healthy_for_routing());
+                        run.backend_health.insert(alias.clone(), healthy);
+                    }
+                    let eval_res: Result<crate::script::RequestOutcome> = if let Some(decl) =
+                        &route.settings.experiment.declarative
+                    {
+                        let mut roll_state = (sample as u32).wrapping_mul(2654435761);
+                        let out = decl.evaluate(
+                            &run,
+                            |alias| run.backend_health.get(alias).copied().unwrap_or(false),
+                            || {
+                                roll_state = roll_state.wrapping_add(1013904223);
+                                roll_state % 10_000
+                            },
+                        );
+                        Ok(out)
+                    } else if let Some(script) = &route.script {
+                        script
+                            .request_with_config(Arc::new(run.clone()), route.plugin_config.clone())
+                            .map(|(_, out)| out)
+                    } else {
+                        unreachable!()
+                    };
+                    match eval_res.and_then(|outcome| {
+                        route
+                            .settings
+                            .script_policy
+                            .capabilities
+                            .validate_request_outcome(&outcome, |b| {
+                                route.allowed_backends.contains_key(b)
+                            })?;
+                        Ok(outcome)
+                    }) {
+                        Ok(outcome) => {
+                            let decision = match outcome.decision {
+                                Decision::Pass => json!({"pass":true}),
+                                Decision::Proxy(name) => {
+                                    backend = route.allowed_backends.get(&name).cloned();
+                                    json!({"backend":name})
+                                }
+                                Decision::Reply {
+                                    status,
+                                    headers,
+                                    body,
+                                    reason,
+                                } => {
+                                    forwarded = false;
+                                    let body_str = String::from_utf8_lossy(&body).into_owned();
+                                    result["outbound"] = json!({"kind":"return","status":status,"headers":headers,"body":body_str,"reason":reason});
+                                    json!({"status":status,"headers":headers,"body":body_str,"reason":reason})
+                                }
+                            };
+                            plugin_mirrors = outcome.mirrors.clone();
+                            result["plugin"] = json!({
+                                "declarative": route.settings.experiment.declarative.is_some(),
+                                "decision": decision,
+                                "mirrors": outcome.mirrors,
+                                "fuel_used": outcome.fuel_used,
+                                "path": outcome.edits.path,
+                                "query": outcome.edits.query,
+                                "headers": outcome.edits.headers
+                            });
+                            if let Some(path) = outcome.edits.path {
+                                edits.path = Some(path);
+                            }
+                            if let Some(query) = outcome.edits.query {
+                                edits.query = Some(query);
+                            }
+                            edits.headers.extend(outcome.edits.headers);
+                        }
+                        Err(e) => {
+                            apply_plugin_err(e, &mut result, &mut backend, &mut forwarded);
+                        }
                     }
                 }
             }
@@ -457,6 +524,7 @@ pub async fn simulate(
                     request: &run,
                     edits: &edits,
                     backend,
+                    plugin_mirrors: &plugin_mirrors,
                     original_uri: &input.path,
                     original_peer: &input.client,
                     scheme: &scheme,

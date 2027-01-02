@@ -12,11 +12,12 @@ for PLUGIN_NAME in "${PLUGINS[@]}"; do
   ARCHIVE="${OUT_DIR}/${PLUGIN_NAME}-plugin.tar.gz"
 
   echo "Validating plugin bundle at ${PLUGIN_DIR}..."
-  python3 - "${PLUGIN_DIR}" "${PLUGIN_NAME}" <<'PY'
-import json, pathlib, sys
+  python3 - "${PLUGIN_DIR}" "${PLUGIN_NAME}" "${ROOT_DIR}/Cargo.toml" <<'PY'
+import json, pathlib, sys, tomllib
 
 plugin_dir = pathlib.Path(sys.argv[1])
 plugin_name = sys.argv[2]
+cargo_version = tomllib.loads(pathlib.Path(sys.argv[3]).read_text())["package"]["version"]
 required = [
     "plugin.json",
     "mcp_config.json",
@@ -40,6 +41,9 @@ manifest = json.loads((plugin_dir / "plugin.json").read_text())
 unknown = set(manifest.keys()) - allowed_keys
 assert not unknown, f"unknown top-level keys in plugin.json: {unknown}"
 assert manifest["name"] == plugin_name
+assert manifest["version"] == cargo_version, (
+    f"plugin.json version {manifest['version']!r} != Cargo.toml {cargo_version!r}"
+)
 assert len(manifest.get("suggestedPrompts", [])) == 3
 assert (plugin_dir / manifest["logo"]).is_file(), "logo path does not exist"
 
@@ -54,6 +58,9 @@ for mcp_file in ("mcp_config.json", ".mcp.json"):
 # Validate Claude Code plugin manifest.
 cc = json.loads((plugin_dir / ".claude-plugin/plugin.json").read_text())
 assert cc["name"] == plugin_name
+assert cc["version"] == cargo_version, (
+    f".claude-plugin/plugin.json version {cc['version']!r} != Cargo.toml {cargo_version!r}"
+)
 
 # Validate SKILL.md YAML frontmatter.
 skill_text = (plugin_dir / f"skills/{plugin_name}/SKILL.md").read_text()

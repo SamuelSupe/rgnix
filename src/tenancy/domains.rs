@@ -85,7 +85,11 @@ fn normalize_host(host: &str) -> String {
 
 impl Domains {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.0.len() <= 4096, "at most 4096 domain grants");
+        let max_grants = super::tenancy_max_namespaces().saturating_mul(4).max(4096);
+        ensure!(
+            self.0.len() <= max_grants,
+            "at most {max_grants} domain grants"
+        );
         // Check both single-label parent wildcards AND multi-label / wildcard-to-wildcard
         // ancestors so Gateway API multi-label wildcard matching cannot bypass tenant grants.
         for (host, namespaces) in &self.0 {

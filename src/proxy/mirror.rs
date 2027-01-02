@@ -21,7 +21,7 @@ pub(crate) fn max_mirror_body_bytes() -> usize {
     })
 }
 
-fn default_gw_mirror_body_bytes() -> usize {
+pub(crate) fn default_gw_mirror_body_bytes() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         crate::runtime::env_parse_clamped(

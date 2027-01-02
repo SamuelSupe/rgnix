@@ -1,7 +1,12 @@
 {{- $metrics := default dict .Values.metrics }}
 {{- $sm := default dict $metrics.serviceMonitor }}
+{{- $dpPm := default dict $metrics.dataPlanePodMonitor }}
+{{- $watchNamespaces := default (list) .Values.watchNamespaces | uniq }}
 {{- if and $sm.enabled (not $metrics.enabled) }}
 {{- fail "metrics.serviceMonitor.enabled requires metrics.enabled" }}
+{{- end }}
+{{- if and $dpPm.enabled (not $metrics.enabled) }}
+{{- fail "metrics.dataPlanePodMonitor.enabled requires metrics.enabled" }}
 {{- end }}
 {{- if $metrics.enabled }}
 apiVersion: v1
@@ -50,7 +55,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- end }}
-      interval: {{ default "15s" $sm.interval | quote }}
+      interval: {{ default "30s" $sm.interval | quote }}
       scrapeTimeout: {{ default "10s" $sm.scrapeTimeout | quote }}
       honorLabels: {{ default false $sm.honorLabels }}
       {{- with $sm.relabelings }}
@@ -58,6 +63,46 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $sm.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- if and (eq .Values.mode "operator") $dpPm.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ .Release.Name }}-dataplane
+  {{- with $dpPm.labels }}
+  labels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if $watchNamespaces }}
+  namespaceSelector:
+    matchNames:
+      {{- range $watchNamespaces }}
+      - {{ . | quote }}
+      {{- end }}
+  {{- else }}
+  namespaceSelector:
+    any: true
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rgnix
+      app.kubernetes.io/managed-by: {{ default "rgnix-operator" .Values.fieldManager | quote }}
+  podMetricsEndpoints:
+    - port: admin
+      path: /metrics
+      interval: {{ default "30s" $dpPm.interval | quote }}
+      scrapeTimeout: {{ default "10s" $dpPm.scrapeTimeout | quote }}
+      honorLabels: {{ default false $dpPm.honorLabels }}
+      {{- with $dpPm.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $dpPm.metricRelabelings }}
       metricRelabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}

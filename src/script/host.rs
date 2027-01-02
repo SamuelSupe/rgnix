@@ -348,8 +348,9 @@ pub(crate) fn effective_resp_header_values(
 }
 
 pub(crate) fn validate_and_normalize_path(value: &str) -> Result<String> {
+    let max_uri = crate::proxy::max_uri_bytes();
     ensure!(
-        value.len() <= 8192
+        value.len() <= max_uri
             && !value.contains(['\r', '\n', '#', '\0'])
             && value.starts_with('/')
             && !value.contains('?'),
@@ -363,8 +364,9 @@ pub(crate) fn validate_rewrite_uri(value: &str, is_path: bool) -> Result<()> {
         validate_and_normalize_path(value)?;
         return Ok(());
     }
+    let max_uri = crate::proxy::max_uri_bytes();
     ensure!(
-        value.len() <= 8192 && !value.contains(['\r', '\n', '#', '\0']),
+        value.len() <= max_uri && !value.contains(['\r', '\n', '#', '\0']),
         "invalid rewritten URI"
     );
     ensure!(

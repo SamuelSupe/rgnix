@@ -2349,6 +2349,7 @@ fn phase3_kya_scanner_allowlist_scaffold_audit_cutoff_export_and_mcp() {
         cidrs: vec!["198.51.100.200/32".into()],
         header_name: "x-rgnix-scanner-token".into(),
         tokens: vec!["authorized-scanner-token-0123456789".into()],
+        ..Default::default()
     };
     let compiled = gw.compile(None, None).unwrap();
     let tt = taint::TaintTable::new(64);
@@ -3022,7 +3023,7 @@ fn p0_p1_p2_generalization_hotpath_kya_stealth_and_custom_schemas() {
     let r1 = v_r1.take_decoy_reply().unwrap();
     let j1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
     assert!(j1["orderId"].as_str().unwrap().starts_with("ORD-"));
-    assert_eq!(j1["data"]["customer.email"], "a@b.test");
+    assert_eq!(j1["data"]["customer"]["email"], "a@b.test");
     assert_eq!(j1["data"]["tags"][0], "vip");
     assert!(
         r1.headers
@@ -3170,5 +3171,1179 @@ paths:
     assert_ne!(
         stix["objects"][0]["id"].as_str().unwrap(),
         stix["objects"][1]["id"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn batch1_batch2_policy_diff_locked_merge_taint_fastpath_and_redaction() {
+    let now = Instant::now();
+
+    // 1. diff_policies catches weakening across KYA, scannerAllowlist, thresholds, taint,
+    //    deception sub-features, forensic redaction, and freshness.
+    let mut base = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        locked: true,
+        ..Default::default()
+    };
+    base.taint.scope = taint::TaintScope::Gateway;
+    base.taint.multi_class_trap_threshold = 2;
+    base.taint.response_feedback.enabled = true;
+    base.taint.response_feedback.validation_error_threshold = 5;
+    base.deception.watermark_credentials = true;
+    base.deception.labyrinth.enabled = true;
+    base.deception.timing.min_ms = 50;
+    base.deception.timing.max_ms = 120;
+    base.deception.tarpit.enabled = true;
+    base.deception.tarpit.drip_interval_ms = 1000;
+    base.deception.tarpit.jitter_ms = 250;
+    base.deception.on_honeypot_unavailable = deception::HoneypotFallback::Tarpit;
+    base.deception.shadow_writes.push(shadow::ShadowWriteRule {
+        name: "sw-base".into(),
+        match_paths: vec!["/api/items".into()],
+        ..Default::default()
+    });
+    base.deception
+        .response_breadcrumbs
+        .push(shadow::ResponseBreadcrumb {
+            name: "bc-base".into(),
+            match_paths: vec!["/api/*".into()],
+            target_path: "/_internal/debug".into(),
+            ..Default::default()
+        });
+    base.forensic.extra_redact_headers = vec!["x-corp-secret".into()];
+    base.freshness.max_stale_seconds = 30;
+    base.freshness.on_stale = policy::StaleAction::FailClosed;
+
+    let mut weakened = base.clone();
+    weakened.kya.enabled = true;
+    weakened.kya.keys.push(kya::KyaKeySpec {
+        key_id: "new-agent".into(),
+        secret: Some("0123456789abcdef0123456789abcdef".into()),
+        allowed_scopes: vec!["*".into()],
+        ..Default::default()
+    });
+    weakened.scanner_allowlist.cidrs = vec!["203.0.113.0/24".into()];
+    weakened.taint.scope = taint::TaintScope::Route;
+    weakened.taint.multi_class_trap_threshold = 5;
+    weakened.taint.response_feedback.validation_error_threshold = 20;
+    weakened.deception.watermark_credentials = false;
+    weakened.deception.labyrinth.enabled = false;
+    weakened.deception.timing.min_ms = 0;
+    weakened.deception.timing.max_ms = 0;
+    weakened.deception.tarpit.enabled = false;
+    weakened.deception.on_honeypot_unavailable = deception::HoneypotFallback::Decoy;
+    weakened.deception.shadow_writes.clear();
+    weakened.deception.response_breadcrumbs.clear();
+    weakened.forensic.extra_redact_headers.clear();
+    weakened.freshness.max_stale_seconds = 120;
+    weakened.freshness.on_stale = policy::StaleAction::Retain;
+
+    let diff = cli::diff_policies(&base, &weakened);
+    assert!(
+        diff.is_downgrade,
+        "expected downgrade for weakened policy: {diff:?}"
+    );
+    let reasons = diff.downgrade_reasons.join("\n");
+    for needle in [
+        "kya",
+        "scannerAllowlist",
+        "multiClassTrapThreshold",
+        "validationErrorThreshold",
+        "taint.scope",
+        "watermarkCredentials",
+        "labyrinth",
+        "shadowWrite",
+        "responseBreadcrumb",
+        "timing",
+        "tarpit",
+        "onHoneypotUnavailable",
+        "extraRedactHeaders",
+        "freshness",
+    ] {
+        assert!(
+            reasons.contains(needle),
+            "expected downgrade reason containing {needle:?}, got:\n{reasons}"
+        );
+    }
+
+    // 2. Locked merge: validation_error_threshold=0 inherits Gateway threshold; extra_redact_headers
+    //    unions unconditionally and scrubs both RuleHit and ForensicEvent samples; locked subfields reject weakening.
+    let mut route_inherit = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    route_inherit.taint.response_feedback.enabled = true;
+    route_inherit
+        .taint
+        .response_feedback
+        .validation_error_threshold = 0; // inherit from Gateway
+    route_inherit.forensic.extra_redact_headers = vec!["x-route-token".into()];
+    route_inherit.deception.labyrinth.enabled = true;
+    route_inherit.deception.timing.min_ms = 60;
+    route_inherit.deception.timing.max_ms = 140;
+    route_inherit.deception.tarpit.enabled = true;
+    route_inherit.deception.tarpit.drip_interval_ms = 1200;
+    route_inherit.deception.tarpit.jitter_ms = 300;
+    route_inherit.deception.on_honeypot_unavailable = deception::HoneypotFallback::Tarpit;
+    route_inherit.freshness.max_stale_seconds = 30;
+    route_inherit.freshness.on_stale = policy::StaleAction::FailClosed;
+    let merged = DefensePolicy::merge_gateway_and_route(&base, &route_inherit).unwrap();
+    assert_eq!(merged.taint.response_feedback.validation_error_threshold, 5);
+    assert!(
+        merged
+            .forensic
+            .extra_redact_headers
+            .iter()
+            .any(|h| h == "x-corp-secret")
+            && merged
+                .forensic
+                .extra_redact_headers
+                .iter()
+                .any(|h| h == "x-route-token")
+    );
+
+    // Locked timing/tarpit/labyrinth/persona weakening is rejected.
+    let mut bad_labyrinth = route_inherit.clone();
+    bad_labyrinth.deception.labyrinth.max_pages = 2;
+    assert!(DefensePolicy::merge_gateway_and_route(&base, &bad_labyrinth).is_err());
+    let mut bad_timing = route_inherit.clone();
+    bad_timing.deception.timing.min_ms = 10;
+    assert!(DefensePolicy::merge_gateway_and_route(&base, &bad_timing).is_err());
+    let mut bad_tarpit = route_inherit.clone();
+    bad_tarpit.deception.tarpit.drip_interval_ms = 200;
+    assert!(DefensePolicy::merge_gateway_and_route(&base, &bad_tarpit).is_err());
+
+    // Unlocked merge unions kya.keys and scanner_allowlist cleanly.
+    let mut ul_gw = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        locked: false,
+        ..Default::default()
+    };
+    ul_gw.kya.enabled = true;
+    ul_gw.kya.keys.push(kya::KyaKeySpec {
+        key_id: "gw-key".into(),
+        secret: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+        allowed_scopes: vec!["read".into()],
+        ..Default::default()
+    });
+    ul_gw.scanner_allowlist.cidrs = vec!["198.51.100.1/32".into()];
+    let mut ul_rt = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    ul_rt.kya.enabled = true;
+    ul_rt.kya.keys.push(kya::KyaKeySpec {
+        key_id: "rt-key".into(),
+        secret: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+        allowed_scopes: vec!["write".into()],
+        ..Default::default()
+    });
+    ul_rt.scanner_allowlist.cidrs = vec!["198.51.100.2/32".into()];
+    let ul_merged = DefensePolicy::merge_gateway_and_route(&ul_gw, &ul_rt).unwrap();
+    assert_eq!(ul_merged.kya.keys.len(), 2);
+    assert_eq!(ul_merged.scanner_allowlist.cidrs.len(), 2);
+
+    // Extra redact headers scrub BOTH RuleHit.sample and ForensicEvent.sample.
+    let mut redact_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    redact_pol.waf.rulesets = vec!["sqli".into()];
+    redact_pol.waf.extra_headers = vec!["x-corp-secret".into()];
+    redact_pol.forensic.extra_redact_headers = vec!["x-corp-secret".into()];
+    let redact_c = redact_pol.compile(None, None).unwrap();
+    let tt_red = taint::TaintTable::new(32);
+    let mut h_sec = http::HeaderMap::new();
+    h_sec.insert(
+        "x-corp-secret",
+        "supersecret' UNION SELECT password FROM users--"
+            .parse()
+            .unwrap(),
+    );
+    let req_sec = make_req("GET", "/api/data", "", h_sec, None);
+    let v_sec = evaluate(&redact_c, "r-redact", &req_sec, None, &tt_red, now);
+    assert!(!v_sec.hits.is_empty());
+    assert!(
+        v_sec.hits.iter().all(|h| !h.sample.contains("supersecret")),
+        "extra_redact_headers must redact RuleHit.sample: {:?}",
+        v_sec.hits
+    );
+    let ev = forensic::build_forensic_event("r-redact", &req_sec, &v_sec, &redact_pol.forensic);
+    assert!(
+        ev.sample
+            .as_deref()
+            .is_none_or(|s| !s.contains("supersecret")),
+        "extra_redact_headers must redact ForensicEvent.sample: {:?}",
+        ev.sample
+    );
+
+    // 3. TaintKeyMode::Cookie empty-prefix bypass blocked on BOTH slow & fast path,
+    //    AND shared NAT isolation prevents cookieless Trapped from trapping cookie-bearing users.
+    let mut ck_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    ck_pol.taint.key_mode = taint::TaintKeyMode::Cookie;
+    ck_pol.taint.key_cookie = Some("sid".into());
+    ck_pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    ck_pol.waf.rulesets = vec!["sqli".into()];
+    let ck_c = ck_pol.compile(None, None).unwrap();
+    let tt_ck = taint::TaintTable::new(64);
+
+    // Attacker with cookie `sid=evil` gets trapped via decoy.
+    let mut h_evil = http::HeaderMap::new();
+    h_evil.insert("cookie", "sid=evil".parse().unwrap());
+    let mut req_trap = make_req("GET", "/.env", "", h_evil, None);
+    req_trap.remote_addr = "203.0.113.50".into();
+    let v_trap = evaluate(&ck_c, "r-ck", &req_trap, None, &tt_ck, now);
+    assert_eq!(v_trap.effective_action, DefenseAction::Decoy);
+
+    // Attacker tries bypass with leading empty cookie `Cookie: sid=; sid=evil` on clean path!
+    let mut h_bypass = http::HeaderMap::new();
+    h_bypass.insert("cookie", "sid=; sid=evil".parse().unwrap());
+    let view_bypass = inspect::HttpDefenseView {
+        path: "/home",
+        raw_uri: None,
+        query: "",
+        host: "app.example.test",
+        remote_ip: "203.0.113.50".parse().unwrap(),
+        headers: &h_bypass,
+        pre_scan: None,
+    };
+    assert_eq!(
+        inspect::try_fast_allow_http(&ck_c, taint::route_hash("r-ck"), &view_bypass, &tt_ck, now),
+        inspect::FastDefenseOutcome::FallbackSlow,
+        "fast path must NOT allow `Cookie: sid=; sid=evil` bypass"
+    );
+    let mut req_bypass = make_req("GET", "/home", "", h_bypass, None);
+    req_bypass.remote_addr = "203.0.113.50".into();
+    let v_bypass = evaluate(&ck_c, "r-ck", &req_bypass, None, &tt_ck, now);
+    assert_eq!(
+        v_bypass.taint_level,
+        taint::TaintLevel::Trapped,
+        "slow path must extract non-empty cookie `sid=evil`"
+    );
+
+    // Cookieless scanner behind shared NAT `198.51.100.77` gets Trapped,
+    // legitimate user behind SAME NAT with `sid=legit` must NOT be trapped (only Banned blocks NAT).
+    let mut nat_scan = make_req("GET", "/.env", "", http::HeaderMap::new(), None);
+    nat_scan.remote_addr = "198.51.100.77".into();
+    assert_eq!(
+        evaluate(&ck_c, "r-ck", &nat_scan, None, &tt_ck, now).taint_level,
+        taint::TaintLevel::Trapped
+    );
+    let mut h_legit = http::HeaderMap::new();
+    h_legit.insert("cookie", "sid=legit-user".parse().unwrap());
+    let mut nat_legit = make_req("GET", "/home", "", h_legit.clone(), None);
+    nat_legit.remote_addr = "198.51.100.77".into();
+    let v_legit = evaluate(&ck_c, "r-ck", &nat_legit, None, &tt_ck, now);
+    assert_eq!(
+        v_legit.effective_action,
+        DefenseAction::Allow,
+        "cookieless Trapped on shared NAT must not trap cookie-bearing legitimate user"
+    );
+    // Escalate cookieless scanner to Banned -> now NAT fallback blocks.
+    tt_ck.record(
+        "198.51.100.77".parse().unwrap(),
+        0,
+        taint::TaintScope::Gateway,
+        100,
+        taint::TaintLevel::Banned,
+        10,
+        25,
+        std::time::Duration::from_secs(300),
+        "test-ban",
+        now,
+    );
+    let v_legit_banned = evaluate(&ck_c, "r-ck", &nat_legit, None, &tt_ck, now);
+    assert_eq!(v_legit_banned.effective_action, DefenseAction::Block);
+
+    // 4. Deception-only policy with WAF_PRE_FALLBACK must fall back to slow path;
+    //    inspection_for buffers decoys/shadow_writes even when skip_content_types matches.
+    let mut dec_only = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    dec_only.waf.rulesets.clear();
+    dec_only.deception.decoy_packs = vec!["cloud-creds".into()];
+    dec_only
+        .deception
+        .shadow_writes
+        .push(shadow::ShadowWriteRule {
+            name: "sw-bin".into(),
+            match_paths: vec!["/api/upload".into()],
+            ..Default::default()
+        });
+    let dec_c = dec_only.compile(None, None).unwrap();
+    let empty_h = http::HeaderMap::new();
+    let view_fb = inspect::HttpDefenseView {
+        path: "/clean",
+        raw_uri: None,
+        query: "",
+        host: "app.example.test",
+        remote_ip: "203.0.113.9".parse().unwrap(),
+        headers: &empty_h,
+        pre_scan: Some(inspect::WAF_PRE_FALLBACK),
+    };
+    assert_eq!(
+        inspect::try_fast_allow_http(&dec_c, 0, &view_fb, &tt_ck, now),
+        inspect::FastDefenseOutcome::FallbackSlow
+    );
+    let mut h_oct = http::HeaderMap::new();
+    h_oct.insert("content-type", "application/octet-stream".parse().unwrap());
+    let req_dec_bin = make_req("POST", "/.env", "", h_oct.clone(), None);
+    let req_sw_bin = make_req("POST", "/api/upload", "", h_oct, None);
+    assert!(
+        !matches!(
+            dec_c.inspection_for(&req_dec_bin),
+            crate::body::Inspection::Off
+        ),
+        "decoy path must buffer body even when skip_content_types matches"
+    );
+    assert!(
+        !matches!(
+            dec_c.inspection_for(&req_sw_bin),
+            crate::body::Inspection::Off
+        ),
+        "shadow_write path must buffer body even when skip_content_types matches"
+    );
+}
+
+#[test]
+fn batch1_batch2_shadow_crud_mcp_graphql_watermarks_kya_multipart_gossip_and_stealth() {
+    let now = Instant::now();
+
+    // 1. ShadowWrite full CRUD (POST/GET/PATCH/PUT/DELETE/404), JSON escaping, and taint TTL refresh.
+    let mut sw_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    sw_pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    sw_pol
+        .deception
+        .shadow_writes
+        .push(shadow::ShadowWriteRule {
+            name: "crud-orders".into(),
+            match_paths: vec!["/api/v1/orders".into()],
+            persist_fields: vec!["customer.name".into(), "note".into()],
+            confirmation_prefix: "ORD-".into(),
+            readback_items_field: "orders".into(),
+            response_template: Some(r#"{"id":"{{id}}","path":"{{path}}"}"#.into()),
+            ..Default::default()
+        });
+    let sw_c = sw_pol.compile(None, None).unwrap();
+    let tt = taint::TaintTable::new(64);
+    let store = shadow::ShadowWriteStore::default();
+    let rt = inspect::DefenseEvalRuntime {
+        shadow_writes: Some(&store),
+        kya_nonces: None,
+    };
+    let mut h_json = http::HeaderMap::new();
+    h_json.insert("content-type", "application/json".parse().unwrap());
+
+    // Trap attacker first via /.env
+    let mut p_req = make_req("GET", "/.env", "", http::HeaderMap::new(), None);
+    p_req.remote_addr = "203.0.113.88".into();
+    assert_eq!(
+        evaluate_with_runtime(&sw_c, "r-crud", &p_req, None, &tt, rt, now).effective_action,
+        DefenseAction::Decoy
+    );
+    // POST creates item
+    let mut post_req = make_req(
+        "POST",
+        "/api/v1/orders",
+        "",
+        h_json.clone(),
+        Some(br#"{"customer":{"name":"Alice"},"note":"first"}"#),
+    );
+    post_req.remote_addr = "203.0.113.88".into();
+    let v_post = evaluate_with_runtime(&sw_c, "r-crud", &post_req, None, &tt, rt, now);
+    assert_eq!(v_post.taint_level, taint::TaintLevel::Trapped);
+    let post_j: serde_json::Value =
+        serde_json::from_slice(&v_post.decoy_reply.as_ref().unwrap().body).unwrap();
+    let item_id = post_j["id"].as_str().unwrap().to_owned();
+    assert!(item_id.starts_with("ORD-"));
+    assert_eq!(post_j["data"]["customer"]["name"], "Alice");
+
+    // GET single item
+    let item_path = format!("/api/v1/orders/{item_id}");
+    let mut get_one = make_req("GET", &item_path, "", http::HeaderMap::new(), None);
+    get_one.remote_addr = "203.0.113.88".into();
+    let v_get1 = evaluate_with_runtime(&sw_c, "r-crud", &get_one, None, &tt, rt, now);
+    let get1_j: serde_json::Value =
+        serde_json::from_slice(&v_get1.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(get1_j["id"], item_id);
+    assert_eq!(get1_j["note"], "first");
+    assert_eq!(get1_j["customer"]["name"], "Alice");
+
+    // PATCH merges fields
+    let mut patch_req = make_req(
+        "PATCH",
+        &item_path,
+        "",
+        h_json.clone(),
+        Some(br#"{"note":"patched"}"#),
+    );
+    patch_req.remote_addr = "203.0.113.88".into();
+    let v_patch = evaluate_with_runtime(&sw_c, "r-crud", &patch_req, None, &tt, rt, now);
+    let patch_j: serde_json::Value =
+        serde_json::from_slice(&v_patch.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(patch_j["data"]["customer"]["name"], "Alice");
+    assert_eq!(patch_j["data"]["note"], "patched");
+
+    // PUT replaces fields
+    let mut put_req = make_req(
+        "PUT",
+        &item_path,
+        "",
+        h_json.clone(),
+        Some(br#"{"note":"replaced"}"#),
+    );
+    put_req.remote_addr = "203.0.113.88".into();
+    let v_put = evaluate_with_runtime(&sw_c, "r-crud", &put_req, None, &tt, rt, now);
+    let put_j: serde_json::Value =
+        serde_json::from_slice(&v_put.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(put_j["data"]["note"], "replaced");
+    assert!(put_j["data"].get("customer").is_none());
+
+    // DELETE removes item; second DELETE returns 404; repeated shadow writes keep actor Trapped (not Banned).
+    let mut del_req = make_req("DELETE", &item_path, "", http::HeaderMap::new(), None);
+    del_req.remote_addr = "203.0.113.88".into();
+    let v_del1 = evaluate_with_runtime(&sw_c, "r-crud", &del_req, None, &tt, rt, now);
+    assert_eq!(v_del1.decoy_reply.as_ref().unwrap().status, 200);
+    assert_eq!(v_del1.taint_level, taint::TaintLevel::Trapped);
+    let v_del2 = evaluate_with_runtime(&sw_c, "r-crud", &del_req, None, &tt, rt, now);
+    assert_eq!(v_del2.decoy_reply.as_ref().unwrap().status, 404);
+
+    // 2. MCP & GraphQL trap protocol fidelity.
+    let mut proto_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    proto_pol.deception.decoy_packs = vec!["ai-mcp".into(), "graphql-introspect".into()];
+    let proto_c = proto_pol.compile(None, None).unwrap();
+
+    // MCP PUT -> 405 Allow: POST (use fresh TaintTable per probe so earlier probes don't escalate IP to Banned)
+    let v_mcp_put = evaluate(
+        &proto_c,
+        "rp",
+        &make_req("PUT", "/mcp", "", h_json.clone(), None),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    let put_rep = v_mcp_put.decoy_reply.as_ref().unwrap();
+    assert_eq!(put_rep.status, 405);
+    assert!(
+        put_rep
+            .headers
+            .iter()
+            .any(|(k, v, _)| k == "Allow" && v == "POST")
+    );
+
+    // MCP invalid JSON -> 400 -32700
+    let v_mcp_bad = evaluate(
+        &proto_c,
+        "rp",
+        &make_req("POST", "/mcp", "", h_json.clone(), Some(b"{broken")),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    assert_eq!(v_mcp_bad.decoy_reply.as_ref().unwrap().status, 400);
+    let bad_j: serde_json::Value =
+        serde_json::from_slice(&v_mcp_bad.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(bad_j["error"]["code"], -32700);
+
+    // MCP initialize -> Mcp-Session-Id header; unknown method -> -32601; JSON-RPC batch array -> JSON array
+    let v_mcp_init = evaluate(
+        &proto_c,
+        "rp",
+        &make_req(
+            "POST",
+            "/mcp",
+            "",
+            h_json.clone(),
+            Some(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+        ),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    assert!(
+        v_mcp_init
+            .decoy_reply
+            .as_ref()
+            .unwrap()
+            .headers
+            .iter()
+            .any(|(k, _, _)| k == "Mcp-Session-Id")
+    );
+    let v_mcp_batch = evaluate(
+        &proto_c,
+        "rp",
+        &make_req(
+            "POST",
+            "/mcp",
+            "",
+            h_json.clone(),
+            Some(br#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"unknown/op"}]"#),
+        ),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    let batch_j: serde_json::Value =
+        serde_json::from_slice(&v_mcp_batch.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(batch_j.as_array().unwrap().len(), 2);
+    assert_eq!(batch_j[1]["error"]["code"], -32601);
+
+    // GraphQL: GET ?query=..., raw application/graphql, leading # comment + fragment + alias + __type(name: ...)
+    let v_gql_get = evaluate(
+        &proto_c,
+        "rp",
+        &make_req(
+            "GET",
+            "/internal/graphql",
+            "query=%7B%20__schema%20%7B%20mutationType%20%7B%20name%20%7D%20%7D%20%7D",
+            http::HeaderMap::new(),
+            None,
+        ),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    let gql_schema: serde_json::Value =
+        serde_json::from_slice(&v_gql_get.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert!(gql_schema["data"]["__schema"]["mutationType"].is_null());
+
+    let mut h_gql = http::HeaderMap::new();
+    h_gql.insert("content-type", "application/graphql".parse().unwrap());
+    let gql_doc = b"# leading comment\nfragment F on ServiceLease { shard dbHost }\nquery Q { cfg: __type(name: \"ServiceLease\") { name fields { name } } }";
+    let v_gql_type = evaluate(
+        &proto_c,
+        "rp",
+        &make_req("POST", "/internal/graphql", "", h_gql, Some(gql_doc)),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    let gql_t: serde_json::Value =
+        serde_json::from_slice(&v_gql_type.decoy_reply.as_ref().unwrap().body).unwrap();
+    assert_eq!(gql_t["data"]["cfg"]["name"], "ServiceLease");
+    let field_names: Vec<&str> = gql_t["data"]["cfg"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(field_names.contains(&"dbHost") && field_names.contains(&"accessToken"));
+
+    // 3. Watermark replay in path, Proxy-Authorization Basic, form-urlencoded, JSON \uXXXX,
+    //    overlapping prefix, and >32 fake prefixes before the real token.
+    let mut wm_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    wm_pol.deception.watermark_credentials = true;
+    wm_pol.deception.persona.watermark_prefix = Some("aaaa".into());
+    wm_pol.deception.decoy_packs = vec!["cloud-creds".into()];
+    let wm_c = wm_pol.compile(None, None).unwrap();
+    let tt_wm = taint::TaintTable::new(32);
+    let now_u = gossip::now_unix_secs();
+    let tok = persona::mint_watermarked_credential_with_prefix(tt_wm.cluster_key(), "aaaa", now_u);
+    let finder = memchr::memmem::Finder::new(b"aaaa");
+    assert!(
+        persona::find_verified_watermark_with_prefix(
+            tt_wm.cluster_key(),
+            "aaaa",
+            &finder,
+            &format!("aa{tok}"),
+            now_u,
+            3600,
+        )
+        .is_some(),
+        "overlapping prefix must still find real token"
+    );
+    let noisy = format!("{} {tok}", "aaaa_fake_".repeat(60));
+    assert!(
+        persona::find_verified_watermark_with_prefix(
+            tt_wm.cluster_key(),
+            "aaaa",
+            &finder,
+            &noisy,
+            now_u,
+            3600,
+        )
+        .is_some(),
+        ">32 fake prefix collisions must not evade watermark scan"
+    );
+    // Path replay
+    let v_wm_path = evaluate(
+        &wm_c,
+        "r-wm",
+        &make_req(
+            "GET",
+            &format!("/api/keys/{tok}"),
+            "",
+            http::HeaderMap::new(),
+            None,
+        ),
+        None,
+        &tt_wm,
+        now,
+    );
+    assert!(
+        v_wm_path
+            .hits
+            .iter()
+            .any(|h| h.id == "DECOY-WATERMARK-REPLAY")
+    );
+    // Proxy-Authorization Basic replay
+    let mut h_pa = http::HeaderMap::new();
+    let b64_pa = openssl::base64::encode_block(format!("user:{tok}").as_bytes());
+    h_pa.insert(
+        "proxy-authorization",
+        format!("Basic {b64_pa}").parse().unwrap(),
+    );
+    let mut req_pa = make_req("GET", "/clean", "", h_pa, None);
+    req_pa.remote_addr = "203.0.113.2".into();
+    assert!(
+        evaluate(&wm_c, "r-wm", &req_pa, None, &tt_wm, now)
+            .hits
+            .iter()
+            .any(|h| h.id == "DECOY-WATERMARK-REPLAY")
+    );
+    // JSON \uXXXX-escaped body replay (\u0061 = 'a')
+    let escaped_tok = tok.replacen('a', "\\u0061", 1);
+    let json_body = format!(r#"{{"token":"{escaped_tok}"}}"#);
+    let mut req_j = make_req(
+        "POST",
+        "/clean",
+        "",
+        h_json.clone(),
+        Some(json_body.as_bytes()),
+    );
+    req_j.remote_addr = "203.0.113.3".into();
+    assert!(
+        evaluate(&wm_c, "r-wm", &req_j, None, &tt_wm, now)
+            .hits
+            .iter()
+            .any(|h| h.id == "DECOY-WATERMARK-REPLAY")
+    );
+
+    // 4. Intra-segment wildcard decoy paths (`/*.php`, `/api/v*a/users`).
+    assert!(deception::decoy_path_matches("/*.php", "/wp-login.php"));
+    assert!(deception::decoy_path_matches(
+        "/api/v*a/users",
+        "/api/v2beta/users"
+    ));
+    assert!(!deception::decoy_path_matches(
+        "/*.php",
+        "/dir/wp-login.php"
+    ));
+
+    // 5. KYA IPv6 `[::1]:8080`, require_body_sha256=false POST stability, and cross-ns secretRef ReferenceGrant check.
+    let kya_pol = kya::KyaPolicy {
+        enabled: true,
+        require_body_sha256: false,
+        keys: vec![kya::KyaKeySpec {
+            key_id: "ipv6-agent".into(),
+            secret: Some("0123456789abcdef0123456789abcdef".into()),
+            allowed_scopes: vec!["read".into()],
+            allowed_hosts: vec!["[::1]".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    kya_pol.validate().unwrap();
+    let compiled_kya = kya::CompiledKya::compile(&kya_pol).unwrap().unwrap();
+    let ts_now = gossip::now_unix_secs();
+    let nonce = "nonce-1234567890abcd";
+    let mut signed = kya::sign_kya_headers(
+        "ipv6-agent",
+        b"0123456789abcdef0123456789abcdef",
+        "agent-1",
+        "read",
+        "POST",
+        "[::1]:8080",
+        "/v1/query",
+        b"",
+        ts_now,
+        nonce,
+    );
+    signed.remove(kya::KYA_HEADER_CONTENT_SHA256);
+    let mut h_kya = http::HeaderMap::new();
+    for (k, v) in signed {
+        h_kya.insert(
+            http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            v.parse().unwrap(),
+        );
+    }
+    let mut kya_req = make_req("POST", "/v1/query", "", h_kya, Some(b"{\"q\":1}"));
+    kya_req.host = "[::1]:8080".into();
+    assert!(
+        kya::verify_kya_request(&compiled_kya, &kya_req, None, None, now, ts_now).is_some(),
+        "KYA must support bracketed IPv6 host and stable empty-body signing when require_body_sha256=false"
+    );
+
+    // Cross-namespace KYA secretRef requires ReferenceGrant in verify_manifest.
+    let manifest_no_rg = r#"
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata:
+  name: sp.with.dots
+  namespace: team-a
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: api
+  mode: enforce
+  kya:
+    enabled: true
+    keys:
+      - keyId: k1
+        secretRef:
+          name: shared-kya
+          namespace: sec-ns
+          key: secret
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: unrelated-rg
+  namespace: sec-ns
+spec:
+  from:
+    - group: rgnix.io
+      kind: SecurityPolicy
+      namespace: other-ns
+  to:
+    - group: ""
+      kind: Secret
+"#;
+    let parsed_m = cli::parse_policy_documents(manifest_no_rg).unwrap();
+    let rep_m = cli::verify_manifest(&parsed_m, None, &[], &[]);
+    assert!(
+        !rep_m.ok
+            && rep_m
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("ReferenceGrant") && d.contains("kya")),
+        "missing KYA secretRef ReferenceGrant must fail verify_manifest: {:?}",
+        rep_m.diagnostics
+    );
+
+    // 6. Multipart missing-boundary cannot bypass WAF-UPLOAD-001 with fake `--end--` line,
+    //    and forensic multipart preview honors actual boundary.
+    let mut up_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    up_pol.waf.rulesets = vec!["rce".into()];
+    let up_c = up_pol.compile(None, None).unwrap();
+    let mut h_mp = http::HeaderMap::new();
+    h_mp.insert("content-type", "multipart/form-data".parse().unwrap());
+    let mp_body = b"--fake--\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\r\n<?php echo 1; ?>\r\n";
+    let v_mp = evaluate(
+        &up_c,
+        "r-up",
+        &make_req("POST", "/upload", "", h_mp, Some(mp_body)),
+        None,
+        &taint::TaintTable::new(16),
+        now,
+    );
+    assert!(
+        v_mp.hits.iter().any(|h| h.id == "WAF-UPLOAD-001"),
+        "fake --end-- line must not stop missing-boundary multipart upload inspection"
+    );
+
+    // 7. GossipReplayCache accepts 105-byte RGT3 packet and rejects duplicate replay.
+    let sec = [7u8; 32];
+    let (pkt, len) = gossip::encode_wire_packet(
+        &sec,
+        42,
+        1,
+        gossip::now_unix_secs(),
+        gossip::GossipEvent::Record {
+            scope: taint::TaintScope::Gateway,
+            route_hash: 0,
+            ip: taint::IpKey::from_ip_with_v6_prefix("2001:db8::1".parse().unwrap(), 128),
+            disc: 0,
+            level: taint::TaintLevel::Trapped,
+            score: 15,
+            ttl_secs: 600,
+        },
+    );
+    assert_eq!(len, gossip::GOSSIP_EXT_PACKET_LEN);
+    let mut rc = gossip::GossipReplayCache::new(std::time::Duration::from_secs(120), 64);
+    assert!(rc.check_and_insert(&pkt[..len], now));
+    assert!(!rc.check_and_insert(&pkt[..len], now));
+
+    // 8. Disabled LabyrinthSpec with invalid parameters still fails validate().
+    let mut bad_lab = DefensePolicy::default();
+    bad_lab.deception.labyrinth.enabled = false;
+    bad_lab.deception.labyrinth.page_size = 9999;
+    assert!(bad_lab.validate().is_err());
+
+    // 9. Stealth audit scans match_paths, near_miss_steps, labyrinth, persona, and response_breadcrumbs.
+    let mut leaky = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    leaky.deception.decoys.push(deception::DecoySpec {
+        name: "d1".into(),
+        match_paths: vec!["/honeypot/login".into()],
+        near_miss_steps: vec!["/rgnix-decoy/step1".into()],
+        body: "ok".into(),
+        ..Default::default()
+    });
+    leaky.deception.labyrinth.enabled = true;
+    leaky.deception.labyrinth.paths = vec!["/tarpit/pages".into()];
+    leaky.deception.persona.mcp_server_name = Some("canary-corp".into());
+    leaky
+        .deception
+        .response_breadcrumbs
+        .push(shadow::ResponseBreadcrumb {
+            name: "bc-collide".into(),
+            match_paths: vec!["/".into()],
+            target_path: "/api/v1/real".into(),
+            ..Default::default()
+        });
+    let terrain = intel::RouteTerrain {
+        read_paths: vec!["/api/v1/real".into()],
+        write_paths: vec![],
+        ..Default::default()
+    };
+    let rep = intel::audit_coverage(&leaky, Some(&terrain), 10);
+    let warn_text = rep.stealth_warnings.join("\n");
+    for expected in ["matchPath", "nearMissSteps", "labyrinth", "persona"] {
+        assert!(
+            warn_text.contains(expected),
+            "expected stealth warning for {expected}, got:\n{warn_text}"
+        );
+    }
+    assert!(
+        rep.route_collisions
+            .iter()
+            .any(|c| c.contains("responseBreadcrumb") && c.contains("/api/v1/real")),
+        "expected responseBreadcrumb route collision, got: {:?}",
+        rep.route_collisions
+    );
+}
+
+#[test]
+fn holistic_audit_p0_p1_p2_defense_and_deception_regressions() {
+    use crate::defense::deception::{DecoyKind, DecoySpec};
+    use crate::defense::taint::{
+        DISC_MISSING_HEADER, TaintKeyMode, TaintLevel, TaintScope, TaintTable, route_hash,
+    };
+    use crate::defense::waf::CustomRuleSpec;
+    use std::collections::BTreeMap;
+    use std::net::IpAddr;
+    use std::time::Duration;
+
+    let mk = |method: &str,
+              path: &str,
+              query: &str,
+              hdrs: &[(&str, &str)],
+              ip: &str,
+              body: Option<&[u8]>| {
+        let mut hm = http::HeaderMap::new();
+        for &(k, v) in hdrs {
+            hm.insert(
+                http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                http::header::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        let mut req = make_req(method, path, query, hm, body);
+        req.remote_addr = ip.into();
+        req
+    };
+
+    // 1. P0: Missing IpHeader discriminator uses sentinel DISC_MISSING_HEADER, isolated from real actors.
+    let mut pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    pol.taint.key_mode = TaintKeyMode::IpHeader;
+    pol.taint.key_header = Some("x-session-id".into());
+    let compiled = pol.compile(None, None).unwrap();
+    let req_missing = mk(
+        "GET",
+        "/api",
+        "",
+        &[("user-agent", "ua")],
+        "203.0.113.5",
+        None,
+    );
+    let req_actor_a = mk(
+        "GET",
+        "/api",
+        "",
+        &[("x-session-id", "sess-a")],
+        "203.0.113.5",
+        None,
+    );
+    let (d_missing, _) = inspect::extract_taint_discriminator(&compiled, &req_missing);
+    let (d_actor_a, _) = inspect::extract_taint_discriminator(&compiled, &req_actor_a);
+    assert_eq!(d_missing, DISC_MISSING_HEADER);
+    assert_ne!(d_missing, d_actor_a);
+
+    // 2. Single-actor untaint by discriminator preserves sibling actors on same shared NAT IP.
+    let table = TaintTable::new(1024);
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    let now = Instant::now();
+    let rh = route_hash("r1");
+    let d_actor_b = taint::discriminator_hash("sess-b");
+    table.record_composite(
+        Some(ip),
+        d_actor_a,
+        false,
+        rh,
+        TaintScope::Route,
+        50,
+        TaintLevel::Suspicious,
+        30,
+        80,
+        Duration::from_secs(60),
+        "test-a",
+        now,
+    );
+    table.record_composite(
+        Some(ip),
+        d_actor_b,
+        false,
+        rh,
+        TaintScope::Route,
+        50,
+        TaintLevel::Suspicious,
+        30,
+        80,
+        Duration::from_secs(60),
+        "test-b",
+        now,
+    );
+    assert!(table.clear_discriminator(Some(ip), d_actor_a, None) > 0);
+    assert!(
+        table
+            .lookup_composite(Some(ip), d_actor_a, false, rh, TaintScope::Route, true, now)
+            .is_none()
+    );
+    let rec_b = table
+        .lookup_composite(Some(ip), d_actor_b, false, rh, TaintScope::Route, true, now)
+        .expect("sibling actor B must remain tainted");
+    assert!(rec_b.level >= TaintLevel::Suspicious);
+
+    // 3. P1 WAF: semicolon SQLi tightening + HTML typography entities + IPv6 IMDS + cookie:/form: custom targets.
+    let mut waf_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    waf_pol.waf.rulesets = vec!["sqli".into(), "xss".into(), "ssrf".into()];
+    waf_pol.waf.custom_rules.push(CustomRuleSpec {
+        id: "custom-cookie-1".into(),
+        targets: vec!["cookie:session".into(), "form:note".into()],
+        pattern: "evil_marker".into(),
+        score: 25,
+        ..Default::default()
+    });
+    let compiled_waf = waf_pol.compile(None, None).unwrap();
+    let benign_semi = mk(
+        "GET",
+        "/items",
+        "filter=foo;bar&style=a;b=1",
+        &[("content-type", "text/plain; charset=utf-8")],
+        "198.51.100.1",
+        None,
+    );
+    let v_benign = evaluate(&compiled_waf, "r1", &benign_semi, None, &table, now);
+    assert!(
+        !v_benign.hits.iter().any(|h| h.id.starts_with("WAF-SQLI")),
+        "benign semicolons must not false-positive SQLi: {:?}",
+        v_benign.hits
+    );
+    let attack_semi = mk(
+        "GET",
+        "/items",
+        "id=1;DROP%20TABLE%20users",
+        &[],
+        "198.51.100.2",
+        None,
+    );
+    let v_sqli = evaluate(&compiled_waf, "r1", &attack_semi, None, &table, now);
+    assert!(
+        v_sqli.hits.iter().any(|h| h.id.starts_with("WAF-SQLI")),
+        "stacked DROP TABLE must trigger SQLi: {:?}",
+        v_sqli.hits
+    );
+    let attack_imds_v6 = mk(
+        "GET",
+        "/fetch",
+        "url=http://[fd00:ec2::254]/latest/meta-data/",
+        &[],
+        "198.51.100.3",
+        None,
+    );
+    let v_ssrf = evaluate(&compiled_waf, "r1", &attack_imds_v6, None, &table, now);
+    assert!(
+        v_ssrf.hits.iter().any(|h| h.id == "WAF-SSRF-401"),
+        "IPv6 IMDS fd00:ec2::254 must trigger WAF-SSRF-401: {:?}",
+        v_ssrf.hits
+    );
+    let custom_cookie_req = mk(
+        "GET",
+        "/ok",
+        "",
+        &[("cookie", "session=abc_evil_marker_123")],
+        "198.51.100.4",
+        None,
+    );
+    let v_cookie = evaluate(&compiled_waf, "r1", &custom_cookie_req, None, &table, now);
+    assert!(
+        v_cookie.hits.iter().any(|h| h.id == "custom-cookie-1"),
+        "cookie:<name> custom rule must match: {:?}",
+        v_cookie.hits
+    );
+
+    // 4. P1 Deception: custom headers merged on synthetic decoys; custom canary_prefix & watermark_prefix applied.
+    let mut dec_pol = DefensePolicy {
+        mode: DefenseMode::Enforce,
+        ..Default::default()
+    };
+    dec_pol.deception.persona.canary_prefix = Some("acme_ck_".into());
+    dec_pol.deception.persona.watermark_prefix = Some("acme_tok_".into());
+    dec_pol.deception.decoys.push(DecoySpec {
+        name: "synthetic-mcp-with-hdr".into(),
+        kind: DecoyKind::SyntheticMcp,
+        match_paths: vec!["/mcp/v1".into()],
+        headers: BTreeMap::from([("x-custom-env".into(), "staging".into())]),
+        canary_cookie: Some("sid_ctx".into()),
+        ..Default::default()
+    });
+    dec_pol.deception.decoys.push(DecoySpec {
+        name: "env-canary-prefix".into(),
+        kind: DecoyKind::Template,
+        match_paths: vec!["/.env.local".into()],
+        body: "API_TOKEN={{canary_token}}\n".into(),
+        canary_cookie: Some("sid_ctx".into()),
+        ..Default::default()
+    });
+    let compiled_dec = dec_pol.compile(None, None).unwrap();
+    let req_mcp = mk(
+        "POST",
+        "/mcp/v1",
+        "",
+        &[("content-type", "application/json")],
+        "198.51.100.8",
+        Some(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+    );
+    let v_mcp = evaluate(&compiled_dec, "r1", &req_mcp, None, &table, now);
+    let mcp_reply = v_mcp
+        .decoy_reply
+        .as_ref()
+        .expect("synthetic MCP decoy reply");
+    assert!(
+        mcp_reply
+            .headers
+            .iter()
+            .any(|(k, v, _)| k.eq_ignore_ascii_case("x-custom-env") && v == "staging"),
+        "custom decoy headers must be merged into synthetic reply: {:?}",
+        mcp_reply.headers
+    );
+    assert!(
+        mcp_reply
+            .headers
+            .iter()
+            .any(|(k, v, _)| k.eq_ignore_ascii_case("set-cookie") && v.contains("sid_ctx=acme_ck_")),
+        "custom persona.canaryPrefix must be used in decoy Set-Cookie: {:?}",
+        mcp_reply.headers
+    );
+    let req_env = mk("GET", "/.env.local", "", &[], "198.51.100.9", None);
+    let v_dec = evaluate(&compiled_dec, "r1", &req_env, None, &table, now);
+    let reply = v_dec.decoy_reply.as_ref().expect("template decoy reply");
+    assert!(
+        std::str::from_utf8(&reply.body)
+            .unwrap()
+            .contains("acme_tok_"),
+        "custom persona.watermarkPrefix must be used in generated watermarked credentials: {:?}",
+        std::str::from_utf8(&reply.body)
+    );
+
+    // 5. P1 MCP & GraphQL realism: protocolVersion negotiation, unknown tool -32602, GraphQL 400 on malformed query.
+    let mcp_r = persona::build_synthetic_mcp_reply(
+        Some(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#),
+        &[1u8; 32],
+        "api.example.com",
+        "198.51.100.20",
+        1700000000,
+        None,
+    );
+    let mcp_j: serde_json::Value = serde_json::from_slice(&mcp_r.body).unwrap();
+    assert_eq!(mcp_j["result"]["protocolVersion"], "2024-11-05");
+
+    let mcp_u = persona::build_synthetic_mcp_reply(
+        Some(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nonexistent_tool"}}"#),
+        &[1u8; 32],
+        "api.example.com",
+        "198.51.100.20",
+        1700000000,
+        None,
+    );
+    let mcp_uj: serde_json::Value = serde_json::from_slice(&mcp_u.body).unwrap();
+    assert_eq!(mcp_uj["error"]["code"], -32602);
+
+    let gql_r = persona::build_synthetic_graphql_reply(
+        Some(br#"{"query":""}"#),
+        &[1u8; 32],
+        "api.example.com",
+        "198.51.100.21",
+        1700000000,
+        None,
+    );
+    assert_eq!(gql_r.status, 400);
+
+    // 6. P1 Shadow labyrinth host-bound cursor rejects cross-host cursor replay.
+    let lab = shadow::LabyrinthSpec {
+        enabled: true,
+        paths: vec!["/api/v1/catalog".into()],
+        page_size: 2,
+        max_pages: 5,
+        ..Default::default()
+    };
+    let r1 = shadow::render_labyrinth_reply(
+        &lab,
+        "",
+        &[2u8; 32],
+        "a.example.com",
+        "198.51.100.30",
+        1700000000,
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&r1.reply.body).unwrap();
+    let cur = j1["next_cursor"].as_str().unwrap();
+    assert!(cur.starts_with("lb2_"));
+    let r2 = shadow::render_labyrinth_reply(
+        &lab,
+        &format!("cursor={cur}"),
+        &[2u8; 32],
+        "b.example.com",
+        "198.51.100.30",
+        1700000001,
+    );
+    assert_eq!(r2.page, 1, "cross-host cursor must NOT advance to page 2");
+
+    // 7. P1 OpenAPI servers[].url basePath extraction + suggested_persist_fields.
+    let spec = r#"{"openapi":"3.0.3","servers":[{"url":"https://api.example.com/v2"}],"paths":{"/orders":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"sku":{"type":"string"},"qty":{"type":"integer"}}}}}}}}}}"#;
+    let terrain = intel::extract_terrain_from_openapi(spec).unwrap();
+    assert!(
+        terrain.write_paths.iter().any(|p| p == "/v2/orders"),
+        "OpenAPI servers[].url basePath must prefix write_paths: {:?}",
+        terrain.write_paths
+    );
+    assert!(
+        terrain.suggested_persist_fields.iter().any(|f| f == "sku"),
+        "OpenAPI schema fields must populate suggested_persist_fields: {:?}",
+        terrain.suggested_persist_fields
     );
 }

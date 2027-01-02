@@ -790,15 +790,17 @@ impl MirrorPlatformPolicy {
             );
         }
         if let Some(max_b) = self.max_body_bytes {
+            let cap = crate::proxy::mirror::max_mirror_body_bytes();
             anyhow::ensure!(
-                max_b <= 1024 * 1024,
-                "mirror policy maxBodyBytes exceeds 1 MiB"
+                max_b <= cap,
+                "mirror policy maxBodyBytes exceeds {cap} bytes"
             );
         }
         if let Some(max_t) = self.max_timeout_ms {
+            let max_ms = crate::proxy::mirror::MAX_MIRROR_TIMEOUT_MS;
             anyhow::ensure!(
-                (1..=30_000).contains(&max_t),
-                "mirror policy maxTimeoutMs must be 1..=30000"
+                (1..=max_ms).contains(&max_t),
+                "mirror policy maxTimeoutMs must be 1..={max_ms}"
             );
         }
         Ok(())
@@ -1125,6 +1127,27 @@ pub struct DeclarativeExperiment {
     pub digest: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExperimentValidationError {
+    InvalidTimestamp(String),
+    TtlExceeded(String),
+    CapabilityForbidden(String),
+    UnknownBackend(String),
+}
+
+impl std::fmt::Display for ExperimentValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTimestamp(m)
+            | Self::TtlExceeded(m)
+            | Self::CapabilityForbidden(m)
+            | Self::UnknownBackend(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ExperimentValidationError {}
+
 impl DeclarativeExperiment {
     pub fn from_params_value(value: &serde_json::Value) -> anyhow::Result<Option<Self>> {
         let Some(raw_rules) = value.get("rules").filter(|v| !v.is_null()) else {
@@ -1257,32 +1280,41 @@ impl DeclarativeExperiment {
         let cap = caps.max_mirrors_per_request.min(4);
         for rule in &self.rules {
             if !caps.allow_mirror && !rule.mirrors.is_empty() {
-                anyhow::bail!("capability: declarative rule mirrors forbidden by RoutePolicy");
+                return Err(ExperimentValidationError::CapabilityForbidden(
+                    "capability: declarative rule mirrors forbidden by RoutePolicy".into(),
+                )
+                .into());
             }
             if rule.mirrors.len() > cap {
-                anyhow::bail!(
+                return Err(ExperimentValidationError::CapabilityForbidden(format!(
                     "capability: declarative rule {:?} requests {} mirrors, exceeding maxMirrorsPerRequest ({cap})",
                     rule.name,
                     rule.mirrors.len()
-                );
+                ))
+                .into());
             }
             if !caps.allow_proxy && rule.proxy.is_some() {
-                anyhow::bail!(
+                return Err(ExperimentValidationError::CapabilityForbidden(format!(
                     "capability: declarative rule {:?} proxy forbidden by RoutePolicy allowProxy=false",
                     rule.name
-                );
+                ))
+                .into());
             }
-            if let Some(target) = &rule.proxy {
-                anyhow::ensure!(
-                    backend_allowed(target),
+            if let Some(target) = &rule.proxy
+                && !backend_allowed(target)
+            {
+                return Err(ExperimentValidationError::UnknownBackend(format!(
                     "bad_backend: declarative rule selected undeclared backend {target}"
-                );
+                ))
+                .into());
             }
             for m in &rule.mirrors {
-                anyhow::ensure!(
-                    backend_allowed(m),
-                    "bad_backend: declarative rule selected undeclared mirror backend {m}"
-                );
+                if !backend_allowed(m) {
+                    return Err(ExperimentValidationError::UnknownBackend(format!(
+                        "bad_backend: declarative rule selected undeclared mirror backend {m}"
+                    ))
+                    .into());
+                }
             }
         }
         Ok(())
@@ -1423,12 +1455,15 @@ impl ExperimentPolicy {
     }
 
     pub fn validate_expires_at(exp_str: &str, max_ttl_secs: Option<u64>) -> anyhow::Result<i64> {
-        let exp_unix = parse_rfc3339_unix(exp_str)?;
-        if let Some(max_ttl) = max_ttl_secs {
-            anyhow::ensure!(
-                exp_unix <= unix_now().saturating_add(max_ttl as i64).saturating_add(60),
+        let exp_unix = parse_rfc3339_unix(exp_str)
+            .map_err(|e| ExperimentValidationError::InvalidTimestamp(e.to_string()))?;
+        if let Some(max_ttl) = max_ttl_secs
+            && exp_unix > unix_now().saturating_add(max_ttl as i64).saturating_add(60)
+        {
+            return Err(ExperimentValidationError::TtlExceeded(format!(
                 "expires_at ({exp_str}) exceeds RoutePolicy maxExperimentTtl ({max_ttl}s)"
-            );
+            ))
+            .into());
         }
         Ok(exp_unix)
     }
@@ -2108,6 +2143,7 @@ fn same_settings_fingerprint(a: &Settings, b: &Settings) -> bool {
         && upstream.ca_pem == b.upstream.ca_pem
         && upstream.identity_digest == b.upstream.identity_digest
         && upstream.tls_policy == b.upstream.tls_policy
+        && upstream.subject_alt_names == b.upstream.subject_alt_names
         && proxy_request.configured == b.proxy_request.configured
         && proxy_request.buffering == b.proxy_request.buffering
         && proxy_request.buffer_size == b.proxy_request.buffer_size

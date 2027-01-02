@@ -624,6 +624,7 @@ fn identity_cidr_canonicalization_rtl_xff_traffic_rls_and_ingress_port() {
     let pqc_policy = TlsPolicy {
         pqc: PqcMode::Preferred,
         groups: Some(vec![KxGroup::SecP384r1MLKEM1024, KxGroup::X25519]),
+        ..Default::default()
     };
     assert!(pqc_policy.validate(true).is_err());
     assert!(pqc_policy.rustls_client_kx_groups().is_ok());

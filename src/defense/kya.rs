@@ -129,9 +129,10 @@ impl KyaKeySpec {
             ensure!(
                 !h.is_empty()
                     && h.len() <= 253
-                    && h.bytes().all(
-                        |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'*' | b':')
-                    ),
+                    && h.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'.' | b'-' | b'*' | b':' | b'[' | b']')
+                    }),
                 "invalid kya allowedHosts entry {h:?}"
             );
         }
@@ -201,6 +202,12 @@ pub struct ScannerAllowlistPolicy {
     pub header_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<String>,
+    /// Environment variable names supplying shared scanner tokens (avoids plaintext tokens in configs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_envs: Vec<String>,
+    /// Kubernetes Secret key references supplying shared scanner tokens (enforces `ReferenceGrant` cross-namespace).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_secret_refs: Vec<SecretKeyRef>,
 }
 
 impl Default for ScannerAllowlistPolicy {
@@ -209,18 +216,28 @@ impl Default for ScannerAllowlistPolicy {
             cidrs: Vec::new(),
             header_name: DEFAULT_SCANNER_HEADER.into(),
             tokens: Vec::new(),
+            token_envs: Vec::new(),
+            token_secret_refs: Vec::new(),
         }
     }
 }
 
 impl ScannerAllowlistPolicy {
     pub fn is_active(&self) -> bool {
-        !self.cidrs.is_empty() || !self.tokens.is_empty()
+        !self.cidrs.is_empty()
+            || !self.tokens.is_empty()
+            || !self.token_envs.is_empty()
+            || !self.token_secret_refs.is_empty()
     }
 
     pub fn validate(&self) -> Result<()> {
+        let total_tokens = self
+            .tokens
+            .len()
+            .saturating_add(self.token_envs.len())
+            .saturating_add(self.token_secret_refs.len());
         ensure!(
-            self.cidrs.len() <= 64 && self.tokens.len() <= MAX_SCANNER_TOKENS,
+            self.cidrs.len() <= 64 && total_tokens <= MAX_SCANNER_TOKENS,
             "invalid scannerAllowlist limits"
         );
         for raw in &self.cidrs {
@@ -232,7 +249,7 @@ impl ScannerAllowlistPolicy {
                 "catch-all scannerAllowlist cidr {raw:?}"
             );
         }
-        if !self.tokens.is_empty() {
+        if total_tokens > 0 {
             http::header::HeaderName::from_bytes(self.header_name.as_bytes())
                 .context("invalid scannerAllowlist.headerName")?;
             for tok in &self.tokens {
@@ -240,6 +257,17 @@ impl ScannerAllowlistPolicy {
                     (16..=256).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_graphic()),
                     "scannerAllowlist tokens must be 16..=256 printable ASCII bytes"
                 );
+            }
+            for ev in &self.token_envs {
+                ensure!(
+                    !ev.is_empty()
+                        && ev.len() <= 128
+                        && ev.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "invalid scannerAllowlist tokenEnv {ev:?}"
+                );
+            }
+            for sr in &self.token_secret_refs {
+                sr.validate()?;
             }
         }
         Ok(())
@@ -253,12 +281,26 @@ struct CompiledKyaKey {
     allowed_hosts: Vec<String>,
 }
 
+fn strip_host_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &host[..=end + 1];
+        }
+        return host;
+    }
+    if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or(host)
+    } else {
+        host
+    }
+}
+
 impl CompiledKyaKey {
     fn host_allowed(&self, host_lower: &str) -> bool {
         if self.allowed_hosts.is_empty() {
             return true;
         }
-        let host_no_port = host_lower.split(':').next().unwrap_or(host_lower);
+        let host_no_port = strip_host_port(host_lower);
         self.allowed_hosts.iter().any(|pat| {
             if let Some(sfx) = pat.strip_prefix("*.") {
                 host_no_port.len() > sfx.len() + 1
@@ -319,6 +361,11 @@ impl CompiledKya {
                             .collect(),
                     },
                 );
+            } else {
+                log::warn!(
+                    "kya key {:?} has no resolved secret at compile time (secretEnv/secretRef unresolved); requests signed with this key will fail verification",
+                    k.key_id
+                );
             }
         }
         Ok(Some(Self {
@@ -347,10 +394,38 @@ impl CompiledScannerAllowlist {
             .iter()
             .map(|s| s.parse().map(crate::identity::canonical_net))
             .collect::<std::result::Result<_, _>>()?;
+        let mut tokens = policy.tokens.clone();
+        for ev in &policy.token_envs {
+            match std::env::var(ev) {
+                Ok(val) => {
+                    let trimmed = val.trim();
+                    if (16..=256).contains(&trimmed.len())
+                        && trimmed.bytes().all(|b| b.is_ascii_graphic())
+                    {
+                        if !tokens.iter().any(|t| t == trimmed) {
+                            tokens.push(trimmed.to_owned());
+                        }
+                    } else {
+                        log::warn!(
+                            "scannerAllowlist tokenEnv {ev:?} must be 16..=256 printable ASCII bytes; ignoring"
+                        );
+                    }
+                }
+                Err(_) => {
+                    log::warn!("scannerAllowlist tokenEnv {ev:?} is not set; ignoring");
+                }
+            }
+        }
+        if !policy.token_secret_refs.is_empty() && tokens.is_empty() && policy.cidrs.is_empty() {
+            log::warn!(
+                "scannerAllowlist tokenSecretRefs has {} unresolved Secret reference(s) outside Kubernetes controller",
+                policy.token_secret_refs.len()
+            );
+        }
         Ok(Some(Self {
             cidrs,
             header_lower: policy.header_name.to_ascii_lowercase(),
-            tokens: policy.tokens.clone(),
+            tokens,
         }))
     }
 
@@ -542,34 +617,42 @@ pub fn verify_kya_request(
         return None;
     }
 
-    // Fail-closed if body was truncated or declared on the wire without being buffered.
-    let body_bytes = match &req.body {
-        Some(b) => {
-            if !b.complete {
-                return None;
-            }
-            b.bytes.as_ref()
-        }
-        None => {
-            let has_wire_body = req
-                .headers
-                .get("content-length")
-                .is_some_and(|cl| cl.trim() != "0")
-                || req.headers.contains_key("transfer-encoding");
-            if has_wire_body && (kya.require_body_sha256 || !content_sha.is_empty()) {
-                return None;
-            }
-            &[][..]
-        }
-    };
-    let actual_hash: [u8; 32] = Sha256::digest(body_bytes).into();
-    let actual_hex = hex_lower_32(&actual_hash);
+    const EMPTY_BODY_SHA256: &str =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let content_sha_lower = content_sha.to_ascii_lowercase();
-    if (kya.require_body_sha256 || !content_sha.is_empty())
-        && !gossip::ct_eq(content_sha_lower.as_bytes(), actual_hex.as_bytes())
-    {
-        return None;
-    }
+    let verify_body = kya.require_body_sha256 || !content_sha.is_empty();
+    let canonical_body_sha = if verify_body {
+        // Fail-closed if body was truncated or declared on the wire without being buffered.
+        let body_bytes = match &req.body {
+            Some(b) => {
+                if !b.complete {
+                    return None;
+                }
+                b.bytes.as_ref()
+            }
+            None => {
+                let has_wire_body = req
+                    .headers
+                    .get("content-length")
+                    .is_some_and(|cl| cl.trim() != "0")
+                    || req.headers.contains_key("transfer-encoding");
+                if has_wire_body {
+                    return None;
+                }
+                &[][..]
+            }
+        };
+        let actual_hash: [u8; 32] = Sha256::digest(body_bytes).into();
+        let actual_hex = hex_lower_32(&actual_hash);
+        if !gossip::ct_eq(content_sha_lower.as_bytes(), actual_hex.as_bytes()) {
+            return None;
+        }
+        content_sha_lower
+    } else {
+        // Unambiguous empty digest when `requireBodySha256: false` and header is omitted,
+        // independent of unrelated WAF body buffering.
+        EMPTY_BODY_SHA256.to_owned()
+    };
     let uri = match raw_uri {
         Some(u) if !u.is_empty() => std::borrow::Cow::Borrowed(u),
         _ if !req.query.is_empty() => {
@@ -586,11 +669,7 @@ pub fn verify_kya_request(
         scope,
         ts,
         nonce,
-        if content_sha.is_empty() {
-            &actual_hex
-        } else {
-            &content_sha_lower
-        },
+        &canonical_body_sha,
     );
     let expected = gossip::hmac_sha256_any_key(&key.secret, canonical.as_bytes());
     let expected_hex = hex_lower_32(&expected);

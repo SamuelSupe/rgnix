@@ -4,6 +4,10 @@ rgnix 采用单引擎 Hyper + Tokio 数据面（支持 HTTP/1.1、HTTP/2、HTTP/
 
 ## 当前基准实测 { #current-evidence }
 
+### v2.4.0 综合验证：NGINX 1.28.0、Envoy 1.33.14、全量 WAF/主动欺骗与真实内核 XDP
+
+2027 年 1 月 2 日，在 OrbStack Linux `7.2.12-orbstack` `aarch64` 上对 **v2.4.0**（`http3,jemalloc,io-uring`）完成了完整实战验证：10 场景 80 窗口同机交替基准（`142,706,237` 次正式请求，0 错误）中 rgnix 在 **7/10** 场景领先 NGINX（1 KiB 缓存命中 **+90.5%**、16 KiB 流式代理 **+42.2%** / **+41.5%**、16 KiB 静态文件 **+29.5%**、TLS 1.3 **+1.7%**、16 KiB 缓冲 **+1.5%**、2 B 直返 **+1.2%** 且 P99 降低 3.6×）；五方横向对比 **NGINX 1.28.0** 与 **Envoy 1.33.14** 实测开启 8 组全量 WAF（`enforce`）在 `stream-1k` 仅 **-0.6%** 开销、叠加全量 AI 主动欺骗总开销仅 **-1.6%**（仍为**裸 Envoy 1.33.14 的 2.34×**，峰值 PSS 仅占 Envoy 的 **55.5%**；零 LLM 合成 MCP 达 **149,345 req/s**，迷宫达 **116,842 req/s**）；真实内核 XDP `veth`/`libxdp` **63/63** 全绿（无 keyed 限流单包 **15 ns**，100k pps UDP 洪泛下 HTTP P99 降 **-54%**）；NGINX 实时差分 **49/49** 与全量 **51/51** 项 Rust Release 微基准全过。详见[完整 v2.4.0 综合验证与性能报告](validation-rgnix-2.4.0-nginx-2027-01-02.md)。
+
 ### v1.0.0 与 NGINX 1.28.0 对比（10 种负载矩阵）
 
 2026 年 12 月 8 日，在同一台 Apple M5 Max / OrbStack Linux arm64 主机上，对正式版 **v1.0.0**（`c4283ee`、Rust 1.100.1、`http3,jemalloc`）与 NGINX 1.28.0 进行了 10 种负载对比（80 个正式窗口、141,593,415 次请求、wrk 错误为零）、确定性单工作线程 Cachegrind 指令计数（`proxy-1k` 通过 1% A/A 与 CV 门禁，分别为 29,237.7 与 23,856.5 Ir/请求），以及运行时一致性套件验证（NGINX 行为对齐 49/49、含 HTTP/3 缓存/缓冲 68/68、双 worker Hyper 集成 84/84）。

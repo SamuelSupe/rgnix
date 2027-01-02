@@ -104,10 +104,19 @@ pub fn route_hash(id: &str) -> u64 {
 }
 
 /// Non-zero FNV-1a discriminator hash for NAT-friendly composite taint keys (`ip_ua`, `ip_header`, `cookie`).
+/// Dedicated non-zero discriminator for missing/empty UA or header under composite IP modes
+/// (`ip_ua`, `ip_header`), preventing unauthenticated scanners omitting the header from polluting
+/// the IP-wide `(ip, 0)` slot and collateral-trapping legitimate users behind the same shared NAT.
+pub const DISC_MISSING_HEADER: u64 = 0x5247_4e49_584d_4953;
+
 #[inline]
 pub fn discriminator_hash(s: &str) -> u64 {
     let h = route_hash(s);
-    if h == 0 { 1 } else { h }
+    if h == 0 || h == DISC_MISSING_HEADER {
+        1
+    } else {
+        h
+    }
 }
 
 /// Taint tracking key mode (`ip` default for zero-overhead compatibility; composite modes for shared NAT).
@@ -167,6 +176,36 @@ impl IpKey {
             Self::V6Masked(a, 128) => Ipv6Addr::from(a).to_string(),
             Self::V6Masked(a, p) => format!("{}/{p}", Ipv6Addr::from(a)),
         }
+    }
+
+    #[inline]
+    pub fn v6_bits_prefix(self) -> Option<(u128, u8)> {
+        match self {
+            Self::V6Prefix64(p) => Some((u128::from(p) << 64, 64)),
+            Self::V6Masked(a, p) => Some((a, p.clamp(48, 128))),
+            Self::V4(_) => None,
+        }
+    }
+
+    /// Returns true if `self` matches `target` exactly OR is an IPv6 entry contained within
+    /// `target`'s IPv6 prefix (handles mixed-prefix gossip clears cleanly).
+    #[inline]
+    pub fn matches_clear_target(self, target: Self) -> bool {
+        if self == target {
+            return true;
+        }
+        if let (Some((self_bits, self_p)), Some((tgt_bits, tgt_p))) =
+            (self.v6_bits_prefix(), target.v6_bits_prefix())
+            && tgt_p <= self_p
+        {
+            let mask = if tgt_p == 128 {
+                !0u128
+            } else {
+                !0u128 << (128 - tgt_p)
+            };
+            return (self_bits & mask) == (tgt_bits & mask);
+        }
+        false
     }
 }
 
@@ -824,13 +863,16 @@ impl TaintTable {
             canonical_taint_key(ip?)?
         };
         let rec = self.lookup_by_parts(ipk, disc, rh, scope, inh, now);
-        // If composite key missed, also honor any IP-only Gateway/Route trap (e.g. canary cookie tripwire).
+        // If composite key missed, also honor hard IP-level `Banned` records (without letting
+        // a non-Banned IP-wide or cookieless entry collateral-trap legitimate composite-keyed users
+        // behind the same shared NAT IP).
         if rec.is_none()
             && disc != 0
             && let Some(raw_ip) = ip
             && let Some(base_ipk) = canonical_taint_key(raw_ip)
         {
-            return self.lookup_by_parts(base_ipk, 0, rh, scope, inh, now);
+            let fallback = self.lookup_by_parts(base_ipk, 0, rh, scope, inh, now);
+            return fallback.filter(|r| r.level == TaintLevel::Banned);
         }
         rec
     }
@@ -1185,7 +1227,8 @@ impl TaintTable {
             let before = sr.entries.len();
             let rc = &mut sr.route_counts;
             sr.entries.retain(|k, _| {
-                let matched = k.ip() == ipk && route_hash.is_none_or(|rh| k.rh() == Some(rh));
+                let matched = k.ip().matches_clear_target(ipk)
+                    && route_hash.is_none_or(|rh| k.rh() == Some(rh));
                 if matched {
                     Shard::dec(rc, *k, &self.entries);
                 }
@@ -1200,6 +1243,71 @@ impl TaintTable {
                 );
             }
         }
+        removed
+    }
+
+    /// Removes taint entries for a specific composite/cookie `discriminator_hash` (optionally
+    /// constrained to a single IP and/or `route_hash`) without clearing innocent peers sharing a NAT IP.
+    pub fn clear_discriminator_local(
+        &self,
+        ip: Option<IpKey>,
+        disc: u64,
+        route_hash: Option<u64>,
+    ) -> usize {
+        if disc == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for idx in 0..SHARDS {
+            let mut s = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+            let sr = &mut *s;
+            let before = sr.entries.len();
+            let rc = &mut sr.route_counts;
+            sr.entries.retain(|k, _| {
+                let ip_ok = ip.is_none_or(|target| k.ip().matches_clear_target(target));
+                let matched =
+                    k.disc() == disc && ip_ok && route_hash.is_none_or(|rh| k.rh() == Some(rh));
+                if matched {
+                    Shard::dec(rc, *k, &self.entries);
+                }
+                !matched
+            });
+            let delta = before - sr.entries.len();
+            if delta > 0 {
+                removed += delta;
+                self.filters[idx].rebuild_from_hashes(
+                    &mut sr.filter_scratch,
+                    sr.entries.values().map(|e| e.hash),
+                );
+            }
+        }
+        removed
+    }
+
+    /// Removes taint entries for a single composite/cookie actor by `disc` (and optional `ip`/`route_hash`)
+    /// and broadcasts gossip clear across sibling replicas.
+    pub fn clear_discriminator(
+        &self,
+        ip: Option<IpAddr>,
+        disc: u64,
+        route_hash: Option<u64>,
+    ) -> usize {
+        if disc == 0 {
+            return 0;
+        }
+        let ipk = match ip {
+            Some(addr) => match canonical_taint_key(addr) {
+                Some(k) => Some(k),
+                None => return 0,
+            },
+            None => None,
+        };
+        let removed = self.clear_discriminator_local(ipk, disc, route_hash);
+        self.emit_gossip(GossipEvent::ClearDiscriminator {
+            ip: ipk,
+            disc,
+            route_hash,
+        });
         removed
     }
 
@@ -1441,7 +1549,37 @@ impl ResponseFeedbackTracker {
             let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
             let before = map.len();
             map.retain(|&(rh, k, _), _| {
-                !(k == ipk && route_hash.is_none_or(|target| rh == target))
+                !(k.matches_clear_target(ipk) && route_hash.is_none_or(|target| rh == target))
+            });
+            removed += before - map.len();
+        }
+        removed
+    }
+
+    /// Clears response-feedback buckets for a single composite/cookie actor (`disc`, optional `ip`/`route_hash`).
+    pub fn clear_discriminator(
+        &self,
+        ip: Option<IpAddr>,
+        disc: u64,
+        route_hash: Option<u64>,
+    ) -> usize {
+        if disc == 0 {
+            return 0;
+        }
+        let ipk = match ip {
+            Some(addr) => match canonical_taint_key(addr) {
+                Some(k) => Some(k),
+                None => return 0,
+            },
+            None => None,
+        };
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let before = map.len();
+            map.retain(|&(rh, k, d), _| {
+                let ip_ok = ipk.is_none_or(|target| k.matches_clear_target(target));
+                !(d == disc && ip_ok && route_hash.is_none_or(|target| rh == target))
             });
             removed += before - map.len();
         }

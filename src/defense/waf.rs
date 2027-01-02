@@ -229,7 +229,7 @@ const fn build_scan_tables() -> ScanTables {
         b"r://bin/w.lojavampfitforttimval ldap",
         b" or  and lik",
         b"0or 0and0lik",
-        b"t://tftpoc/s/tcpognl",
+        b"t://tftpoc/s/tcpognlfd00a9fe",
         b"hp:/ct:/etc/::1]_schctvadocuhoam",
         b"p://er:/e://0.10d_firlikxor ",
     ];
@@ -652,22 +652,42 @@ fn semi_at_suspicious<const HEADER: bool>(bytes: &[u8], semi_idx: usize) -> bool
     if hit {
         return true;
     }
-    // In Header mode, the full header string enters detect_sqli(), where `;k` matches any SQL
-    // keyword/union/func token (e.g. `; where 1`, `; from users`, `; limit 1`). Check directly
-    // by (first_byte, len) without OnceLock / binary_search overhead on benign browser headers.
+    // In Header mode, the full header string enters detect_sqli(), where `;D` matches stacked
+    // SQL statement starters and `;f(` / `;U` match functions/unions. Avoid triggering slow-path
+    // SQLi on benign header params like `; by=1` or `; end` while preserving stacked SQLi/RCE.
     if HEADER && (r[0].is_ascii_alphabetic() || matches!(r[0], b'_' | b'@')) {
         let mut end = 1usize;
         while end < r.len() && (r[end].is_ascii_alphanumeric() || matches!(r[end], b'_' | b'$')) {
             end += 1;
         }
-        return is_sql_kw_union_or_func(&r[..end]);
+        let w = &r[..end];
+        return is_sql_stmt_start(w) || matches!(classify_sql_word(w), Tok::Union | Tok::Func);
     }
     false
 }
 
 #[inline(always)]
-fn is_sql_kw_union_or_func(w: &[u8]) -> bool {
-    matches!(classify_sql_word(w), Tok::Kw | Tok::Union | Tok::Func)
+fn is_sql_stmt_start(w: &[u8]) -> bool {
+    let Some(&first) = w.first() else {
+        return false;
+    };
+    let eq = |p: &[u8]| w.eq_ignore_ascii_case(p);
+    match (first.to_ascii_lowercase(), w.len()) {
+        (b'a', 5) => eq(b"alter"),
+        (b'c', 6) => eq(b"create"),
+        (b'd', 4) => eq(b"drop"),
+        (b'd', 6) => eq(b"delete"),
+        (b'd', 7) => eq(b"declare"),
+        (b'e', 4) => eq(b"exec"),
+        (b'e', 7) => eq(b"execute"),
+        (b'i', 6) => eq(b"insert"),
+        (b's', 6) => eq(b"select"),
+        (b's', 8) => eq(b"shutdown"),
+        (b't', 8) => eq(b"truncate"),
+        (b'u', 6) => eq(b"update"),
+        (b'w', 7) => eq(b"waitfor"),
+        _ => false,
+    }
 }
 
 #[inline(always)]
@@ -933,6 +953,19 @@ pub fn decode_html_entities(input: &str) -> Cow<'_, str> {
         (b"colon", ':'),
         (b"tab", '\t'),
         (b"newline", '\n'),
+        (b"nbsp", '\u{00a0}'),
+        (b"mdash", '\u{2014}'),
+        (b"ndash", '\u{2013}'),
+        (b"rsquo", '\u{2019}'),
+        (b"lsquo", '\u{2018}'),
+        (b"rdquo", '\u{201d}'),
+        (b"ldquo", '\u{201c}'),
+        (b"hellip", '\u{2026}'),
+        (b"copy", '\u{00a9}'),
+        (b"reg", '\u{00ae}'),
+        (b"trade", '\u{2122}'),
+        (b"bull", '\u{2022}'),
+        (b"middot", '\u{00b7}'),
     ];
     let b = input.as_bytes();
     if memchr::memchr(b'&', b).is_none() {
@@ -1109,7 +1142,7 @@ const SQLI_WINDOW_TOKENS: usize = 64;
 /// Maximum SQLi fingerprint length in `SQLI_FP_STR` is 6 bytes; keeping 8 overlapping tokens
 /// across rolling windows guarantees exact equivalence with unbounded token matching.
 const SQLI_WINDOW_OVERLAP: usize = 8;
-const SQLI_FP_STR: &str = "s&1o1 1&1o1 s&sos 1&sos s)o1 s)&1o1 1)&1o1 s)&sos s&1c 1&1c s&sc s&nc 1&nc sknc 1knc skknc 1kknc s&no s&(1o1 1&(1o1 s&(sos s)&( s&vo1 s&vos 1&vo1 s)c sc sUk 1Uk vUk s)Uk 1)Uk sUk1 1Uk1 Uk1 Ukk Ukf Ukv Uks Uk( U(k s;k 1;k s);k 1);k v;k ;k( ;kv ;kk s&f( 1&f( s)&f( 1)&f( s;f( 1;f( so1&f( 1o1&f( k(f( kf( 1of( sof( &f(1) &(k s&(k 1&(k s)kk1 skk1 1kk1c s&1o( 1&1o(";
+const SQLI_FP_STR: &str = "s&1o1 1&1o1 s&sos 1&sos s)o1 s)&1o1 1)&1o1 s)&sos s&1c 1&1c s&sc s&nc 1&nc sknc 1knc skknc 1kknc s&no s&(1o1 1&(1o1 s&(sos s)&( s&vo1 s&vos 1&vo1 s)c sc sUk 1Uk vUk s)Uk 1)Uk sUk1 1Uk1 Uk1 Ukk Ukf Ukv Uks Uk( U(k s;D 1;D s);D 1);D v;D ;D( ;Dv ;Dk ;DD s&f( 1&f( s)&f( 1)&f( s;f( 1;f( so1&f( 1o1&f( k(f( kf( 1of( sof( &f(1) &(k s&(k 1&(k s)kk1 skk1 1kk1c s&1o( 1&1o(";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1118,6 +1151,7 @@ enum Tok {
     Num = b'1',
     Word = b'v',
     Kw = b'k',
+    Stmt = b'D',
     Union = b'U',
     Logic = b'&',
     Func = b'f',
@@ -1386,7 +1420,14 @@ fn scan_sqli_stream(input: &str, leading_q: Option<u8>, eng: &BuiltinEngine) -> 
                             Tok::Word
                         }
                     }
-                    None => classify_sql_word(&b[st..i]),
+                    None => {
+                        let word = &b[st..i];
+                        if len > 0 && fp[len - 1] == Tok::Semi as u8 && is_sql_stmt_start(word) {
+                            Tok::Stmt
+                        } else {
+                            classify_sql_word(word)
+                        }
+                    }
                 }
             }
             _ => {
@@ -1710,8 +1751,8 @@ pub const BUILTIN_REGEX_RULES: &[BuiltinRule] = br! {
     "WAF-LFI-203", 2, 4, 2, 0x13, r"(\.\./|\.\.\\)";
     "WAF-RCE-301", 3, 10, 1, 0x1f, r"(?i)(;|\|\||&&|\||`|\$\()\s*(/bin/(ba)?sh|/usr/bin/|cmd\.exe|powershell(\.exe)?|whoami\b|id\s*;?\s*$|cat\s+/etc/|wget\s+http|curl\s+http|nc\s+-[a-z]*e\b|python[23]?\s+-c\b|perl\s+-e\b)";
     "WAF-RCE-302", 3, 10, 1, 0x1f, r"(?i)(\$\{ifs\}|/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+|bash\s+-i\s+>&)";
-    "WAF-SSRF-401", 4, 10, 1, 0x16, r"(?i)(169\.254\.169\.254|169\.254\.170\.2|metadata\.google\.internal|metadata\.goog|100\.100\.100\.200/latest)";
-    "WAF-SSRF-402", 4, 8, 1, 0x12, r"(?i)\b(gopher://|dict://|file:///|ldap://|ldaps://|tftp://|https?://(0x7f[0-9a-f]{6}|2130706433|\[::1\]|\[0:0:0:0:0:0:0:1\]))";
+    "WAF-SSRF-401", 4, 10, 1, 0x17, r"(?i)(169\.254\.169\.254|169\.254\.170\.2|fd00:ec2::254|::ffff:169\.254\.169\.254|::ffff:a9fe:a9fe|::ffff:169\.254\.170\.2|metadata\.google\.internal|metadata\.goog|100\.100\.100\.200/latest)";
+    "WAF-SSRF-402", 4, 8, 1, 0x16, r"(?i)\b(gopher://|dict://|file:///|ldap://|ldaps://|tftp://|https?://(0x7f[0-9a-f]{6}|2130706433|\[::1\]|\[0:0:0:0:0:0:0:1\]))";
     "WAF-JAVA-501", 5, 10, 1, 0x1f, r"(?i)\$\{\s*(jndi\s*:|(lower|upper|env|sys|java|date)\s*:[^}]*\$\{)";
     "WAF-JAVA-502", 5, 10, 1, 0x1f, r"(?i)(class\.module\.classloader|t\(java\.lang\.(runtime|processbuilder)\)|%\{#[^}]*runtime|ognl\.ognlcontext)";
     "WAF-XXE-601", 6, 10, 1, 0x12, r"(?i)<!entity\s+\S+\s+(system|public)\b|<!doctype\s+\S+\s+\[";
@@ -1763,7 +1804,7 @@ fn matches_hydra_scanner_ua(ua: &[u8]) -> bool {
 pub fn is_scanner_ua(ua: &[u8], eng: &BuiltinEngine) -> bool {
     eng.scanner_ua.is_match(ua) || matches_hydra_scanner_ua(ua)
 }
-const FAST_KEYWORDS: &str = "..|--|/*|{{|t:|a:| :|&&|union|select|outfile|dumpfile|load_file|information_schema|waitfor|benchmark|extractvalue|updatexml|sleep| or | and | xor | like |rlike|regexp|document.|window.location|settimeout|eval |/etc/|/proc/self|win.ini|boot.ini|web-inf|php://|expect://|phar://|zip://|/dev/tcp/|/bin/|/usr/bin/|cmd.exe|powershell|whoami|169.254.|metadata.goog|100.100.100.200|gopher://|dict://|file:///|ldap|tftp://|0x7f|2130706433|[::1]|[0:0:|classloader|java.lang.|ognl";
+const FAST_KEYWORDS: &str = "..|--|/*|{{|t:|a:| :|&&|union|select|outfile|dumpfile|load_file|information_schema|waitfor|benchmark|extractvalue|updatexml|sleep| or | and | xor | like |rlike|regexp|document.|window.location|settimeout|eval |/etc/|/proc/self|win.ini|boot.ini|web-inf|php://|expect://|phar://|zip://|/dev/tcp/|/bin/|/usr/bin/|cmd.exe|powershell|whoami|169.254.|fd00:ec2|a9fe|metadata.goog|100.100.100.200|gopher://|dict://|file:///|ldap|tftp://|0x7f|2130706433|[::1]|[0:0:|classloader|java.lang.|ognl";
 #[cfg(test)]
 const SQL_WORDS_INIT: &[(&str, Tok)] = &[
     ("union", Tok::Union),
@@ -2112,6 +2153,9 @@ impl CustomRuleSpec {
             ) || t.starts_with("header:")
                 || t.starts_with("arg:")
                 || t.starts_with("json:")
+                || t.starts_with("form:")
+                || t.starts_with("cookie:")
+                || t.starts_with("multipart:")
         };
         let ok_a = self
             .action
@@ -2351,18 +2395,18 @@ mod tests {
             vec![(b"safe-header-value", CleanMode::Header); 70];
         assert!(fast_scan_request(&fields, None, e));
         // Attack placed at index 19 (past old u16 aux_mask limit) with Header aux char `;`.
-        fields[19] = (b"x; where 1=1", CleanMode::Header);
+        fields[19] = (b"x; drop table users", CleanMode::Header);
         assert!(!fast_scan_request(&fields, None, e));
         fields[19] = (b"safe-header-value", CleanMode::Header);
         // Attack placed at index 68 (past u64 aux_mask limit) with Header aux char `;`.
-        fields[68] = (b"foo; from users", CleanMode::Header);
+        fields[68] = (b"foo; select 1", CleanMode::Header);
         assert!(!fast_scan_request(&fields, None, e));
     }
 
     #[test]
     fn header_fast_path_parity_catches_quote_xss_and_semicolon_sqli_without_fp() {
         let e = BuiltinEngine::global();
-        // Benign browser UA & Content-Type & Cookie remain strictly clean.
+        // Benign browser UA, Content-Type & RFC header parameters remain strictly clean.
         assert!(is_strictly_clean(
             b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0.0.0",
             CleanMode::Header,
@@ -2373,20 +2417,25 @@ mod tests {
             CleanMode::Header,
             e
         ));
+        assert!(is_strictly_clean(
+            b"text/plain; by=proxy; from=edge",
+            CleanMode::Header,
+            e
+        ));
         // Attribute breakout XSS with `"` in Header must NOT bypass fast path.
         assert!(!is_strictly_clean(
             b"https://example.com/\" onerror=alert(1)",
             CleanMode::Header,
             e
         ));
-        // Semicolon SQLi `v;k` in Header must NOT bypass fast path.
+        // Stacked semicolon SQLi `v;D` in Header must NOT bypass fast path.
         assert!(!is_strictly_clean(
-            b"https://example.com/; where 1=1",
+            b"https://example.com/; select 1",
             CleanMode::Header,
             e
         ));
         assert!(!is_strictly_clean(
-            b"https://example.com/; from users",
+            b"https://example.com/; delete from users",
             CleanMode::Header,
             e
         ));
@@ -2454,7 +2503,10 @@ mod tests {
                     "uppercase classify_sql_word mismatch for SQL word {w}"
                 );
                 assert_eq!(
-                    is_sql_kw_union_or_func(w.as_bytes()),
+                    matches!(
+                        classify_sql_word(w.as_bytes()),
+                        Tok::Kw | Tok::Union | Tok::Func
+                    ),
                     expected,
                     "parity mismatch for SQL word {w}"
                 );
@@ -2462,7 +2514,7 @@ mod tests {
         }
         for benign in ["Intel", "Linux", "charset", "Mozilla", "AppleWebKit"] {
             assert_eq!(classify_sql_word(benign.as_bytes()) as u8, Tok::Word as u8);
-            assert!(!is_sql_kw_union_or_func(benign.as_bytes()));
+            assert!(!is_sql_stmt_start(benign.as_bytes()));
         }
     }
 

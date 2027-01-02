@@ -213,6 +213,57 @@ fn prepare(
             k.secret = Some(raw.to_owned());
         }
     }
+    let scanner_refs = p.scanner_allowlist.token_secret_refs.clone();
+    for mut sref in scanner_refs {
+        sref.validate()?;
+        let tns = sref.namespace.get_or_insert_with(|| ns.to_owned()).clone();
+        if tns != ns {
+            let ok = permitted_from_group(
+                res,
+                SECURITY_POLICY_GROUP,
+                ns,
+                SECURITY_POLICY_KIND,
+                &tns,
+                "Secret",
+                &sref.name,
+            );
+            ensure!(
+                ok,
+                "RefNotPermitted: scannerAllowlist.tokenSecretRefs {tns}/{} requires ReferenceGrant",
+                sref.name
+            );
+        }
+        let sec = bidx.secret(&tns, &sref.name).with_context(|| {
+            format!(
+                "scannerAllowlist.tokenSecretRefs Secret {tns}/{} not found",
+                sref.name
+            )
+        })?;
+        let bytes = sec
+            .data
+            .as_ref()
+            .and_then(|d| d.get(&sref.key))
+            .map(|b| b.0.as_slice())
+            .with_context(|| {
+                format!(
+                    "scannerAllowlist.tokenSecretRefs Secret {tns}/{} missing key {:?}",
+                    sref.name, sref.key
+                )
+            })?;
+        let raw = std::str::from_utf8(bytes)
+            .context("scannerAllowlist.tokenSecretRefs Secret value must be valid UTF-8")?
+            .trim();
+        ensure!(
+            (16..=256).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_graphic()),
+            "scannerAllowlist.tokenSecretRefs Secret {tns}/{}:{} must be 16..=256 printable ASCII bytes",
+            sref.name,
+            sref.key
+        );
+        if !p.scanner_allowlist.tokens.iter().any(|t| t == raw) {
+            p.scanner_allowlist.tokens.push(raw.to_owned());
+        }
+    }
+    p.scanner_allowlist.token_secret_refs.clear();
     // Materialize owning namespace BEFORE Gateway+Route merge (BUG-1) and verify ReferenceGrant.
     let refs = [
         (&mut p.deception.honeypot_backend_ref, "honeypotBackendRef"),

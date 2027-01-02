@@ -72,6 +72,7 @@ pub enum EncapMode {
     Ipip,
     Gre,
     Vxlan,
+    Geneve,
 }
 impl EncapMode {
     pub const fn code(self) -> u32 {
@@ -80,6 +81,7 @@ impl EncapMode {
             Self::Ipip => 1,
             Self::Gre => 2,
             Self::Vxlan => 3,
+            Self::Geneve => 4,
         }
     }
 }
@@ -124,6 +126,9 @@ impl Default for DynamicBanConfig {
 fn default_vxlan_port() -> u16 {
     4789
 }
+fn default_geneve_port() -> u16 {
+    6081
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scope {
@@ -133,6 +138,8 @@ pub struct Scope {
     pub encap: EncapMode,
     #[serde(default = "default_vxlan_port")]
     pub vxlan_port: u16,
+    #[serde(default = "default_geneve_port")]
+    pub geneve_port: u16,
 }
 impl Default for Scope {
     fn default() -> Self {
@@ -142,6 +149,7 @@ impl Default for Scope {
             protocols: Vec::new(),
             encap: EncapMode::None,
             vxlan_port: default_vxlan_port(),
+            geneve_port: default_geneve_port(),
         }
     }
 }
@@ -261,6 +269,10 @@ impl Config {
         ensure!(
             value.scope.vxlan_port != 0,
             "scope.vxlan_port must be nonzero"
+        );
+        ensure!(
+            value.scope.geneve_port != 0,
+            "scope.geneve_port must be nonzero"
         );
         ensure!(
             !value.syncookie.enabled || (536..=9000).contains(&value.syncookie.mss),

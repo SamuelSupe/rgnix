@@ -445,8 +445,9 @@ impl<'a> Migrator<'a> {
                     (Some(rk), _) if has(PASS_K, rk) => { c.anns.insert(k.clone(), raw.clone()); continue; }
                     (_, Some(nk)) if has(SNIP_K, nk) => { self.n("blocker", id, format!("Security blocker: `{k}` executes arbitrary NGINX config; migrate to Gateway API filters, RoutePolicy, or RGL")); continue; }
                     (_, Some(nk)) => nk,
+                    (Some(_), None) => bail!("unsupported rgnix annotation `{k}`"),
                     _ if IGNORED.split('|').any(|p| k.starts_with(p)) => { self.n("warning", id, format!("Ignored {k}")); continue; }
-                    _ => bail!("unsupported ann"),
+                    _ => { self.n("review", id, format!("Unrecognized non-NGINX annotation `{k}` omitted; review manually")); continue; }
                 };
                 req(nk == "modsecurity-snippet" || clean(raw), "ctrl")?;
                 if let Some(i) = COMP.split('|').position(|x| x == nk) { ng[i] = Some(v); }
@@ -553,7 +554,8 @@ impl<'a> Migrator<'a> {
                 let sec = tls.secret_name.as_deref().filter(|s| !s.is_empty()).context("TLS secret")?;
                 req(!tls.hosts.is_empty(), "TLS hosts")?;
                 for host in &tls.hosts {
-                    let nh = norm_host(host); req(!nh.starts_with("*."), "wildcard TLS")?;
+                    let nh = norm_host(host);
+                    req(gateway::routes::valid_hostname(&nh), "invalid TLS hostname")?;
                     let ln = format!("tls-{}", short_digest(&nh));
                     let l = json!({"name": ln, "hostname": nh, "protocol": "HTTPS", "port": https_port, "tls": {"mode": "Terminate", "certificateRefs": [{"name": sec}]}, "allowedRoutes": {"namespaces": {"from": "Same"}}});
                     req(m.get(&ln).is_none_or(|p| *p == l), "TLS conflict")?; m.insert(ln, l);
@@ -636,9 +638,13 @@ impl<'a> Migrator<'a> {
             let mk = |r: &'a InRule| Ok::<_, anyhow::Error>((r.host.as_str(), r.http.as_ref().context("no paths")?.paths.as_slice()));
             for (ri, item) in o.spec.rules.iter().map(mk).chain(dp.as_ref().map(|p| Ok(("", p.as_slice())))).enumerate() {
                 let (host, ps) = item?;
-                req(!host.starts_with("*."), "wildcard host")?;
+                let nh = norm_host(host);
+                req(nh.is_empty() || gateway::routes::valid_hostname(&nh), "invalid host")?;
+                if nh.starts_with("*.") {
+                    self.n("review", id, format!("Wildcard host `{nh}` migrated to Gateway API (note: Gateway API matches multi-label subdomains)"));
+                }
                 let (rs, rn) = (self.rules(ps, host, &c, ns, id)?, format!("{base}-{}-{ri}", &hsh[..10]));
-                let hs = (!host.is_empty()).then(|| host.into()).into_iter().collect();
+                let hs = (!nh.is_empty()).then(|| nh.into_owned()).into_iter().collect();
                 out.push(Out::Rt(rn.clone(), ns.into(), take_or(&mut c.anns, single), self.gw.into(), hs, rs));
                 if !c.rp.is_empty() { out.push(Out::Rp(format!("{rn}-policy"), ns.into(), RpSpec(rn.clone(), take_or(&mut c.rp, single)))); }
                 let (en, ow, ref sn) = c.modsec;
@@ -1078,5 +1084,46 @@ spec:
             .unwrap(),
             "auth-svc:8080/check"
         );
+
+        // Wildcard hosts + unknown third-party annotations migrate with review findings,
+        // while unknown rgnix.io/* annotations still block.
+        let wild = dir.path().join("wild.yaml");
+        std::fs::write(
+            &wild,
+            r#"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wild
+  namespace: prod
+  annotations:
+    company.io/owner: checkout-team
+spec:
+  tls:
+    - hosts: ["*.app.example.com"]
+      secretName: wild-tls
+  rules:
+    - host: "*.app.example.com"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+"#,
+        )
+        .unwrap();
+        let wrep = convert(&wild, None, "rgnix", "edge", "default", true).unwrap();
+        assert_eq!(wrep["compatible"], true, "wildcard report: {wrep}");
+        assert!(wrep["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "review"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("company.io/owner")
+        }));
     }
 }

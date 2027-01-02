@@ -1237,15 +1237,36 @@ impl Backend {
                 .await
                 .is_ok_and(|r| r.is_ok());
         }
+        let is_h2 = self.profile.protocol == crate::upstream::Protocol::Http2;
+        let h2_authority_host = if !self.tls && is_h2 && !self.host_header.is_empty() {
+            let raw = self.host_header.trim();
+            let host_only = raw
+                .rsplit_once(':')
+                .filter(|(_, p)| p.parse::<u16>().is_ok())
+                .map_or(raw, |(h, _)| h);
+            crate::upstream::validate_server_name(host_only)
+                .ok()
+                .map(|()| host_only)
+        } else {
+            None
+        };
         let name = self
             .profile
             .server_name
             .as_deref()
             .unwrap_or(&self.hostname);
-        let Ok(url) = crate::upstream::endpoint_url(self.tls, name, address, &check.path) else {
-            return false;
+        let url = if let Some(h2_host) = h2_authority_host {
+            format!("http://{h2_host}:{}{}", address.port(), check.path)
+        } else {
+            let Ok(url) = crate::upstream::endpoint_url(self.tls, name, address, &check.path)
+            else {
+                return false;
+            };
+            url
         };
-        let Some(client) = self.probe_client(name, address) else {
+        let client_name = h2_authority_host.unwrap_or(name);
+        let Some(client) = self.probe_client(client_name, address, h2_authority_host.is_some())
+        else {
             return false;
         };
         let method = match check
@@ -1259,7 +1280,14 @@ impl Backend {
             _ => reqwest::Method::GET,
         };
         let mut req = client.request(method, url).timeout(check.timeout);
-        if self.profile.protocol != crate::upstream::Protocol::Http2 {
+        let send_host = !is_h2
+            || (self.tls
+                && !self.host_header.is_empty()
+                && !self.host_header.eq_ignore_ascii_case(name)
+                && !self
+                    .host_header
+                    .eq_ignore_ascii_case(&format!("{name}:{}", address.port())));
+        if send_host {
             req = req.header("Host", &self.host_header);
         }
         for (k, v) in &check.headers {
@@ -1270,13 +1298,17 @@ impl Backend {
             .is_ok_and(|r| r.status().as_u16() == check.status)
     }
 
-    fn probe_client(&self, name: &str, address: SocketAddr) -> Option<reqwest::Client> {
-        if !self.tls
-            && let Some(client) = self.http_probe_client.get()
-        {
+    fn probe_client(
+        &self,
+        name: &str,
+        address: SocketAddr,
+        pin_plain_host: bool,
+    ) -> Option<reqwest::Client> {
+        let pin_host = (self.tls || pin_plain_host) && name.parse::<std::net::IpAddr>().is_err();
+        if !pin_host && let Some(client) = self.http_probe_client.get() {
             return Some(client.clone());
         }
-        if self.tls {
+        if pin_host {
             let guard = self
                 .https_probe_clients
                 .lock()
@@ -1289,16 +1321,16 @@ impl Backend {
             return None;
         };
         let mut client = client.pool_max_idle_per_host(0);
-        if self.tls && name.parse::<std::net::IpAddr>().is_err() {
-            // HTTPS needs the configured DNS name for SNI and verification, while
-            // the resolver override keeps this probe pinned on the selected endpoint.
+        if pin_host {
+            // Pin DNS hostname to the selected endpoint so TLS SNI and HTTP/2 `:authority`
+            // both honor the configured host without bypassing endpoint selection.
             client = client.resolve(name, address);
         }
         if !self.tls && self.profile.protocol == crate::upstream::Protocol::Http2 {
             client = client.http2_prior_knowledge();
         }
         let client = client.build().ok()?;
-        if !self.tls {
+        if !pin_host {
             // HTTP URLs carry the target IP, so one client can probe every
             // endpoint without pinning future DNS generations to an old address.
             let _ = self.http_probe_client.set(client.clone());

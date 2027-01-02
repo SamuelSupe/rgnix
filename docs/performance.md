@@ -4,6 +4,10 @@ rgnix runs a single-engine Hyper + Tokio HTTP/1.1, HTTP/2, HTTP/3 data plane com
 
 ## Current benchmark evidence { #current-evidence }
 
+### v2.4.0 vs. NGINX 1.28.0, Envoy 1.33.14, Full WAF/Deception & Real-Kernel XDP
+
+On January 2, 2027, **v2.4.0** (`http3,jemalloc,io-uring`) was qualified on OrbStack Linux `7.2.12-orbstack` `aarch64` across the 10-profile 80-window matched NGINX suite (`142,706,237` formal requests, 0 errors, rgnix leading **7/10** profiles: `+90.5%` cache HIT `1k`, `+42.2%` stream `16k`/64c, `+41.5%` stream `16k`/256c, `+29.5%` static `16k`, `+1.7%` TLS 1.3 `1k`, `+1.5%` buffered `16k`, `+1.2%` direct `2B` with 3.6× lower P99), a 5-way comparison vs. **NGINX 1.28.0** and **Envoy 1.33.14** showing only **-0.6%** clean-traffic overhead for all 8 OWASP WAF rulesets (`enforce`) and **-1.6%** for full WAF + AI-Agent Active Deception on `stream-1k` (**2.34× faster than bare Envoy 1.33.14** at **55.5%** of Envoy's Peak PSS; sustained zero-LLM MCP synthesis at **149,345 req/s** and Labyrinth at **116,842 req/s**), **63/63** real-kernel XDP `veth`/`libxdp` checks (`15 ns/pkt` pass, `-54%` HTTP P99 under 100k pps UDP flood), **49/49** live NGINX parity checks, and all **51/51** ignored Rust release micro-benchmarks. See the [full v2.4.0 Validation & Benchmark Report](validation-rgnix-2.4.0-nginx-2027-01-02.md).
+
 ### v1.0.0 vs. NGINX 1.28.0 (10-profile matrix)
 
 On December 8, 2026, GA release **v1.0.0** (`c4283ee`, Rust 1.100.1, `http3,jemalloc`) was compared with NGINX 1.28.0 on the same Apple M5 Max / OrbStack Linux arm64 host across 10 workload profiles (80 formal windows, 141,593,415 requests, 0 wrk errors), deterministic single-worker Cachegrind instruction counts (`proxy-1k` passing the 1% A/A and CV gate at 29,237.7 vs. 23,856.5 Ir/req), and live parity/runtime suites (49/49 NGINX parity, 68/68 cache/buffering with HTTP/3, 84/84 dual-worker Hyper integration).

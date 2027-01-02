@@ -312,9 +312,11 @@ struct WatchContext {
 
 fn observe_named_secrets(
     ctx: &WatchContext,
-    namespaces: &[String],
+    static_namespaces: &[String],
+    dynamic_ns_cache: Option<Arc<Mutex<Cache>>>,
     names: &[String],
 ) -> Arc<Mutex<Cache>> {
+    use futures::StreamExt as _;
     let resource = resource_with_version("Secret", "v1");
     let cache = Arc::new(Mutex::new(Cache::default()));
     let output = cache.clone();
@@ -323,11 +325,25 @@ fn observe_named_secrets(
     let mut shutdown = ctx.shutdown.clone();
     let shared = ctx.shared.clone();
     let client = ctx.client.clone();
-    let namespaces: Vec<String> = namespaces.to_vec();
+    let static_namespaces: Vec<String> = static_namespaces.to_vec();
     let names: Vec<String> = names.to_vec();
     tokio::spawn(async move {
         let poll_secs =
             crate::runtime::env_parse_clamped("RGNIX_SECRET_POLL_INTERVAL_SECS", 10u64, 2, 300);
+        // If watching cluster-wide, wait briefly for the Namespace watch cache to populate
+        // so the initial poll covers all active namespaces instead of only the Gateway namespace.
+        if let Some(ns_cache) = &dynamic_ns_cache {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if ns_cache.lock().unwrap_or_else(|e| e.into_inner()).ready {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut status = shared.telemetry.controller.watch("Secret");
@@ -336,45 +352,81 @@ fn observe_named_secrets(
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = tick.tick() => {
+                    let mut target_ns: std::collections::BTreeSet<String> =
+                        static_namespaces.iter().cloned().collect();
+                    if let Some(ns_cache) = &dynamic_ns_cache {
+                        let guard = ns_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        for obj in guard.objects.values() {
+                            let n = obj.name_any();
+                            if !n.is_empty() {
+                                target_ns.insert(n);
+                            }
+                        }
+                    }
+                    let timeout = crate::ingress::k8s::k8s_api_timeout();
+                    let pairs: Vec<(String, String)> = target_ns
+                        .into_iter()
+                        .flat_map(|ns| names.iter().map(move |nm| (ns.clone(), nm.clone())))
+                        .collect();
+                    let results = futures::stream::iter(pairs)
+                        .map(|(ns, nm)| {
+                            let client = client.clone();
+                            let resource = resource.clone();
+                            async move {
+                                let api: Api<DynamicObject> =
+                                    Api::namespaced_with(client, &ns, &resource);
+                                let res = tokio::time::timeout(timeout, api.get_opt(&nm)).await;
+                                (ns, nm, res)
+                            }
+                        })
+                        .buffer_unordered(8)
+                        .collect::<Vec<_>>()
+                        .await;
                     let mut next_objects = BTreeMap::new();
                     let mut next_rv = BTreeMap::new();
                     let mut any_err = false;
-                    for ns in &namespaces {
-                        let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &resource);
-                        for nm in &names {
-                            match tokio::time::timeout(Duration::from_secs(5), api.get_opt(nm)).await {
-                                Ok(Ok(Some(obj))) => {
-                                    let rv = obj.metadata.resource_version.clone();
-                                    let k = (ns.clone(), nm.clone());
-                                    next_rv.insert(k.clone(), rv);
-                                    next_objects.insert(k, cached_object(obj, &resource));
-                                }
-                                Ok(Ok(None)) => {}
-                                Ok(Err(err)) => {
-                                    any_err = true;
-                                    shared.telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
-                                    log::warn!("Gateway named Secret GET {ns}/{nm}: {err}");
-                                }
-                                Err(_) => {
-                                    any_err = true;
-                                    shared.telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
-                                    log::warn!("Gateway named Secret GET {ns}/{nm} timed out");
-                                }
+                    let mut failed_keys = std::collections::BTreeSet::new();
+                    for (ns, nm, outcome) in results {
+                        match outcome {
+                            Ok(Ok(Some(obj))) => {
+                                let rv = obj.metadata.resource_version.clone();
+                                let k = (ns, nm);
+                                next_rv.insert(k.clone(), rv);
+                                next_objects.insert(k, cached_object(obj, &resource));
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(err)) => {
+                                any_err = true;
+                                failed_keys.insert((ns.clone(), nm.clone()));
+                                shared.telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                log::warn!("Gateway named Secret GET {ns}/{nm}: {err}");
+                            }
+                            Err(_) => {
+                                any_err = true;
+                                failed_keys.insert((ns.clone(), nm.clone()));
+                                shared.telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                log::warn!("Gateway named Secret GET {ns}/{nm} timed out");
                             }
                         }
                     }
                     status.healthy(!any_err);
                     status.synchronized(true);
                     let mut c = output.lock().unwrap_or_else(|e| e.into_inner());
-                    let first_ready = !c.ready;
-                    if !any_err || first_ready {
-                        c.objects = next_objects;
-                        c.ready = true;
-                        if first_ready || next_rv != prev_rv {
-                            prev_rv = next_rv;
-                            generation.fetch_add(1, Ordering::Release);
-                            let _ = changed.send(());
+                    // Isolate per-namespace errors/403s: retain only previously cached Secrets
+                    // for failed keys while publishing fresh updates for all healthy namespaces.
+                    for fk in &failed_keys {
+                        if let Some(prev_obj) = c.objects.get(fk) {
+                            next_rv.insert(fk.clone(), prev_obj.metadata.resource_version.clone());
+                            next_objects.insert(fk.clone(), prev_obj.clone());
                         }
+                    }
+                    let first_ready = !c.ready;
+                    c.objects = next_objects;
+                    c.ready = true;
+                    if first_ready || next_rv != prev_rv {
+                        prev_rv = next_rv;
+                        generation.fetch_add(1, Ordering::Release);
+                        let _ = changed.send(());
                     }
                 }
             }
@@ -643,9 +695,12 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         shared: shared.clone(),
     };
     let mut stores = vec![];
-    for kind in ["GatewayClass", "Namespace"] {
-        stores.push((kind, observe(&watch_ctx, kind, "v1", None, None)));
-    }
+    stores.push((
+        "GatewayClass",
+        observe(&watch_ctx, "GatewayClass", "v1", None, None),
+    ));
+    let ns_cache = observe(&watch_ctx, "Namespace", "v1", None, None);
+    stores.push(("Namespace", ns_cache.clone()));
     stores.push((
         "Gateway",
         observe(&watch_ctx, "Gateway", "v1", Some(&options.namespace), None),
@@ -664,9 +719,18 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         if !secret_ns.contains(&options.namespace) {
             secret_ns.push(options.namespace.clone());
         }
+        if !secret_ns.contains(&options.publish_namespace) {
+            secret_ns.push(options.publish_namespace.clone());
+        }
+        let dynamic_ns = options.namespaces.is_empty().then(|| ns_cache.clone());
         stores.push((
             "Secret",
-            observe_named_secrets(&watch_ctx, &secret_ns, &options.allowed_secret_names),
+            observe_named_secrets(
+                &watch_ctx,
+                &secret_ns,
+                dynamic_ns,
+                &options.allowed_secret_names,
+            ),
         ));
     }
     let mut absent_kinds: Vec<&'static str> = Vec::new();
@@ -842,12 +906,34 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut shutdown: ShutdownWa
         }
         let mut resources = Resources::new();
         let mut ready = true;
+        let mut ns_cache_ready = true;
         for (kind, store) in &stores {
             let cache = store.lock().unwrap_or_else(|e| e.into_inner());
-            ready &= cache.ready;
+            if *kind == "Namespace" {
+                ns_cache_ready = cache.ready;
+            } else {
+                ready &= cache.ready;
+            }
             for object in cache.objects.values() {
                 resources.push(kind, object.clone());
             }
+        }
+        // When explicit `watchNamespaces` are configured, a cluster-wide `Namespace` watch
+        // is only required to block readiness if a Gateway listener uses `namespaces.from: Selector`.
+        let needs_namespace_watch = options.namespaces.is_empty()
+            || resources.objects("Gateway").iter().any(|gw| {
+                gw.namespace().as_deref() == Some(options.namespace.as_str())
+                    && gw.name_any() == options.name
+                    && gw.data["spec"]["listeners"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|l| {
+                            l["allowedRoutes"]["namespaces"]["from"].as_str() == Some("Selector")
+                        })
+            });
+        if needs_namespace_watch {
+            ready &= ns_cache_ready;
         }
         if !ready {
             continue;

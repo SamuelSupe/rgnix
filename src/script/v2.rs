@@ -622,7 +622,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         "req_set_path",
         |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> Result<i32> {
             caller.data().request_phase()?;
-            let raw = read_guest_str(&mut caller, ptr, len, 8192)?;
+            let raw = read_guest_str(&mut caller, ptr, len, crate::proxy::max_uri_bytes())?;
             let value = validate_and_normalize_path(&raw)?;
             charge_fuel(&mut caller, value.len(), 0)?;
             caller
@@ -638,7 +638,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
         "req_set_query",
         |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> Result<i32> {
             caller.data().request_phase()?;
-            let value = read_guest_str(&mut caller, ptr, len, 8192)?;
+            let value = read_guest_str(&mut caller, ptr, len, crate::proxy::max_uri_bytes())?;
             validate_rewrite_uri(&value, false)?;
             charge_fuel(&mut caller, value.len(), 0)?;
             caller

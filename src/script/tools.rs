@@ -72,6 +72,8 @@ pub struct TestRequest {
     pub body_complete: bool,
     #[serde(default)]
     pub healthy_backends: Vec<String>,
+    #[serde(default)]
+    pub unhealthy_backends: Vec<String>,
 }
 
 fn default_get() -> String {
@@ -128,7 +130,7 @@ pub struct TestExpect {
     #[serde(default)]
     pub removed_response_headers: Vec<String>,
     #[serde(default)]
-    pub mirrors: Vec<String>,
+    pub mirrors: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +178,9 @@ pub(crate) fn test_request_to_data(
         for b in &req.healthy_backends {
             backend_health.insert(b.clone(), true);
         }
+    }
+    for b in &req.unhealthy_backends {
+        backend_health.insert(b.clone(), false);
     }
     RequestData {
         claims: req.claims.clone().into(),
@@ -370,10 +375,10 @@ pub(crate) fn run_tests_compiled(
                         failures.push(format!("expected request header {key} to be removed"));
                     }
                 }
-                if !case.expect.mirrors.is_empty() {
+                if let Some(expected) = &case.expect.mirrors {
                     let mut got = outcome.mirrors.clone();
                     got.sort();
-                    let mut expected = case.expect.mirrors.clone();
+                    let mut expected = expected.clone();
                     expected.sort();
                     if got != expected {
                         failures.push(format!("mirrors: expected {expected:?}, got {got:?}"));
@@ -453,8 +458,180 @@ pub(crate) fn run_tests_compiled(
     })
 }
 
+pub(crate) fn run_tests_declarative(
+    plugin_label: &str,
+    decl: &crate::model::DeclarativeExperiment,
+    suite: TestSuite,
+) -> Result<SuiteReport> {
+    ensure!(
+        !suite.cases.is_empty() && suite.cases.len() <= 1000,
+        "test suite must contain 1..=1000 cases"
+    );
+    let mut reports = Vec::with_capacity(suite.cases.len());
+    for (idx, case) in suite.cases.into_iter().enumerate() {
+        let req = test_request_to_data(&case.request, None);
+        let default_healthy_when_unspecified = case.request.healthy_backends.is_empty();
+        let mut roll_state = (idx as u32).wrapping_mul(2654435761);
+        let outcome = decl.evaluate(
+            &req,
+            |backend| {
+                req.backend_health
+                    .get(backend)
+                    .copied()
+                    .unwrap_or(default_healthy_when_unspecified)
+            },
+            || {
+                roll_state = roll_state.wrapping_add(1013904223);
+                roll_state % 10_000
+            },
+        );
+        let mut failures = Vec::new();
+        let actual_body_str = match &outcome.decision {
+            Decision::Reply { body, .. } => Some(String::from_utf8_lossy(body).into_owned()),
+            _ => None,
+        };
+        let (kind, actual_backend, actual_status, actual_reply_headers, actual_reason) =
+            match &outcome.decision {
+                Decision::Pass => ("pass", None, None, None, None),
+                Decision::Proxy(b) => ("proxy", Some(b.as_str()), None, None, None),
+                Decision::Reply {
+                    status,
+                    headers,
+                    reason,
+                    ..
+                } => (
+                    "reply",
+                    None,
+                    Some(*status),
+                    Some(headers.as_slice()),
+                    reason.as_deref(),
+                ),
+            };
+        let actual_body = actual_body_str.as_deref();
+        let decision_label = match &outcome.decision {
+            Decision::Pass => "pass".into(),
+            Decision::Proxy(b) => format!("proxy({b})"),
+            Decision::Reply { status, .. } => format!("reply({status})"),
+        };
+        if let Some(expected) = &case.expect.decision
+            && expected != kind
+        {
+            failures.push(format!("decision: expected {expected}, got {kind}"));
+        }
+        if let Some(expected) = &case.expect.backend
+            && actual_backend != Some(expected.as_str())
+        {
+            failures.push(format!(
+                "backend: expected {expected:?}, got {actual_backend:?}"
+            ));
+        }
+        if let Some(expected) = case.expect.status
+            && actual_status != Some(expected)
+        {
+            failures.push(format!(
+                "reply status: expected {expected}, got {actual_status:?}"
+            ));
+        }
+        if let Some(expected) = &case.expect.body
+            && actual_body != Some(expected.as_str())
+        {
+            failures.push(format!(
+                "reply body: expected {expected:?}, got {actual_body:?}"
+            ));
+        }
+        if let Some(needle) = &case.expect.body_contains
+            && !actual_body.is_some_and(|b| b.contains(needle.as_str()))
+        {
+            failures.push(format!(
+                "reply body missing substring {needle:?} (got {actual_body:?})"
+            ));
+        }
+        if let Some(expected_reason) = &case.expect.reason {
+            let got_reason = actual_reason.or_else(|| {
+                outcome
+                    .trace_attrs
+                    .iter()
+                    .find(|(k, _)| k == "rgnix.plugin.reason")
+                    .map(|(_, v)| v.as_str())
+            });
+            if got_reason != Some(expected_reason.as_str()) {
+                failures.push(format!(
+                    "reason: expected {expected_reason:?}, got {got_reason:?}"
+                ));
+            }
+        }
+        for (k, v) in &case.expect.reply_headers {
+            let key = k.to_ascii_lowercase();
+            let found = actual_reply_headers.and_then(|hdrs| {
+                hdrs.iter()
+                    .rev()
+                    .find(|(hk, _, _)| hk.eq_ignore_ascii_case(&key))
+                    .map(|(_, hv, _)| hv.as_str())
+            });
+            if found != Some(v.as_str()) {
+                failures.push(format!("reply header {key}: expected {v:?}, got {found:?}"));
+            }
+        }
+        if let Some(expected) = &case.expect.path
+            && outcome.edits.path.as_deref() != Some(expected.as_str())
+        {
+            failures.push(format!(
+                "rewritten path: expected {expected:?}, got {:?}",
+                outcome.edits.path
+            ));
+        }
+        if let Some(expected) = &case.expect.query
+            && outcome.edits.query.as_deref() != Some(expected.as_str())
+        {
+            failures.push(format!(
+                "rewritten query: expected {expected:?}, got {:?}",
+                outcome.edits.query
+            ));
+        }
+        for (k, v) in &case.expect.request_headers {
+            let key = k.to_ascii_lowercase();
+            let actual = outcome.edits.get_last(&key).and_then(|o| o);
+            if actual != Some(v.as_str()) {
+                failures.push(format!(
+                    "request header {key}: expected {v:?}, got {actual:?}"
+                ));
+            }
+        }
+        for k in &case.expect.removed_request_headers {
+            let key = k.to_ascii_lowercase();
+            if outcome.edits.get_last(&key) != Some(None) {
+                failures.push(format!("expected request header {key} to be removed"));
+            }
+        }
+        if let Some(expected) = &case.expect.mirrors {
+            let mut got = outcome.mirrors.clone();
+            got.sort();
+            let mut expected = expected.clone();
+            expected.sort();
+            if got != expected {
+                failures.push(format!("mirrors: expected {expected:?}, got {got:?}"));
+            }
+        }
+        reports.push(CaseReport {
+            name: case.name,
+            passed: failures.is_empty(),
+            decision: decision_label,
+            failures,
+        });
+    }
+    let passed = reports.iter().filter(|r| r.passed).count();
+    let total = reports.len();
+    Ok(SuiteReport {
+        plugin: plugin_label.to_owned(),
+        total,
+        passed,
+        failed: total - passed,
+        cases: reports,
+    })
+}
+
 pub fn check_wasm(path: &Path) -> Result<super::budget::ModuleInspection> {
-    let bytes = crate::controls::read_bounded(path, 2 * 1024 * 1024)?;
+    let bytes = crate::controls::read_bounded(path, super::artifact::max_artifact_bytes())?;
     ensure!(
         super::has_wasm_magic(&bytes),
         "{} is not a valid Wasm binary (missing \\0asm magic)",
@@ -799,12 +976,67 @@ const API_DOCS: &[ApiDoc] = api_docs![
     (
         "pkt.src_in",
         "pkt.src_in(cidr: string) -> bool",
-        "XDP only: check whether packet source IP belongs to CIDR."
+        "XDP/TC only: check whether packet source IP belongs to CIDR."
+    ),
+    (
+        "pkt.dst_in",
+        "pkt.dst_in(cidr: string) -> bool",
+        "XDP/TC only: check whether packet destination IP belongs to CIDR."
     ),
     (
         "pkt.src_in_set",
         "pkt.src_in_set(name: string) -> bool",
-        "XDP only: check dynamic LPM address set membership."
+        "XDP/TC only: check dynamic LPM address set membership for source IP."
+    ),
+    (
+        "pkt.dst_in_set",
+        "pkt.dst_in_set(name: string) -> bool",
+        "XDP/TC only: check dynamic LPM address set membership for destination IP."
+    ),
+    (
+        "pkt.ip_version",
+        "pkt.ip_version() -> int",
+        "XDP/TC only: IP version (4 or 6, or 0 for non-IP)."
+    ),
+    (
+        "pkt.protocol",
+        "pkt.protocol() -> int",
+        "XDP/TC only: L4 IP protocol number (e.g. 6=TCP, 17=UDP, 1=ICMP, 58=ICMPv6)."
+    ),
+    (
+        "pkt.src_port",
+        "pkt.src_port() -> int",
+        "XDP/TC only: L4 source port (0 when unavailable)."
+    ),
+    (
+        "pkt.dst_port",
+        "pkt.dst_port() -> int",
+        "XDP/TC only: L4 destination port (0 when unavailable)."
+    ),
+    (
+        "pkt.len",
+        "pkt.len() -> int",
+        "XDP/TC only: total Ethernet frame length in bytes."
+    ),
+    (
+        "pkt.is_tcp",
+        "pkt.is_tcp() -> bool",
+        "XDP/TC only: true when IP protocol is TCP (6)."
+    ),
+    (
+        "pkt.is_udp",
+        "pkt.is_udp() -> bool",
+        "XDP/TC only: true when IP protocol is UDP (17)."
+    ),
+    (
+        "pkt.has_ports",
+        "pkt.has_ports() -> bool",
+        "XDP/TC only: true when L4 TCP/UDP ports were parsed."
+    ),
+    (
+        "pkt.fragmented",
+        "pkt.fragmented() -> bool",
+        "XDP/TC only: true when the packet is an IPv4 or IPv6 fragment."
     ),
     (
         "pkt.tcp_syn",
@@ -839,12 +1071,12 @@ const API_DOCS: &[ApiDoc] = api_docs![
     (
         "pkt.icmp_type",
         "pkt.icmp_type() -> int",
-        "XDP/TC only: return ICMPv4/ICMPv6 type or -1 if not ICMP."
+        "XDP/TC only: return ICMPv4/ICMPv6 type or 65535 if not ICMP."
     ),
     (
         "pkt.icmp_code",
         "pkt.icmp_code() -> int",
-        "XDP/TC only: return ICMPv4/ICMPv6 code or -1 if not ICMP."
+        "XDP/TC only: return ICMPv4/ICMPv6 code or 65535 if not ICMP."
     ),
     (
         "pkt.skb_mark",
@@ -855,6 +1087,16 @@ const API_DOCS: &[ApiDoc] = api_docs![
         "xdp.allow",
         "xdp.allow(id: string, key: string, rate: int, burst: int) -> bool",
         "XDP/TC only: consume 1 packet token from named GCRA bucket."
+    ),
+    (
+        "xdp.allow_bytes",
+        "xdp.allow_bytes(id: string, key: string, rate: int, burst: int) -> bool",
+        "XDP/TC only: consume packet byte-length tokens from named GCRA bucket."
+    ),
+    (
+        "xdp.allow_rate",
+        "xdp.allow_rate(pps: int) -> bool",
+        "XDP/TC only: legacy fixed-window per-second packet rate limiter."
     ),
     (
         "xdp.pass",
@@ -875,21 +1117,6 @@ const API_DOCS: &[ApiDoc] = api_docs![
         "tc.drop",
         "tc.drop(rule: string)",
         "TC only: drop packet with named metric rule."
-    ),
-    (
-        "tc.set_mark",
-        "tc.set_mark(mark: int)",
-        "TC only: set sk_buff->mark."
-    ),
-    (
-        "tc.set_dscp",
-        "tc.set_dscp(dscp: int)",
-        "TC only: rewrite DSCP bits in IPv4/IPv6 header."
-    ),
-    (
-        "tc.pace_bps",
-        "tc.pace_bps(bps: int)",
-        "TC egress only: pace packet via EDT skb->tstamp."
     ),
     (
         "config.get",
@@ -1152,14 +1379,35 @@ pub fn run_lsp() -> Result<()> {
 }
 
 pub fn diagnose_source(source: &str) -> Vec<Value> {
-    let check = if source.contains("function on_xdp") {
-        super::syntax::parse_entry(source, "on_xdp").map(|_| ())
-    } else if source.contains("function on_tc_ingress") {
-        super::syntax::parse_entry(source, "on_tc_ingress").map(|_| ())
-    } else if source.contains("function on_tc_egress") {
-        super::syntax::parse_entry(source, "on_tc_egress").map(|_| ())
-    } else {
-        codegen::compile(source).map(|_| ())
+    let check = match super::syntax::parse_functions(source) {
+        Err(err) => Err(err),
+        Ok(funcs) => {
+            let has = |name: &str| funcs.iter().any(|f| f.name == name);
+            if has("on_xdp") && !has("on_request") {
+                crate::xdp::compiler::translate_hook(
+                    source,
+                    None,
+                    crate::xdp::config::HookKind::Xdp,
+                )
+                .map(|_| ())
+            } else if has("on_tc_ingress") && !has("on_request") {
+                crate::xdp::compiler::translate_hook(
+                    source,
+                    None,
+                    crate::xdp::config::HookKind::TcIngress,
+                )
+                .map(|_| ())
+            } else if has("on_tc_egress") && !has("on_request") {
+                crate::xdp::compiler::translate_hook(
+                    source,
+                    None,
+                    crate::xdp::config::HookKind::TcEgress,
+                )
+                .map(|_| ())
+            } else {
+                codegen::compile(source).map(|_| ())
+            }
+        }
     };
     match check {
         Ok(()) => vec![],

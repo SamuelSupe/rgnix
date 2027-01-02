@@ -187,6 +187,12 @@ pub(crate) fn http3_blocking_threads(threads: usize) -> usize {
     (16 / threads.max(1)).clamp(1, 2)
 }
 
+#[cfg_attr(not(feature = "http3"), allow(dead_code))]
+pub(crate) fn effective_http3_blocking_threads(threads: usize) -> usize {
+    super::env_parse_opt_clamped("RGNIX_WORKER_BLOCKING_THREADS", 1, 64)
+        .unwrap_or_else(|| http3_blocking_threads(threads))
+}
+
 fn worker_blocking_threads_with_override(
     name: &str,
     threads: usize,

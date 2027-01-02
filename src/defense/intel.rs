@@ -29,6 +29,9 @@ use std::{
 pub struct RouteTerrain {
     pub read_paths: Vec<String>,
     pub write_paths: Vec<String>,
+    /// Optional request-body field names derived from OpenAPI schemas for `shadowWrites.persistFields`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_persist_fields: Vec<String>,
 }
 
 fn push_unique(list: &mut Vec<String>, item: &str) {
@@ -133,20 +136,114 @@ fn normalize_openapi_path(raw: &str) -> String {
     if out.is_empty() { "/".into() } else { out }
 }
 
-/// Extracts real route paths and write endpoints from OpenAPI 3.x / Swagger 2.0 YAML or JSON.
+fn extract_openapi_base_path(doc: &Value) -> String {
+    if let Some(bp) = doc.get("basePath").and_then(Value::as_str) {
+        let norm = normalize_openapi_path(bp);
+        if norm != "/" {
+            return norm.trim_end_matches('/').to_owned();
+        }
+    }
+    if let Some(servers) = doc.get("servers").and_then(Value::as_array) {
+        for srv in servers {
+            let Some(raw_url) = srv.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let trimmed = raw_url.trim();
+            let path_part = if let Ok(parsed) = url::Url::parse(trimmed) {
+                parsed.path().to_owned()
+            } else if trimmed.starts_with('/') {
+                trimmed.split(['?', '#']).next().unwrap_or("").to_owned()
+            } else {
+                continue;
+            };
+            let norm = normalize_openapi_path(&path_part);
+            if norm != "/" {
+                return norm.trim_end_matches('/').to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn collect_schema_props(doc: &Value, schema: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth >= 3 || out.len() >= 12 {
+        return;
+    }
+    let resolved = if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        let ptr = ref_str.strip_prefix('#').unwrap_or("");
+        doc.pointer(ptr).unwrap_or(schema)
+    } else {
+        schema
+    };
+    if let Some(props) = resolved.get("properties").and_then(Value::as_object) {
+        for k in props.keys() {
+            if out.len() >= 12 {
+                break;
+            }
+            if !k.is_empty()
+                && k.len() <= 64
+                && !k.chars().any(char::is_control)
+                && !out.iter().any(|x| x == k)
+            {
+                out.push(k.clone());
+            }
+        }
+    }
+    for sub in resolved
+        .get("allOf")
+        .or_else(|| resolved.get("oneOf"))
+        .or_else(|| resolved.get("anyOf"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        collect_schema_props(doc, sub, out, depth + 1);
+    }
+}
+
+/// Extracts real route paths, write endpoints, and schema-derived persist fields from OpenAPI 3.x / Swagger 2.0 YAML or JSON.
 pub fn extract_terrain_from_openapi(raw: &str) -> Result<RouteTerrain> {
     let doc: Value = serde_yaml_ng::from_str(raw)?;
     let mut terrain = RouteTerrain::default();
+    let base_path = extract_openapi_base_path(&doc);
     if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
         for (path, item) in paths {
-            let clean = normalize_openapi_path(path);
+            let rel = normalize_openapi_path(path);
+            let clean = if base_path.is_empty() {
+                rel
+            } else if rel == "/" {
+                base_path.clone()
+            } else {
+                format!("{base_path}{rel}")
+            };
             if let Some(ops) = item.as_object() {
                 let mut saw_read = false;
                 let mut saw_write = false;
-                for method in ops.keys() {
+                for (method, op_val) in ops {
                     match method.to_ascii_lowercase().as_str() {
                         "get" | "head" | "options" => saw_read = true,
-                        "post" | "put" | "patch" | "delete" => saw_write = true,
+                        "post" | "put" | "patch" | "delete" => {
+                            saw_write = true;
+                            if let Some(schema) = op_val
+                                .pointer("/requestBody/content/application~1json/schema")
+                                .or_else(|| {
+                                    op_val.get("parameters").and_then(Value::as_array).and_then(
+                                        |arr| {
+                                            arr.iter()
+                                                .find(|p| p["in"].as_str() == Some("body"))
+                                                .and_then(|p| p.get("schema"))
+                                        },
+                                    )
+                                })
+                            {
+                                collect_schema_props(
+                                    &doc,
+                                    schema,
+                                    &mut terrain.suggested_persist_fields,
+                                    0,
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -340,22 +437,60 @@ pub fn scaffold_policy(
         ..Default::default()
     };
     if !terrain.write_paths.is_empty() {
+        let persist_fields = if !terrain.suggested_persist_fields.is_empty() {
+            terrain
+                .suggested_persist_fields
+                .iter()
+                .take(16)
+                .cloned()
+                .collect()
+        } else {
+            vec!["id".into(), "name".into(), "email".into(), "status".into()]
+        };
         policy.deception.shadow_writes.push(ShadowWriteRule {
             name: "shadow-api-writes".into(),
-            match_paths: terrain.write_paths.iter().take(16).cloned().collect(),
-            persist_fields: vec!["id".into(), "name".into(), "email".into(), "status".into()],
+            match_paths: terrain.write_paths.iter().take(32).cloned().collect(),
+            persist_fields,
             ..Default::default()
         });
     }
     policy.deception.decoys.push(DecoySpec {
         name: "near-miss-handshake".into(),
         kind: DecoyKind::NearMissGate,
-        match_paths: vec![near_miss_path],
+        match_paths: vec![near_miss_path.clone()],
         taint_points: 15,
         status: 422,
-        canary_cookie: Some(neutral_cookie),
+        canary_cookie: Some(neutral_cookie.clone()),
         ..Default::default()
     });
+    occupied.push(near_miss_path);
+    // If both `ai-mcp` and `graphql-introspect` packs collided with real app routes, synthesize
+    // a collision-free fallback synthetic MCP decoy so the `act` phase stays covered.
+    let has_act_pack = enabled_packs
+        .iter()
+        .any(|p| p == "ai-mcp" || p == "graphql-introspect");
+    if !has_act_pack
+        && let Some(mcp_fb) = pick_collision_free_paths(
+            &["/_internal/v2/mcp", "/_ops/v2/rpc", "/_sys/v2/mcp"],
+            &occupied,
+            "/_edge/v2",
+            &["mcp-rpc"],
+            1,
+        )
+        .into_iter()
+        .next()
+    {
+        occupied.push(mcp_fb.clone());
+        policy.deception.decoys.push(DecoySpec {
+            name: "fallback-synthetic-mcp".into(),
+            kind: DecoyKind::SyntheticMcp,
+            match_paths: vec![mcp_fb],
+            taint_points: 15,
+            status: 200,
+            canary_cookie: Some(neutral_cookie),
+            ..Default::default()
+        });
+    }
     if let Some(first_lab) = lab_paths.first() {
         policy
             .deception
@@ -430,6 +565,7 @@ const STEALTH_TELL_WORDS: &[&str] = &[
     "canary",
     "decoy",
     "honeypot",
+    "tarpit",
     "trap",
     "fake-secret",
     "rgnix",
@@ -536,6 +672,20 @@ pub fn audit_coverage(
             &format!("decoy {:?} body", d.name),
             &d.body,
         );
+        for p in &d.match_paths {
+            scan_stealth_text(
+                &mut stealth_warnings,
+                &format!("decoy {:?} matchPath", d.name),
+                p,
+            );
+        }
+        for (idx, step) in d.near_miss_steps.iter().enumerate() {
+            scan_stealth_text(
+                &mut stealth_warnings,
+                &format!("decoy {:?} nearMissSteps[{idx}]", d.name),
+                step,
+            );
+        }
         if let Some(ck) = &d.canary_cookie {
             scan_stealth_text(
                 &mut stealth_warnings,
@@ -557,10 +707,26 @@ pub fn audit_coverage(
         }
     }
     if policy.deception.labyrinth.enabled {
-        if let Some(ck) = &policy.deception.labyrinth.canary_cookie {
+        let lb = &policy.deception.labyrinth;
+        for p in lb.effective_paths() {
+            scan_stealth_text(&mut stealth_warnings, "labyrinth path", &p);
+        }
+        scan_stealth_text(&mut stealth_warnings, "labyrinth idPrefix", &lb.id_prefix);
+        scan_stealth_text(
+            &mut stealth_warnings,
+            "labyrinth shardPrefix",
+            &lb.shard_prefix,
+        );
+        for s in &lb.statuses {
+            scan_stealth_text(&mut stealth_warnings, "labyrinth status", s);
+        }
+        for s in &lb.scopes {
+            scan_stealth_text(&mut stealth_warnings, "labyrinth scope", s);
+        }
+        if let Some(ck) = &lb.canary_cookie {
             scan_stealth_text(&mut stealth_warnings, "labyrinth canaryCookie", ck);
         }
-        if let Some(tmpl) = &policy.deception.labyrinth.item_template {
+        if let Some(tmpl) = &lb.item_template {
             scan_stealth_text(&mut stealth_warnings, "labyrinth itemTemplate", tmpl);
         }
     }
@@ -614,8 +780,46 @@ pub fn audit_coverage(
             );
         }
     }
-    if let Some(pfx) = &policy.deception.persona.watermark_prefix {
+    let p = &policy.deception.persona;
+    if let Some(pfx) = &p.watermark_prefix {
         scan_stealth_text(&mut stealth_warnings, "persona watermarkPrefix", pfx);
+    }
+    if let Some(cpfx) = &p.canary_prefix {
+        scan_stealth_text(&mut stealth_warnings, "persona canaryPrefix", cpfx);
+    }
+    if let Some(dom) = &p.domain {
+        scan_stealth_text(&mut stealth_warnings, "persona domain", dom);
+    }
+    if let Some(fb) = &p.fallback_domain {
+        scan_stealth_text(&mut stealth_warnings, "persona fallbackDomain", fb);
+    }
+    if let Some(srv) = &p.mcp_server_name {
+        scan_stealth_text(&mut stealth_warnings, "persona mcpServerName", srv);
+    }
+    for t in &p.mcp_tools {
+        scan_stealth_text(
+            &mut stealth_warnings,
+            &format!("persona mcpTool {:?}", t.name),
+            &t.name,
+        );
+        scan_stealth_text(
+            &mut stealth_warnings,
+            &format!("persona mcpTool {:?} description", t.name),
+            &t.description,
+        );
+    }
+    if let Some(gt) = &p.graphql_type_name {
+        scan_stealth_text(&mut stealth_warnings, "persona graphqlTypeName", gt);
+    }
+    if let Some(gq) = &p.graphql_query_field {
+        scan_stealth_text(&mut stealth_warnings, "persona graphqlQueryField", gq);
+    }
+    for (k, v) in &p.custom_vars {
+        scan_stealth_text(
+            &mut stealth_warnings,
+            &format!("persona customVars[{k:?}]"),
+            v,
+        );
     }
     if !policy.deception.timing.is_enabled() && !decoys.is_empty() {
         stealth_warnings.push(
@@ -643,6 +847,14 @@ pub fn audit_coverage(
                 if path_collides_with_terrain(&p, &all_real) {
                     route_collisions.push(format!("labyrinth path {p:?} collides with real route"));
                 }
+            }
+        }
+        for bc in &policy.deception.response_breadcrumbs {
+            if path_collides_with_terrain(&bc.target_path, &all_real) {
+                route_collisions.push(format!(
+                    "responseBreadcrumb {:?} targetPath {:?} collides with real route",
+                    bc.name, bc.target_path
+                ));
             }
         }
     }
@@ -740,7 +952,18 @@ fn build_probe_request(policy: &DefensePolicy, attacker_ip: &str) -> Option<(Str
     let decoys = policy.deception.effective_decoys();
     let mut headers = identity_headers_for_key_mode(policy, true);
 
-    if let Some(d) = decoys.first() {
+    // Prefer a decoy that actually taints (`action != Decoy && taint_points > 0`) so cutoff
+    // verification tests real taint acquisition instead of failing on a passive decoy-only trap.
+    let chosen_decoy = decoys
+        .iter()
+        .find(|d| d.action != super::deception::DecoyAction::Decoy && d.taint_points > 0)
+        .or_else(|| {
+            (!policy.deception.labyrinth.enabled)
+                .then(|| decoys.first())
+                .flatten()
+        });
+
+    if let Some(d) = chosen_decoy {
         let (method, body) = match d.kind {
             DecoyKind::SyntheticMcp => (
                 "POST",
@@ -822,6 +1045,59 @@ fn build_probe_request(policy: &DefensePolicy, attacker_ip: &str) -> Option<(Str
     None
 }
 
+fn pick_non_bypass_test_ips(compiled: &super::CompiledDefense) -> (&'static str, &'static str) {
+    const CANDIDATES: &[&str] = &[
+        "203.0.113.90",
+        "198.51.100.91",
+        "192.0.2.92",
+        "203.0.113.201",
+        "198.51.100.202",
+        "192.0.2.203",
+    ];
+    let mut picked = Vec::with_capacity(2);
+    for &raw in CANDIDATES {
+        if let Ok(ip) = raw.parse::<std::net::IpAddr>()
+            && !compiled.is_bypass_ip(ip)
+            && !compiled.is_scanner_allowlisted_ip(ip)
+        {
+            picked.push(raw);
+            if picked.len() == 2 {
+                break;
+            }
+        }
+    }
+    let a = picked.first().copied().unwrap_or("203.0.113.90");
+    let b = picked.get(1).copied().unwrap_or("198.51.100.91");
+    (a, b)
+}
+
+fn pick_non_decoy_path(policy: &DefensePolicy, candidates: &[&str]) -> String {
+    let decoys = policy.deception.effective_decoys();
+    let lab_paths = if policy.deception.labyrinth.enabled {
+        policy.deception.labyrinth.effective_paths()
+    } else {
+        Vec::new()
+    };
+    let is_trap = |p: &str| {
+        decoys
+            .iter()
+            .any(|d| d.match_paths.iter().any(|mp| decoy_path_matches(mp, p)))
+            || lab_paths.iter().any(|lp| decoy_path_matches(lp, p))
+    };
+    for &c in candidates {
+        if !is_trap(c) {
+            return c.to_owned();
+        }
+    }
+    for idx in 1..=32u32 {
+        let cand = format!("/__rgnix_cutoff_probe_{idx}");
+        if !is_trap(&cand) {
+            return cand;
+        }
+    }
+    "/__rgnix_cutoff_probe".into()
+}
+
 /// Runs a deterministic `observe` vs `enforce` origin-cutoff check proving:
 /// 1. In `observe` mode, traffic passes untouched (no disruption during rollout).
 /// 2. In `enforce` mode, probing a decoy traps the attacker and cuts off subsequent writes
@@ -832,8 +1108,11 @@ fn build_probe_request(policy: &DefensePolicy, attacker_ip: &str) -> Option<(Str
 pub fn verify_cutoff(policy: &DefensePolicy) -> Result<CutoffCheckReport> {
     let mut diags = Vec::new();
     let now = Instant::now();
-    let attacker_ip = "203.0.113.90";
-    let rotated_ip = "198.51.100.91";
+
+    let mut obs = policy.clone();
+    obs.mode = DefenseMode::Observe;
+    let c_obs = obs.compile(None, None)?;
+    let (attacker_ip, rotated_ip) = pick_non_bypass_test_ips(&c_obs);
 
     let Some((probe_label, probe_req)) = build_probe_request(policy, attacker_ip) else {
         return Ok(CutoffCheckReport {
@@ -856,12 +1135,14 @@ pub fn verify_cutoff(policy: &DefensePolicy) -> Result<CutoffCheckReport> {
             let m = sw.methods.first().cloned().unwrap_or_else(|| "POST".into());
             Some((m, p))
         })
-        .unwrap_or_else(|| ("POST".into(), "/api/v1/items".into()));
+        .unwrap_or_else(|| {
+            (
+                "POST".into(),
+                pick_non_decoy_path(policy, &["/api/v1/items", "/api/v1/orders", "/items"]),
+            )
+        });
 
     // 1. Observe mode check.
-    let mut obs = policy.clone();
-    obs.mode = DefenseMode::Observe;
-    let c_obs = obs.compile(None, None)?;
     let tt_obs = TaintTable::new(64);
     let v_obs = evaluate_with_runtime(
         &c_obs,
@@ -925,6 +1206,8 @@ pub fn verify_cutoff(policy: &DefensePolicy) -> Result<CutoffCheckReport> {
     }
 
     // 3. Cross-IP watermark replay check (when watermarked decoys are active).
+    let replay_path =
+        pick_non_decoy_path(policy, &["/api/v1/account", "/api/v1/profile", "/status"]);
     let watermark_cross_ip_caught = if c_enf.has_watermarked_decoys {
         let pfx = policy.deception.persona.effective_watermark_prefix();
         let minted = super::persona::mint_watermarked_credential_with_prefix(
@@ -934,7 +1217,7 @@ pub fn verify_cutoff(policy: &DefensePolicy) -> Result<CutoffCheckReport> {
         );
         let replay_req = RequestData {
             method: "GET".into(),
-            path: "/api/v1/account".into(),
+            path: replay_path,
             host: "app.example.com".into(),
             remote_addr: rotated_ip.into(),
             headers: RequestHeaders::from(BTreeMap::from([(
@@ -955,10 +1238,12 @@ pub fn verify_cutoff(policy: &DefensePolicy) -> Result<CutoffCheckReport> {
     };
 
     // 4. Shared-NAT benign collateral check honoring the policy's configured composite `keyMode`.
+    let benign_path =
+        pick_non_decoy_path(policy, &["/api/v1/catalog", "/api/v1/public", "/health"]);
     let shared_nat_benign_unaffected = if c_enf.has_composite_taint_key {
         let benign_nat = RequestData {
             method: "GET".into(),
-            path: "/api/v1/catalog".into(),
+            path: benign_path,
             host: "app.example.com".into(),
             remote_addr: attacker_ip.into(),
             headers: RequestHeaders::from(identity_headers_for_key_mode(policy, false)),
@@ -1070,11 +1355,15 @@ pub fn build_intel_indicators(
     min_level: TaintLevel,
     min_score: u32,
 ) -> Vec<IntelIndicator> {
-    let mut tags_by_ip: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut tags_by_exact: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut parsed_events: Vec<(std::net::IpAddr, &[String])> = Vec::with_capacity(events.len());
     for ev in events {
-        let set = tags_by_ip.entry(ev.client_ip.as_str()).or_default();
+        let set = tags_by_exact.entry(ev.client_ip.as_str()).or_default();
         for t in &ev.tags {
             set.insert(t.clone());
+        }
+        if let Ok(ip) = ev.client_ip.parse::<std::net::IpAddr>() {
+            parsed_events.push((crate::identity::canonical_ip(ip), ev.tags.as_slice()));
         }
     }
 
@@ -1084,10 +1373,29 @@ pub fn build_intel_indicators(
             continue;
         }
         let is_cidr = e.ip.contains('/');
-        let tags: Vec<String> = tags_by_ip
+        let mut tag_set: BTreeSet<String> = tags_by_exact
             .get(e.ip.as_str())
-            .map(|s| s.iter().cloned().collect())
+            .cloned()
             .unwrap_or_default();
+        let entry_net: Option<ipnet::IpNet> = if is_cidr {
+            e.ip.parse::<ipnet::IpNet>()
+                .map(crate::identity::canonical_net)
+                .ok()
+        } else {
+            e.ip.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|a| ipnet::IpNet::from(crate::identity::canonical_ip(a)))
+        };
+        if let Some(net) = entry_net {
+            for &(ev_ip, ev_tags) in &parsed_events {
+                if net.contains(&ev_ip) {
+                    for t in ev_tags {
+                        tag_set.insert(t.clone());
+                    }
+                }
+            }
+        }
+        let tags: Vec<String> = tag_set.into_iter().collect();
         let confidence = if e.level == TaintLevel::Banned
             || tags
                 .iter()

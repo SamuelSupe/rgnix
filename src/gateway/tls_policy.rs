@@ -25,6 +25,16 @@ struct Spec {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SubjectAltNameSpec {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    uri: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Validation {
     hostname: String,
     #[serde(default)]
@@ -36,32 +46,91 @@ struct Validation {
     )]
     well_known_ca_certificates: Option<String>,
     #[serde(default)]
-    subject_alt_names: Vec<serde_json::Value>,
+    subject_alt_names: Vec<SubjectAltNameSpec>,
+}
+fn parse_subject_alt_names(
+    specs: &[SubjectAltNameSpec],
+) -> Result<Vec<crate::upstream::SubjectAltName>> {
+    ensure!(
+        specs.len() <= 32,
+        "BackendTLSPolicy supports at most 32 subjectAltNames"
+    );
+    let mut out = Vec::with_capacity(specs.len());
+    for entry in specs {
+        match entry.kind.as_str() {
+            "Hostname" => {
+                ensure!(
+                    entry.uri.is_none(),
+                    "BackendTLSPolicy subjectAltNames Hostname entry cannot set uri"
+                );
+                let host = entry
+                    .hostname
+                    .as_deref()
+                    .context("BackendTLSPolicy subjectAltNames Hostname entry requires hostname")?;
+                ensure!(
+                    !host.starts_with('*') && super::routes::valid_hostname(host),
+                    "invalid BackendTLSPolicy subjectAltNames hostname {host:?}"
+                );
+                out.push(crate::upstream::SubjectAltName::Hostname {
+                    hostname: host.to_owned(),
+                });
+            }
+            "URI" => {
+                ensure!(
+                    entry.hostname.is_none(),
+                    "BackendTLSPolicy subjectAltNames URI entry cannot set hostname"
+                );
+                let uri = entry
+                    .uri
+                    .as_deref()
+                    .context("BackendTLSPolicy subjectAltNames URI entry requires uri")?;
+                ensure!(
+                    !uri.is_empty() && uri.len() <= 2048 && !uri.chars().any(char::is_control),
+                    "invalid BackendTLSPolicy subjectAltNames uri {uri:?}"
+                );
+                let parsed = url::Url::parse(uri).with_context(|| {
+                    format!("invalid BackendTLSPolicy subjectAltNames uri {uri:?}")
+                })?;
+                ensure!(
+                    !parsed.scheme().is_empty(),
+                    "BackendTLSPolicy subjectAltNames uri requires a scheme"
+                );
+                out.push(crate::upstream::SubjectAltName::Uri {
+                    uri: uri.to_owned(),
+                });
+            }
+            other => {
+                anyhow::bail!(
+                    "unsupported BackendTLSPolicy subjectAltNames type {other:?} (expected Hostname or URI)"
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Transport> {
     ensure!(
-        spec.target_refs.len() == 1 && spec.options.is_empty(),
-        "one targetRef and no implementation-specific TLS options are supported"
+        !spec.target_refs.is_empty() && spec.target_refs.len() <= 16 && spec.options.is_empty(),
+        "1..=16 targetRefs and no implementation-specific TLS options are supported"
     );
-    let target = &spec.target_refs[0];
-    ensure!(
-        target.group.as_deref().unwrap_or("").is_empty()
-            && target.kind.as_deref() == Some("Service")
-            && target.namespace.is_none()
-            && target.port.is_none(),
-        "targetRef must be a local Service, optionally with sectionName"
-    );
+    for target in &spec.target_refs {
+        ensure!(
+            target.group.as_deref().unwrap_or("").is_empty()
+                && target.kind.as_deref() == Some("Service")
+                && target.namespace.is_none()
+                && target.port.is_none(),
+            "targetRef must be a local Service, optionally with sectionName"
+        );
+    }
     ensure!(
         !spec.validation.hostname.starts_with('*')
             && super::routes::valid_hostname(&spec.validation.hostname),
         "invalid backend TLS hostname"
     );
-    ensure!(
-        spec.validation.subject_alt_names.len() <= 32,
-        "BackendTLSPolicy supports at most 32 subjectAltNames"
-    );
+    let subject_alt_names = parse_subject_alt_names(&spec.validation.subject_alt_names)?;
     let mut transport = Transport::default();
     transport.server_name = Some(spec.validation.hostname.clone());
+    transport.subject_alt_names = subject_alt_names;
     if spec.validation.ca_certificate_refs.is_empty() {
         ensure!(
             spec.validation.well_known_ca_certificates.as_deref() == Some("System"),
@@ -131,6 +200,154 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
     }
     Ok(transport)
 }
+fn service_referenced_by_routes(
+    resources: &Resources,
+    options: &Options,
+    svc_ns: &str,
+    svc_name: &str,
+) -> (bool, bool) {
+    let mut any_route = false;
+    let mut our_route = false;
+    for kind in ["HTTPRoute", "GRPCRoute"] {
+        for route in objects(resources, kind) {
+            let route_ns = route.namespace().unwrap_or_default();
+            let refs_service = route.data["spec"]["rules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|rule| {
+                    let direct = rule["backendRefs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|b| {
+                            text(b, "group", "").is_empty()
+                                && text(b, "kind", "Service") == "Service"
+                                && b["namespace"].as_str().unwrap_or(&route_ns) == svc_ns
+                                && text(b, "name", "") == svc_name
+                        });
+                    let mirror = rule["filters"].as_array().into_iter().flatten().any(|f| {
+                        let b = &f["requestMirror"]["backendRef"];
+                        b.is_object()
+                            && text(b, "group", "").is_empty()
+                            && text(b, "kind", "Service") == "Service"
+                            && b["namespace"].as_str().unwrap_or(&route_ns) == svc_ns
+                            && text(b, "name", "") == svc_name
+                    });
+                    direct || mirror
+                });
+            if !refs_service {
+                continue;
+            }
+            any_route = true;
+            let parents = super::references::parse_parent_refs(route);
+            if parents.is_empty()
+                || parents
+                    .iter()
+                    .any(|p| super::build::parent_targets(p, &route_ns, options))
+            {
+                our_route = true;
+            }
+        }
+    }
+    // Also count in-scope RoutePolicy/SecurityPolicy service references (mirrors/honeypot/forensic).
+    if !our_route {
+        for kind in [
+            super::route_policy::POLICY_KIND,
+            super::security_policy::SECURITY_POLICY_KIND,
+        ] {
+            for pol in objects(resources, kind) {
+                if !super::references::policy_in_scope(resources, options, pol) {
+                    continue;
+                }
+                let pns = pol.namespace().unwrap_or_default();
+                let matches_svc_str = |raw: &str| {
+                    let host_part = raw.split('/').next().unwrap_or(raw);
+                    let svc_only = host_part.split(':').next().unwrap_or(host_part);
+                    if let Some((ns, nm)) = svc_only.split_once('.') {
+                        nm == svc_name && ns == svc_ns
+                    } else if let Some((ns, nm)) = raw.split_once('/') {
+                        let nm = nm.split(':').next().unwrap_or(nm);
+                        ns == svc_ns && nm == svc_name
+                    } else {
+                        pns == svc_ns && svc_only == svc_name
+                    }
+                };
+                let rp_traffic = &pol.data["spec"]["traffic"];
+                let rp_refs = rp_traffic["backends"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["service"].as_str())
+                    .chain(rp_traffic["mirror"]["service"].as_str())
+                    .chain(
+                        rp_traffic["mirrors"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|m| m["service"].as_str()),
+                    )
+                    .chain(pol.data["spec"]["security"]["externalAuth"]["service"].as_str())
+                    .any(matches_svc_str);
+                let hp_ref = &pol.data["spec"]["deception"]["honeypotBackendRef"];
+                let fm_ref = &pol.data["spec"]["forensic"]["mirrorBackendRef"];
+                let sec_refs = [hp_ref, fm_ref].iter().any(|b| {
+                    b.is_object()
+                        && b["namespace"].as_str().unwrap_or(&pns) == svc_ns
+                        && text(b, "name", "") == svc_name
+                });
+                if rp_refs || sec_refs {
+                    any_route = true;
+                    our_route = true;
+                    break;
+                }
+            }
+        }
+    }
+    (any_route, our_route)
+}
+
+/// Returns `true` if `BackendTLSPolicy` is within watch scope and NOT exclusively targeting
+/// Services referenced by other Gateways. Shared between `Policies::build` and admission `preflight`.
+pub(crate) fn is_policy_in_scope(
+    resources: &Resources,
+    options: &Options,
+    object: &kube::core::DynamicObject,
+) -> bool {
+    let namespace = object.namespace().unwrap_or_default();
+    if !options.watches_namespace(&namespace) {
+        return false;
+    }
+    let target_refs = object.data["spec"]["targetRefs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !target_refs.is_empty() {
+        let mut any_referenced_somewhere = false;
+        let mut referenced_by_us = false;
+        for target in target_refs {
+            if text(target, "group", "").is_empty()
+                && text(target, "kind", "") == "Service"
+                && target
+                    .get("namespace")
+                    .is_none_or(serde_json::Value::is_null)
+            {
+                let name = text(target, "name", "");
+                if !name.is_empty() {
+                    let (any_r, our_r) =
+                        service_referenced_by_routes(resources, options, &namespace, name);
+                    any_referenced_somewhere |= any_r;
+                    referenced_by_us |= our_r;
+                }
+            }
+        }
+        if any_referenced_somewhere && !referenced_by_us {
+            return false;
+        }
+    }
+    true
+}
+
 impl Policies {
     pub(crate) fn build(
         resources: &Resources,
@@ -143,6 +360,9 @@ impl Policies {
         let mut targets = BTreeMap::new();
         for object in policies {
             let namespace = object.namespace().unwrap_or_default();
+            if !is_policy_in_scope(resources, options, object) {
+                continue;
+            }
             let spec = <Spec as Deserialize>::deserialize(&object.data["spec"]);
             let result = spec
                 .as_ref()
@@ -315,6 +535,7 @@ mod tests {
         backend.profile.tls_policy = TlsPolicy {
             pqc: PqcMode::Required,
             groups: Some(vec![KxGroup::X25519MLKEM768]),
+            ..Default::default()
         };
         assert!(policies.apply("app", "api", None, &mut backend).unwrap());
         assert!(backend.tls);
@@ -324,5 +545,187 @@ mod tests {
             backend.profile.tls_policy.groups,
             Some(vec![KxGroup::X25519MLKEM768])
         );
+    }
+
+    #[test]
+    fn backend_tls_policy_subject_alt_names_validation_matching_and_scope() {
+        use crate::upstream::SubjectAltName;
+        use openssl::{
+            asn1::Asn1Time,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{X509Builder, X509NameBuilder, extension::SubjectAlternativeName},
+        };
+
+        let mut resources = Resources::new();
+        resources.insert(
+            "Service".into(),
+            vec![
+                dyn_spec(
+                    "v1",
+                    "Service",
+                    "app",
+                    "api",
+                    json!({"ports": [{"name": "https", "port": 443}]}),
+                ),
+                dyn_spec(
+                    "v1",
+                    "Service",
+                    "app",
+                    "bad-san",
+                    json!({"ports": [{"name": "https", "port": 443}]}),
+                ),
+                dyn_spec(
+                    "v1",
+                    "Service",
+                    "other",
+                    "unwatched",
+                    json!({"ports": [{"name": "https", "port": 443}]}),
+                ),
+            ],
+        );
+        resources.insert(
+            "BackendTLSPolicy".into(),
+            vec![
+                dyn_spec(
+                    "gateway.networking.k8s.io/v1",
+                    "BackendTLSPolicy",
+                    "app",
+                    "api-san",
+                    json!({
+                        "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+                        "validation": {
+                            "hostname": "api.internal.example.com",
+                            "wellKnownCACertificates": "System",
+                            "subjectAltNames": [
+                                {"type": "Hostname", "hostname": "api.svc.internal"},
+                                {"type": "URI", "uri": "spiffe://cluster.local/ns/app/sa/api"}
+                            ]
+                        }
+                    }),
+                ),
+                dyn_spec(
+                    "gateway.networking.k8s.io/v1",
+                    "BackendTLSPolicy",
+                    "app",
+                    "bad-san-policy",
+                    json!({
+                        "targetRefs": [{"group": "", "kind": "Service", "name": "bad-san"}],
+                        "validation": {
+                            "hostname": "bad.internal.example.com",
+                            "wellKnownCACertificates": "System",
+                            "subjectAltNames": [
+                                {"type": "IPAddress", "hostname": "10.0.0.1"}
+                            ]
+                        }
+                    }),
+                ),
+                dyn_spec(
+                    "gateway.networking.k8s.io/v1",
+                    "BackendTLSPolicy",
+                    "other",
+                    "other-gw-policy",
+                    json!({
+                        "targetRefs": [{"group": "", "kind": "Service", "name": "unwatched"}],
+                        "validation": {
+                            "hostname": "unwatched.example.com",
+                            "wellKnownCACertificates": "System"
+                        }
+                    }),
+                ),
+            ],
+        );
+        let mut options = Options::for_test();
+        options.namespaces = vec!["app".into()];
+        let mut updates = vec![];
+        let policies = Policies::build(&resources, &options, &mut updates);
+
+        // Out-of-scope namespace policy must NOT receive status updates from this Gateway.
+        assert!(
+            !updates
+                .iter()
+                .any(|u| u.object.name_any() == "other-gw-policy"),
+            "out-of-scope namespace BackendTLSPolicy must be ignored"
+        );
+        // Unsupported SAN type must be rejected fail-closed.
+        let bad_up = updates
+            .iter()
+            .find(|u| u.object.name_any() == "bad-san-policy")
+            .expect("bad-san-policy status update");
+        assert_eq!(
+            bad_up.status["ancestors"][0]["conditions"][0]["status"],
+            "False"
+        );
+
+        let mut backend =
+            crate::backend::Backend::new(vec![], false, "api.app.svc".into(), "api.app.svc".into());
+        assert!(policies.apply("app", "api", None, &mut backend).unwrap());
+        assert_eq!(
+            backend.profile.subject_alt_names,
+            vec![
+                SubjectAltName::Hostname {
+                    hostname: "api.svc.internal".into()
+                },
+                SubjectAltName::Uri {
+                    uri: "spiffe://cluster.local/ns/app/sa/api".into()
+                },
+            ]
+        );
+        let mut bad_backend =
+            crate::backend::Backend::new(vec![], false, "bad.app.svc".into(), "bad.app.svc".into());
+        assert!(
+            policies
+                .apply("app", "bad-san", None, &mut bad_backend)
+                .is_err()
+        );
+
+        // Real X.509 SAN matching: wildcard single-label DNS & exact URI matching.
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "api.svc.internal").unwrap();
+        let name = name.build();
+        let mut b = X509Builder::new().unwrap();
+        b.set_version(2).unwrap();
+        b.set_subject_name(&name).unwrap();
+        b.set_issuer_name(&name).unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let san_ext = SubjectAlternativeName::new()
+            .dns("*.svc.internal")
+            .uri("spiffe://cluster.local/ns/app/sa/api")
+            .build(&b.x509v3_context(None, None))
+            .unwrap();
+        b.append_extension(san_ext).unwrap();
+        b.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = b.build();
+
+        assert!(SubjectAltName::matches_any_x509(
+            &[SubjectAltName::Hostname {
+                hostname: "api.svc.internal".into()
+            }],
+            &cert
+        ));
+        assert!(!SubjectAltName::matches_any_x509(
+            &[SubjectAltName::Hostname {
+                hostname: "deep.sub.svc.internal".into()
+            }],
+            &cert
+        ));
+        assert!(SubjectAltName::matches_any_x509(
+            &[SubjectAltName::Uri {
+                uri: "spiffe://cluster.local/ns/app/sa/api".into()
+            }],
+            &cert
+        ));
+        assert!(!SubjectAltName::matches_any_x509(
+            &[SubjectAltName::Uri {
+                uri: "spiffe://cluster.local/ns/other/sa/api".into()
+            }],
+            &cert
+        ));
     }
 }

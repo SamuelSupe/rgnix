@@ -213,7 +213,7 @@ static __noinline int parse_ip(struct xdp_md *ctx, struct packet *p, u64 off, u3
     if (IS_VLAN(type)) return -1
 #define ALWAYS_OK(n) 1
 #define UDP_OK(n) (udp_len >= (n))
-static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 encap_mode, u16 vxlan_port) {
+static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 encap_mode, u16 tunnel_port) {
     u8 *data = (void *)(unsigned long)ctx->data;
     u8 *end = (void *)(unsigned long)ctx->data_end;
     p->length = (u32)(end - data);
@@ -257,7 +257,7 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
             u32 udp_len = be16(cursor + 4);
             if (udp_len < 8 || udp_len > p->l4_avail) return 0;
             u16 dst_port = be16(cursor + 2);
-            if (dst_port == vxlan_port) {
+            if (dst_port == tunnel_port) {
                 p->src_port = be16(cursor);
                 p->dst_port = dst_port;
                 p->ports = 1;
@@ -287,6 +287,55 @@ static __noinline int parse_frame(struct xdp_md *ctx, struct packet *p, u32 enca
                     p->l3_off = (u32)(l4_off + inner_off);
                     p->l4_off = p->l3_off;
                     return 2;
+                }
+            }
+        } else if (encap_mode == 4 && p->protocol == 17) {
+            // RFC 8926 Geneve: UDP (8B) + Geneve fixed header (8B) + variable options (0..252B).
+            if (p->l4_avail < 8 || cursor + 8 > end) return 0;
+            u32 udp_len = be16(cursor + 4);
+            if (udp_len < 8 || udp_len > p->l4_avail) return 0;
+            u16 dst_port = be16(cursor + 2);
+            if (dst_port == tunnel_port) {
+                p->src_port = be16(cursor);
+                p->dst_port = dst_port;
+                p->ports = 1;
+                if (udp_len < 16 || cursor + 16 > end) return 0;
+                outer_end = l4_off + (u64)udp_len;
+                // RFC 8926 version field (top 2 bits of byte 0) must be 0.
+                if ((cursor[8] & 0xc0) != 0) return -1;
+                u64 opt_bytes = (u64)(cursor[8] & 0x3fU) * 4ULL;
+                u16 gproto = be16(cursor + 10);
+                u64 g_off = 16ULL + opt_bytes;
+                if (udp_len < g_off || cursor + g_off > end) return 0;
+                if (gproto == 0x6558) {
+                    // Transparent Ethernet Bridging (TEB): inner 14-byte Ethernet header + optional VLANs.
+                    if (udp_len < g_off + 14 || cursor + g_off + 14 > end) return 0;
+                    u16 itype = be16(cursor + g_off + 12);
+                    u64 inner_off = g_off + 14;
+                    STRIP_2_VLANS(cursor, end, inner_off, itype, UDP_OK);
+                    if (itype == 0x0800 || itype == 0x86dd) {
+                        inner_type = itype;
+                        next_off = l4_off + inner_off;
+                    } else {
+                        p->encapsulated = 1;
+                        p->version = 0;
+                        p->protocol = 0;
+                        p->fragmented = 0;
+                        p->ports = 0;
+                        p->src_port = 0;
+                        p->dst_port = 0;
+                        p->l4_avail = 0;
+                        __builtin_memset(p->src, 0, 16);
+                        __builtin_memset(p->dst, 0, 16);
+                        p->l3_off = (u32)(l4_off + inner_off);
+                        p->l4_off = p->l3_off;
+                        return 2;
+                    }
+                } else if (gproto == 0x0800 || gproto == 0x86dd) {
+                    inner_type = gproto;
+                    next_off = l4_off + g_off;
+                } else {
+                    return -1;
                 }
             }
         }

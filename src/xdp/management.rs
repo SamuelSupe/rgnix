@@ -63,10 +63,10 @@ pub async fn serve_with_extensions(
                         else {
                             return;
                         };
-                        let _ = respond(&mut tls_stream, state, auth_verifier.as_deref()).await;
+                        let _ = respond(&mut tls_stream, state, auth_verifier).await;
                     } else {
                         let mut stream = stream;
-                        let _ = respond(&mut stream, state, auth_verifier.as_deref()).await;
+                        let _ = respond(&mut stream, state, auth_verifier).await;
                     }
                 })
                 .await;
@@ -191,7 +191,7 @@ fn parse_headers(raw_head: &[u8]) -> http::HeaderMap {
 async fn respond<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     state: Arc<Mutex<State>>,
-    auth_verifier: Option<&dyn crate::diagnostics::auth::AuthVerifier>,
+    auth_verifier: Option<Arc<dyn crate::diagnostics::auth::AuthVerifier>>,
 ) -> Result<()> {
     let (request, header_end) = match read_http_head(stream, 8192).await? {
         HeadRead::Eof => return Ok(()),
@@ -233,7 +233,14 @@ async fn respond<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         && let Some(verifier) = auth_verifier
     {
         let headers = parse_headers(&request[..header_end]);
-        match verifier.verify(&headers) {
+        let decision = if verifier.may_block() {
+            tokio::task::spawn_blocking(move || verifier.verify(&headers))
+                .await
+                .unwrap_or(crate::diagnostics::auth::AuthDecision::Abstain)
+        } else {
+            verifier.verify(&headers)
+        };
+        match decision {
             crate::diagnostics::auth::AuthDecision::Authenticated(_) => {}
             crate::diagnostics::auth::AuthDecision::Deny { .. }
             | crate::diagnostics::auth::AuthDecision::Abstain => {
@@ -274,7 +281,7 @@ async fn respond<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     200,
                     "application/json",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "abi": config::ABI, "interface": state.interface, "mode": format!("{:?}", state.mode).to_lowercase(), "persistent": state.persistent,
+                        "abi": config::ABI, "interface": state.interface, "interfaces": state.interfaces, "mode": format!("{:?}", state.mode).to_lowercase(), "persistent": state.persistent,
                         "desired_revision": state.desired, "applied_revision": state.loaded.candidate.input_digest,
                         "policy_revision": state.loaded.candidate.digest, "object_sha256": state.loaded.candidate.object_digest,
                         "revision": state.loaded.candidate.config.revision, "observe": state.loaded.candidate.config.observe,
@@ -298,7 +305,7 @@ async fn respond<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 fn metrics(state: &State) -> Result<String> {
     use std::fmt::Write;
-    let mut stats = state.loaded.all_stats()?;
+    let mut stats = state.all_stats()?;
     for (value, previous) in stats.iter_mut().zip(state.previous) {
         *value = value.saturating_add(previous);
     }

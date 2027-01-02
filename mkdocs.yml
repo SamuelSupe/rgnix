@@ -36,7 +36,7 @@ theme:
     - search.highlight
     - search.suggest
 extra:
-  release: v2.3.8
+  release: v2.4.0
   scope: /rgnix/
 extra_css:
   - assets/manual.css
@@ -105,11 +105,13 @@ nav:
       - Log rotation: log-rotation.md
   - Performance & validation:
       - Production readiness: production-readiness.md
+      - v2.4.0 vs. NGINX & Envoy: validation-rgnix-2.4.0-nginx-2027-01-02.md
       - v2.3.1 vs. NGINX: validation-rgnix-2.3.1-nginx-2026-12-28.md
       - v1.0.0 vs. NGINX: validation-rgnix-1.0-nginx-2026-12-08.md
       - Performance & reproduction: performance.md
       - PGO builds: pgo.md
   - Releases:
+      - v2.4.0: releases/v2.4.0.md
       - v2.3.8: releases/v2.3.8.md
       - v2.3.7: releases/v2.3.7.md
       - v2.3.6: releases/v2.3.6.md

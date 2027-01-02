@@ -615,6 +615,125 @@ def main() -> None:
     assert "--controller-name=acme.io/ingress-controller" in no_rbac_args
     assert "--field-manager=acme-ingress" in no_rbac_args
 
+    # 11. Batch 1+2 Helm falsy-zero fixes (otlpTraces.sampleRatio=0, minReadySeconds=0)
+    #     and XDP --pin-dir / --lock-dir / otlpServiceName wiring.
+    zero_docs = render(
+        "zero",
+        "edge",
+        "mode=gateway",
+        "minReadySeconds=0",
+        "otlpTraces.enabled=true",
+        "otlpTraces.endpoint=http://otel:4318",
+        "otlpTraces.sampleRatio=0",
+    )
+    zero_deploy = find_one(zero_docs, "Deployment", "zero")
+    assert zero_deploy["spec"]["minReadySeconds"] == 0, (
+        f"explicit minReadySeconds=0 must not be dropped: {zero_deploy['spec']}"
+    )
+    zero_env = {
+        e["name"]: e.get("value")
+        for e in zero_deploy["spec"]["template"]["spec"]["containers"][0].get("env", [])
+    }
+    assert zero_env.get("RGNIX_TRACE_SAMPLE_RATIO") == "0", (
+        f"explicit otlpTraces.sampleRatio=0 must render as '0', got {zero_env}"
+    )
+
+    xdp_paths_docs = render(
+        "edge",
+        "rgnix-system",
+        "xdp.enabled=true",
+        "xdp.image.tag=2.3.8",
+        "xdp.policyConfigMap=xdp-policy",
+        "xdp.hostPaths.bpf=/custom/bpf",
+        "xdp.hostPaths.locks=/custom/locks",
+        "xdp.otlpServiceName=custom-xdp-svc",
+    )
+    xdp_ds2 = find_one(xdp_paths_docs, "DaemonSet", "edge-xdp", "rgnix-system")
+    xdp_c2 = xdp_ds2["spec"]["template"]["spec"]["containers"][0]
+    xdp_args2 = xdp_c2["args"]
+    pin_idx = xdp_args2.index("--pin-dir")
+    assert xdp_args2[pin_idx + 1] == "/custom/bpf/rgnix-edge", f"unexpected --pin-dir in {xdp_args2}"
+    lock_idx = xdp_args2.index("--lock-dir")
+    assert xdp_args2[lock_idx + 1] == "/custom/locks", f"unexpected --lock-dir in {xdp_args2}"
+    xdp_env2 = {e["name"]: e.get("value") for e in xdp_c2.get("env", [])}
+    assert xdp_env2.get("OTEL_SERVICE_NAME") == "custom-xdp-svc", (
+        f"expected custom xdp.otlpServiceName, got {xdp_env2}"
+    )
+
+    # 12. Holistic audit Helm fixes:
+    #     - RgnixFleetNotConverged requires rgnix_fleet_reporting_active == 1
+    #     - Operator forwards --data-plane-ebpf-ban-socket + dataPlanePodMonitor + Service parity + extraVolumes
+    #     - XDP banGid defaults from podSecurityContext.runAsGroup, supports otlpCaConfigMap & serviceMonitor
+    #     - Named-secret Role/RoleBinding rendered in release namespace even when outside watchNamespaces
+    audit_docs = render(
+        "audit",
+        "rgnix-system",
+        "mode=operator",
+        "watchNamespaces={team-a,team-b}",
+        "rbac.operatorCrossNamespaceWatch=true",
+        "rbac.allowedSecretNames={tls-edge}",
+        "metrics.enabled=true",
+        "metrics.dataPlanePodMonitor.enabled=true",
+        "metrics.defensePrometheusRule.enabled=true",
+        "podSecurityContext.runAsGroup=20202",
+        "xdp.enabled=true",
+        "xdp.image.tag=2.3.8",
+        "xdp.policyConfigMap=xdp-policy",
+        "xdp.banSocket.enabled=true",
+        "xdp.otlpCaConfigMap.name=xdp-otlp-ca",
+        "xdp.serviceMonitor.enabled=true",
+        "extraVolumes[0].name=corp-ca",
+        "extraVolumes[0].configMap.name=corp-ca",
+        "extraVolumeMounts[0].name=corp-ca",
+        "extraVolumeMounts[0].mountPath=/etc/corp-ca",
+    )
+    prom_rule = find_one(audit_docs, "PrometheusRule", "audit-defense")
+    fleet_rules = [
+        r for g in prom_rule["spec"]["groups"] for r in g["rules"]
+        if r.get("alert") == "RgnixFleetNotConverged"
+    ]
+    assert fleet_rules and "rgnix_fleet_reporting_active == 1" in fleet_rules[0]["expr"], fleet_rules
+    op_deploy = find_one(audit_docs, "Deployment", "audit")
+    op_args = op_deploy["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert any(a.startswith("--data-plane-ebpf-ban-socket=") for a in op_args), op_args
+    assert any(v["name"] == "corp-ca" for v in op_deploy["spec"]["template"]["spec"]["volumes"])
+    find_one(audit_docs, "PodMonitor", "audit-dataplane")
+    find_one(audit_docs, "PodMonitor", "audit-xdp")
+    dp_sec_rb = find_one(audit_docs, "RoleBinding", "audit-dataplane-secrets", "team-a")
+    rb_sub_ns = {s["namespace"] for s in dp_sec_rb["subjects"]}
+    assert {"team-a", "team-b"}.issubset(rb_sub_ns), dp_sec_rb
+    xdp_ds3 = find_one(audit_docs, "DaemonSet", "audit-xdp", "rgnix-system")
+    xdp_c3 = xdp_ds3["spec"]["template"]["spec"]["containers"][0]
+    gid_idx = xdp_c3["args"].index("--ban-socket-gid")
+    assert xdp_c3["args"][gid_idx + 1] == "20202", xdp_c3["args"]
+    assert any(e["name"] == "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE" for e in xdp_c3["env"])
+
+    # Named-secret Role/RoleBinding in release namespace even when outside watchNamespaces (gateway mode)
+    gwsec_docs = render(
+        "gwsec",
+        "rgnix-system",
+        "mode=gateway",
+        "watchNamespaces={team-a}",
+        "rbac.allowedSecretNames={tls-edge}",
+    )
+    find_one(gwsec_docs, "Role", "rgnix-system-gwsec-secrets", "rgnix-system")
+    find_one(gwsec_docs, "RoleBinding", "rgnix-system-gwsec-secrets", "rgnix-system")
+    find_one(gwsec_docs, "Role", "rgnix-system-gwsec-secrets", "team-a")
+
+    # Standalone Service parity fields (internalTrafficPolicy, sessionAffinity, loadBalancerSourceRanges)
+    svc_docs = render(
+        "svcp",
+        "edge",
+        "mode=gateway",
+        "service.internalTrafficPolicy=Local",
+        "service.sessionAffinity=ClientIP",
+        "service.loadBalancerSourceRanges={198.51.100.0/24}",
+    )
+    svc_spec = find_one(svc_docs, "Service", "svcp")["spec"]
+    assert svc_spec["internalTrafficPolicy"] == "Local"
+    assert svc_spec["sessionAffinity"] == "ClientIP"
+    assert svc_spec["loadBalancerSourceRanges"] == ["198.51.100.0/24"]
+
     print("PASS: Helm mode/TLS/admission/RBAC/experiment/OpenShift/operator/XDP matrix tests passed")
 
 

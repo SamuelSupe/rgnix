@@ -191,9 +191,13 @@ async fn command_with_client(client: Client, shared: &Shared, command: Command) 
         }
     };
     let patch = serde_json::json!({"metadata":{"resourceVersion":current.resource_version(),"annotations":{key:value}}});
+    let params = kube::api::PatchParams {
+        field_manager: Some(effective_rollout_field_manager(None)),
+        ..Default::default()
+    };
     tokio::time::timeout(
         api_timeout,
-        api.patch(name, &Default::default(), &kube::api::Patch::Merge(&patch)),
+        api.patch(name, &params, &kube::api::Patch::Merge(&patch)),
     )
     .await??;
     Ok(())
@@ -215,7 +219,21 @@ fn api_with_version(
     Ok(Api::namespaced_with(client, namespace, &resource))
 }
 
-pub(crate) async fn reconcile_object(
+fn effective_rollout_field_manager(configured: Option<&str>) -> String {
+    if let Some(fm) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return fm.to_owned();
+    }
+    if let Ok(env_fm) = std::env::var("RGNIX_FIELD_MANAGER") {
+        let trimmed = env_fm.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "rgnix-rollout".to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_object_with_field_manager(
     client: &Client,
     shared: &Shared,
     kind: &str,
@@ -223,6 +241,7 @@ pub(crate) async fn reconcile_object(
     current: &kube::core::DynamicObject,
     route_policies: &[Arc<kube::core::DynamicObject>],
     leader: bool,
+    field_manager: Option<&str>,
 ) -> Result<()> {
     let namespace = current.namespace().unwrap_or_default();
     let name = current.name_any();
@@ -255,6 +274,7 @@ pub(crate) async fn reconcile_object(
         current,
         &policy,
         leader,
+        field_manager,
         states.iter().map(Arc::as_ref),
     )
     .await
@@ -269,6 +289,7 @@ async fn reconcile_with_states<'a>(
     current: &kube::core::DynamicObject,
     policy: &crate::rollout::Policy,
     leader: bool,
+    field_manager: Option<&str>,
     mut states: impl Iterator<Item = &'a crate::rollout::State>,
 ) -> Result<()> {
     if shared.publication_failed() {
@@ -342,7 +363,7 @@ async fn reconcile_with_states<'a>(
     };
     let patch = serde_json::json!({"metadata":{"resourceVersion":current.resource_version(),"annotations":{key:value}}});
     let pp = kube::api::PatchParams {
-        field_manager: Some("rgnix-rollout".into()),
+        field_manager: Some(effective_rollout_field_manager(field_manager)),
         ..Default::default()
     };
     tokio::time::timeout(
@@ -425,11 +446,13 @@ async fn reconcile(
     if published.is_empty() {
         return;
     }
-    let mut leader = matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true));
+    let api_timeout = super::k8s::k8s_api_timeout();
+    let renew_interval = super::k8s::lease_renew_interval();
+    let mut leader = matches!(reporter.leader(api_timeout).await, Ok(true));
     let mut renewed = std::time::Instant::now();
     for ingress in ingresses {
-        if leader && renewed.elapsed() >= Duration::from_secs(10) {
-            if !matches!(reporter.leader(Duration::from_secs(3)).await, Ok(true)) {
+        if leader && renewed.elapsed() >= renew_interval {
+            if !matches!(reporter.leader(api_timeout).await, Ok(true)) {
                 leader = false;
             }
             renewed = std::time::Instant::now();
@@ -465,6 +488,7 @@ async fn reconcile(
                 &current,
                 &policy,
                 leader,
+                reporter.field_manager(),
                 std::iter::once(state.as_ref()),
             )
             .await
@@ -664,7 +688,7 @@ mod tests {
         let client = kube::Client::try_from(config).unwrap();
 
         // 1. Automatic reconciliation writes initial stage 0 rollout-state onto HTTPRoute.
-        reconcile_object(
+        reconcile_object_with_field_manager(
             &client,
             &shared,
             "HTTPRoute",
@@ -672,6 +696,7 @@ mod tests {
             &http_route,
             std::slice::from_ref(&route_policy),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -859,7 +884,7 @@ mod tests {
             kube::Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap()))
                 .unwrap();
         let grpc_obj: kube::core::DynamicObject = serde_json::from_value(grpc_obj_json).unwrap();
-        reconcile_object(
+        reconcile_object_with_field_manager(
             &client,
             &shared,
             "GRPCRoute",
@@ -867,6 +892,7 @@ mod tests {
             &grpc_obj,
             &[],
             true,
+            None,
         )
         .await
         .unwrap();

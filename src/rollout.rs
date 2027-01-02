@@ -32,7 +32,12 @@ pub struct Mirror {
 pub struct Rollback {
     pub fallback: String,
     pub min_requests: usize,
+    #[serde(default)]
     pub error_percent: u32,
+    /// Optional sub-percent error-rate threshold in basis points (`1..=10000`, where `50` = `0.5%`, `10` = `0.1%`).
+    /// When set, takes precedence over `error_percent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_basis_points: Option<u32>,
     pub window_seconds: u64,
     pub max_p95_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +45,12 @@ pub struct Rollback {
 }
 
 impl Rollback {
+    #[inline]
+    pub fn effective_error_basis_points(&self) -> u32 {
+        self.error_basis_points
+            .unwrap_or_else(|| self.error_percent.saturating_mul(100))
+    }
+
     #[inline]
     pub fn effective_latency_percentile(&self) -> u8 {
         self.latency_percentile.unwrap_or(95)
@@ -148,10 +159,14 @@ impl Policy {
             }
         }
         if let Some(r) = &self.rollback {
+            let err_threshold_ok = match r.error_basis_points {
+                Some(bps) => (1..=10_000).contains(&bps) && r.error_percent <= 100,
+                None => (1..=100).contains(&r.error_percent),
+            };
             ensure!(
                 unique.contains(&r.fallback)
                     && (1..=100_000).contains(&r.min_requests)
-                    && (1..=100).contains(&r.error_percent)
+                    && err_threshold_ok
                     && (1..=86_400).contains(&r.window_seconds)
                     && r.max_p95_ms.is_none_or(|v| (1..=3_600_000).contains(&v))
                     && r.latency_percentile.is_none_or(|p| (50..=99).contains(&p)),
@@ -403,6 +418,7 @@ pub struct State {
     expires_at_unix: Option<i64>,
     default_table: StageTable,
     step_tables: Vec<StageTable>,
+    min_window_cap: usize,
     rolled_back_flag: AtomicBool,
     current_stage: AtomicUsize,
     window_epoch: AtomicU64,
@@ -426,8 +442,13 @@ fn rollout_max_samples() -> usize {
 }
 
 impl Window {
-    fn prune(&mut self, now: Instant, rule: &Rollback) {
-        let max_samples = rollout_max_samples();
+    fn prune(&mut self, now: Instant, rule: &Rollback, min_window_cap: usize) {
+        // Ensure the in-memory sample cap is at least the largest configured `min_requests`
+        // (across rollback rule and rollout steps) so thresholds above `RGNIX_ROLLOUT_MAX_SAMPLES`
+        // are never silently unreachable.
+        let max_samples = rollout_max_samples()
+            .max(rule.min_requests)
+            .max(min_window_cap);
         while self
             .samples
             .front()
@@ -535,6 +556,13 @@ impl Rollouts {
                         StageTable::new(entries, policy.cohort_hash)
                     })
                     .collect();
+                let min_window_cap = policy
+                    .steps
+                    .iter()
+                    .map(|s| s.min_requests)
+                    .max()
+                    .unwrap_or(0)
+                    .max(policy.rollback.as_ref().map_or(0, |r| r.min_requests));
                 Arc::new(State {
                     kind: kind.into(),
                     owner: owner.into(),
@@ -546,6 +574,7 @@ impl Rollouts {
                     expires_at_unix,
                     default_table,
                     step_tables,
+                    min_window_cap,
                     rolled_back_flag: AtomicBool::new(false),
                     current_stage: AtomicUsize::new(0),
                     window_epoch: AtomicU64::new(0),
@@ -723,13 +752,13 @@ impl State {
         window.totals.count += 1;
         window.totals.errors += u64::from(failed);
         window.totals.slow += u64::from(slow);
-        window.prune(now, rule);
+        window.prune(now, rule, self.min_window_cap);
         let samples = window.totals;
         if samples.count < rule.min_requests as u64 {
             return false;
         }
-        let error_limit = u128::from(samples.errors) * 100
-            >= u128::from(samples.count) * u128::from(rule.error_percent);
+        let error_limit = u128::from(samples.errors) * 10_000
+            >= u128::from(samples.count) * u128::from(rule.effective_error_basis_points());
         let latency_limit = rule.exceeds_latency_slo(samples);
         if error_limit || latency_limit {
             window.rolled_back = true;
@@ -746,7 +775,7 @@ impl State {
     fn current_window(&self) -> std::sync::MutexGuard<'_, Window> {
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rule) = &self.policy.rollback {
-            window.prune(Instant::now(), rule);
+            window.prune(Instant::now(), rule, self.min_window_cap);
         }
         window
     }

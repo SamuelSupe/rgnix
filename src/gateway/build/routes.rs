@@ -252,6 +252,11 @@ pub(super) fn process_routes(
             if tenants.is_some() {
                 let hs = eff_hosts(ctx, &parents, &ns, kind, s);
                 if !hs.is_empty() {
+                    // In Shared profile without explicit `tenant_policy.domains`, Gateway API
+                    // `allowedRoutes` governs cross-namespace L7 sharing (e.g. disjoint methods/paths),
+                    // while `commit_gateway` still populates `domain_owners` so non-multiplexable
+                    // L4 TLSRoutes cannot hijack L7-owned hostnames. Strict isolation uses explicit
+                    // `domains` grants (mandatory under `profile: strict`).
                     let emp = BTreeMap::new();
                     let names = crate::tenancy::domains::check_gateway(&ns, &hs, grants, &emp)?;
                     return Ok(Some(names));
@@ -570,7 +575,7 @@ pub(super) fn process_routes(
                 ensure!(
                     t.metric_gates
                         .iter()
-                        .all(|n| ctx.controls.metrics.gates.contains_key(n)),
+                        .all(|n| ctx.shared.has_metric_gate(ctx.controls, n)),
                     "unconfigured metric gate"
                 );
                 ensure!(
@@ -581,19 +586,34 @@ pub(super) fn process_routes(
                     !t.has_mirrors() || quota.is_none_or(|q| q.allow_mirroring),
                     "administrator policy forbids mirroring"
                 );
-                for rule in &spec.rules {
-                    let has_al = |al: &str| {
-                        rule.backend_refs.iter().any(|b| {
-                            b.namespace.as_deref().unwrap_or(&ns) == ns
-                                && b.group.as_deref().unwrap_or("").is_empty()
-                                && b.kind.as_deref().unwrap_or("Service") == "Service"
-                                && al == format!("{}:{}", b.name, b.port.unwrap_or(0))
-                        })
-                    };
-                    ensure!(
-                        t.services().all(has_al),
-                        "traffic policy targets must be Service backendRefs"
-                    );
+                let rule_has_target = |rule: &spec::Rule, al: &str| {
+                    rule.backend_refs.iter().any(|b| {
+                        let bns = b.namespace.as_deref().unwrap_or(&ns);
+                        let is_svc = b.group.as_deref().unwrap_or("").is_empty()
+                            && b.kind.as_deref().unwrap_or("Service") == "Service";
+                        if !is_svc {
+                            return false;
+                        }
+                        let port = b.port.unwrap_or(0);
+                        let fq = format!("{bns}/{}:{port}", b.name);
+                        let short = format!("{}:{port}", b.name);
+                        if bns == ns {
+                            al == short || al == fq
+                        } else {
+                            al == fq && permitted(ctx.resources, &ns, kind, bns, "Service", &b.name)
+                        }
+                    })
+                };
+                let matching_rules: Vec<&spec::Rule> = spec
+                    .rules
+                    .iter()
+                    .filter(|r| t.services().all(|al| rule_has_target(r, al)))
+                    .collect();
+                ensure!(
+                    !matching_rules.is_empty(),
+                    "traffic policy targets must be Service backendRefs"
+                );
+                for rule in matching_rules {
                     ensure!(
                         !rule.filters.iter().any(|f| f.type_ == "RequestRedirect"),
                         "traffic policy cannot combine with RequestRedirect"
@@ -753,6 +773,26 @@ pub(super) fn process_routes(
                         if !valid {
                             continue;
                         }
+                        let rule_expects_rollout = traffic.as_ref().is_some_and(|pol| {
+                            pol.services().all(|al| {
+                                rule.backend_refs.iter().any(|b| {
+                                    let bns = b.namespace.as_deref().unwrap_or(&ns);
+                                    let is_svc = b.group.as_deref().unwrap_or("").is_empty()
+                                        && b.kind.as_deref().unwrap_or("Service") == "Service";
+                                    if !is_svc {
+                                        return false;
+                                    }
+                                    let port = b.port.unwrap_or(0);
+                                    let fq = format!("{bns}/{}:{port}", b.name);
+                                    let short = format!("{}:{port}", b.name);
+                                    if bns == ns {
+                                        al == short || al == fq
+                                    } else {
+                                        al == fq
+                                    }
+                                })
+                            })
+                        });
                         let rollout = traffic.as_ref().and_then(|pol| {
                             pol.services()
                                 .all(|s| binds.contains_key(s))
@@ -776,7 +816,7 @@ pub(super) fn process_routes(
                             }
                             Some(st)
                         });
-                        let bad_tr = traffic.is_some() && rollout.is_none();
+                        let bad_tr = traffic.is_some() && rule_expects_rollout && rollout.is_none();
                         if bad_tr {
                             (res_ok, r_ref, wts, any_fail) =
                                 (false, "BackendNotFound", vec![(None, 1)], true);

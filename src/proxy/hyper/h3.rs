@@ -164,6 +164,12 @@ impl Listener {
                         Ok(connecting) => connecting,
                         Err(error) => {
                             primary.shared.telemetry.traffic.hyper_handshake_errors.inc();
+                            if !trusted_proxy {
+                                primary
+                                    .shared
+                                    .ban_client
+                                    .record_tls_handshake_failure(remote_ip);
+                            }
                             log::debug!("HTTP/3 handshake: {error}");
                             continue;
                         }
@@ -178,7 +184,15 @@ impl Listener {
                             Ok(Ok(connection)) => {
                                 if let Err(error) = serve(connection, listener, headers, header_timeout, stop, lease).await { log::debug!("HTTP/3 connection: {error:#}"); }
                             }
-                            _ => { listener.shared.telemetry.traffic.hyper_handshake_errors.inc(); }
+                            _ => {
+                                listener.shared.telemetry.traffic.hyper_handshake_errors.inc();
+                                if !trusted_proxy {
+                                    listener
+                                        .shared
+                                        .ban_client
+                                        .record_tls_handshake_failure(remote_ip);
+                                }
+                            }
                         }
                     });
                 }
@@ -212,19 +226,32 @@ async fn serve(
     let snapshot = listener.shared.snapshot.load_full();
     // A resumed TLS handshake can skip certificate resolution. Apply expiry,
     // withdrawal, and mTLS checks before accepting application streams in that case too.
-    let tls_host =
-        snapshot.indexed_tls_host(listener.address, hello.server_name.as_deref().unwrap_or(""));
-    let certificate = tls_host.and_then(|host| host.certificate.as_ref());
+    let sni_raw = hello.server_name.as_deref().unwrap_or("");
+    let tls_host = snapshot.indexed_tls_host(listener.address, sni_raw);
+    let live_acme_cert = tls_host
+        .filter(|h| !h.name.is_empty() && h.name != "_")
+        .and_then(|h| {
+            listener
+                .shared
+                .acme
+                .as_deref()
+                .and_then(|a| a.lookup_issued(sni_raw))
+                .filter(|c| c.valid_time().is_ok() && c.matches_name(&h.name))
+        });
+    let certificate = live_acme_cert
+        .as_deref()
+        .or_else(|| tls_host.and_then(|host| host.certificate.as_deref()));
     if certificate.is_none_or(|cert| cert.valid_time().is_err()) {
         connection.close(0u32.into(), b"TLS certificate unavailable");
         anyhow::bail!("HTTP/3 certificate expired or withdrawn");
     }
     let mut state = Connection::default();
     state.tls = true;
-    state.sni = Some(
-        crate::certificates::normalize_sni(hello.server_name.as_deref().unwrap_or("")).into_owned(),
-    );
+    state.sni = Some(crate::certificates::normalize_sni(sni_raw).into_owned());
     state.tls_protocol = Some("TLSv1.3");
+    state.tls_cipher = Some(crate::tls_policy::rustls_cipher_label(
+        hello.negotiated_cipher_suite,
+    ));
     state.tls_group = hello
         .negotiated_key_exchange_group
         .map(crate::tls_policy::rustls_group_label);
@@ -783,6 +810,7 @@ async fn h3_control_stream_handles_many_priority_update_and_interleaved_grease_a
         snapshot.tls_names(addr).unwrap().clone(),
         &listener_cfg,
         Duration::from_secs(10),
+        None,
     )?;
     let shared = Shared::for_test(snapshot);
     let req_listener = Arc::new(RequestListener {
@@ -1009,6 +1037,7 @@ async fn h3_build_times_out_under_uni_stream_starvation_and_releases_handshake_s
         snapshot.tls_names(addr).unwrap().clone(),
         &listener_cfg,
         Duration::from_secs(10),
+        None,
     )?;
     let shared = Shared::for_test(snapshot);
     let req_listener = Arc::new(RequestListener {

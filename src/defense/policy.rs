@@ -163,7 +163,7 @@ impl WafBodyInspect {
             return Ok(Inspection::Off);
         }
         ensure!(
-            (1..=crate::body::MAX_INSPECT_BYTES).contains(&self.max_bytes),
+            (1..=crate::body::max_inspect_bytes()).contains(&self.max_bytes),
             "bodyInspect.maxBytes out of range"
         );
         Ok(if r == 1 {
@@ -586,7 +586,17 @@ impl DefensePolicy {
                         .scanner_allowlist
                         .tokens
                         .iter()
-                        .all(|t| gw.scanner_allowlist.tokens.contains(t)),
+                        .all(|t| gw.scanner_allowlist.tokens.contains(t))
+                    && rt
+                        .scanner_allowlist
+                        .token_envs
+                        .iter()
+                        .all(|e| gw.scanner_allowlist.token_envs.contains(e))
+                    && rt
+                        .scanner_allowlist
+                        .token_secret_refs
+                        .iter()
+                        .all(|r| gw.scanner_allowlist.token_secret_refs.contains(r)),
                 "route cannot add scannerAllowlist entries under locked Gateway",
             )?;
             m.scanner_allowlist = gw.scanner_allowlist.clone();
@@ -624,12 +634,22 @@ impl DefensePolicy {
                         rtt.response_feedback.auth_fail_threshold,
                         10,
                     )?;
-                    m.taint.response_feedback.validation_error_threshold = lock_u32(
-                        "taint.responseFeedback.validationErrorThreshold",
-                        gt.response_feedback.validation_error_threshold,
-                        rtt.response_feedback.validation_error_threshold,
-                        0,
-                    )?;
+                    if gt.response_feedback.validation_error_threshold > 0 {
+                        if rtt.response_feedback.validation_error_threshold == 0 {
+                            m.taint.response_feedback.validation_error_threshold =
+                                gt.response_feedback.validation_error_threshold;
+                        } else {
+                            lock(
+                                rtt.response_feedback.validation_error_threshold
+                                    <= gt.response_feedback.validation_error_threshold,
+                                "route cannot relax locked taint.responseFeedback.validationErrorThreshold",
+                            )?;
+                            m.taint.response_feedback.validation_error_threshold = gt
+                                .response_feedback
+                                .validation_error_threshold
+                                .min(rtt.response_feedback.validation_error_threshold);
+                        }
+                    }
                     m.taint.response_feedback.taint_points = gt
                         .response_feedback
                         .taint_points
@@ -746,6 +766,24 @@ impl DefensePolicy {
                 )?;
                 if !rt.deception.timing.is_enabled() {
                     m.deception.timing = gw.deception.timing;
+                } else {
+                    if rt.deception.timing.min_ms < gw.deception.timing.min_ms {
+                        lock(
+                            rt.deception.timing.min_ms == def_tm.min_ms,
+                            "route cannot lower locked deception.timing.minMs",
+                        )?;
+                        m.deception.timing.min_ms = gw.deception.timing.min_ms;
+                    }
+                    if rt.deception.timing.max_ms < gw.deception.timing.max_ms {
+                        lock(
+                            rt.deception.timing.max_ms == def_tm.max_ms,
+                            "route cannot lower locked deception.timing.maxMs",
+                        )?;
+                        m.deception.timing.max_ms = gw.deception.timing.max_ms;
+                    }
+                    if m.deception.timing.max_ms < m.deception.timing.min_ms {
+                        m.deception.timing.max_ms = m.deception.timing.min_ms;
+                    }
                 }
             }
             if gw.deception.labyrinth.enabled {
@@ -756,10 +794,123 @@ impl DefensePolicy {
                 )?;
                 if !rt.deception.labyrinth.enabled {
                     m.deception.labyrinth = gw.deception.labyrinth.clone();
+                } else {
+                    let (gl, rl, ml) = (
+                        &gw.deception.labyrinth,
+                        &rt.deception.labyrinth,
+                        &mut m.deception.labyrinth,
+                    );
+                    if rl.max_pages < gl.max_pages {
+                        lock(
+                            rl.max_pages == def_lb.max_pages,
+                            "route cannot shrink locked deception.labyrinth.maxPages",
+                        )?;
+                        ml.max_pages = gl.max_pages;
+                    }
+                    if rl.taint_points < gl.taint_points {
+                        lock(
+                            rl.taint_points == def_lb.taint_points,
+                            "route cannot lower locked deception.labyrinth.taintPoints",
+                        )?;
+                        ml.taint_points = gl.taint_points;
+                    }
+                    if gl.tarpit_start_page > 0
+                        && (rl.tarpit_start_page == 0
+                            || rl.tarpit_start_page > gl.tarpit_start_page)
+                    {
+                        lock(
+                            rl.tarpit_start_page == def_lb.tarpit_start_page,
+                            "route cannot relax locked deception.labyrinth.tarpitStartPage",
+                        )?;
+                        ml.tarpit_start_page = gl.tarpit_start_page;
+                    }
+                    if gl.canary_cookie.is_some() && rl.canary_cookie.is_none() {
+                        ml.canary_cookie = gl.canary_cookie.clone();
+                    }
+                    if !gl.paths.is_empty() || !rl.paths.is_empty() {
+                        let gp = gl.effective_paths();
+                        let rp = if rl.paths.is_empty() {
+                            Vec::new()
+                        } else {
+                            rl.paths.clone()
+                        };
+                        let mut merged_paths = gp.clone();
+                        extend_unique_strings(&mut merged_paths, &rp, false);
+                        ml.paths = merged_paths;
+                    }
+                    if rl.item_template.is_none() && gl.item_template.is_some() {
+                        ml.item_template = gl.item_template.clone();
+                    }
                 }
             }
-            if !gw.deception.persona.is_default() && rt.deception.persona.is_default() {
-                m.deception.persona = gw.deception.persona.clone();
+            {
+                let (gp, rp, mp) = (
+                    &gw.deception.persona,
+                    &rt.deception.persona,
+                    &mut m.deception.persona,
+                );
+                if let Some(gw_pfx) = &gp.watermark_prefix {
+                    lock(
+                        rp.watermark_prefix.is_none()
+                            || rp.watermark_prefix.as_ref() == Some(gw_pfx),
+                        "route cannot override locked deception.persona.watermarkPrefix",
+                    )?;
+                    mp.watermark_prefix = Some(gw_pfx.clone());
+                }
+                if let Some(gw_cpfx) = &gp.canary_prefix {
+                    lock(
+                        rp.canary_prefix.is_none() || rp.canary_prefix.as_ref() == Some(gw_cpfx),
+                        "route cannot override locked deception.persona.canaryPrefix",
+                    )?;
+                    mp.canary_prefix = Some(gw_cpfx.clone());
+                }
+                if let Some(gw_dom) = &gp.domain {
+                    lock(
+                        rp.domain.is_none() || rp.domain.as_ref() == Some(gw_dom),
+                        "route cannot override locked deception.persona.domain",
+                    )?;
+                    mp.domain = Some(gw_dom.clone());
+                }
+                if let Some(gw_fb) = &gp.fallback_domain
+                    && mp.fallback_domain.is_none()
+                {
+                    mp.fallback_domain = Some(gw_fb.clone());
+                }
+                if let Some(gw_cp) = &gp.cloud_provider {
+                    lock(
+                        rp.cloud_provider.is_none() || rp.cloud_provider.as_ref() == Some(gw_cp),
+                        "route cannot override locked deception.persona.cloudProvider",
+                    )?;
+                    mp.cloud_provider = Some(gw_cp.clone());
+                }
+                if mp.regions.is_empty() && !gp.regions.is_empty() {
+                    mp.regions = gp.regions.clone();
+                }
+                if mp.mcp_server_name.is_none() && gp.mcp_server_name.is_some() {
+                    mp.mcp_server_name = gp.mcp_server_name.clone();
+                }
+                if mp.mcp_tools.is_empty() && !gp.mcp_tools.is_empty() {
+                    mp.mcp_tools = gp.mcp_tools.clone();
+                }
+                if mp.graphql_type_name.is_none() && gp.graphql_type_name.is_some() {
+                    mp.graphql_type_name = gp.graphql_type_name.clone();
+                }
+                if mp.graphql_query_field.is_none() && gp.graphql_query_field.is_some() {
+                    mp.graphql_query_field = gp.graphql_query_field.clone();
+                }
+                let mut merged_vars = gp.custom_vars.clone();
+                for (k, v) in &rp.custom_vars {
+                    if let Some(gv) = gp.custom_vars.get(k) {
+                        lock(
+                            gv == v,
+                            &format!(
+                                "route cannot override locked deception.persona.customVars[{k:?}]"
+                            ),
+                        )?;
+                    }
+                    merged_vars.insert(k.clone(), v.clone());
+                }
+                mp.custom_vars = merged_vars;
             }
             if gw.deception.tarpit.enabled {
                 let def_tp = deception::TarpitConfig::default();
@@ -783,6 +934,20 @@ impl DefensePolicy {
                             "route cannot shorten locked deception.tarpit.maxDurationMs",
                         )?;
                         m.deception.tarpit.max_duration_ms = gw.deception.tarpit.max_duration_ms;
+                    }
+                    if rt.deception.tarpit.drip_interval_ms < gw.deception.tarpit.drip_interval_ms {
+                        lock(
+                            rt.deception.tarpit.drip_interval_ms == def_tp.drip_interval_ms,
+                            "route cannot shorten locked deception.tarpit.dripIntervalMs",
+                        )?;
+                        m.deception.tarpit.drip_interval_ms = gw.deception.tarpit.drip_interval_ms;
+                    }
+                    if rt.deception.tarpit.jitter_ms < gw.deception.tarpit.jitter_ms {
+                        lock(
+                            rt.deception.tarpit.jitter_ms == def_tp.jitter_ms,
+                            "route cannot shorten locked deception.tarpit.jitterMs",
+                        )?;
+                        m.deception.tarpit.jitter_ms = gw.deception.tarpit.jitter_ms;
                     }
                     if rt.deception.tarpit.max_per_ip > gw.deception.tarpit.max_per_ip {
                         lock(
@@ -860,9 +1025,35 @@ impl DefensePolicy {
             extend_unique_strings(&mut m.bypass_cidrs, &rt.bypass_cidrs, false);
             if !m.kya.enabled && gw.kya.enabled {
                 m.kya = gw.kya.clone();
+            } else if m.kya.enabled && gw.kya.enabled {
+                for gk in &gw.kya.keys {
+                    if !m.kya.keys.iter().any(|rk| rk.key_id == gk.key_id) {
+                        m.kya.keys.push(gk.clone());
+                    }
+                }
             }
             if !m.scanner_allowlist.is_active() && gw.scanner_allowlist.is_active() {
                 m.scanner_allowlist = gw.scanner_allowlist.clone();
+            } else if gw.scanner_allowlist.is_active() {
+                if m.scanner_allowlist.header_name == kya::DEFAULT_SCANNER_HEADER
+                    && gw.scanner_allowlist.header_name != kya::DEFAULT_SCANNER_HEADER
+                {
+                    m.scanner_allowlist.header_name = gw.scanner_allowlist.header_name.clone();
+                }
+                let mut cidrs = gw.scanner_allowlist.cidrs.clone();
+                extend_unique_strings(&mut cidrs, &rt.scanner_allowlist.cidrs, false);
+                m.scanner_allowlist.cidrs = cidrs;
+                let mut tokens = gw.scanner_allowlist.tokens.clone();
+                extend_unique_strings(&mut tokens, &rt.scanner_allowlist.tokens, false);
+                m.scanner_allowlist.tokens = tokens;
+                let mut token_envs = gw.scanner_allowlist.token_envs.clone();
+                extend_unique_strings(&mut token_envs, &rt.scanner_allowlist.token_envs, false);
+                m.scanner_allowlist.token_envs = token_envs;
+                for sr in &gw.scanner_allowlist.token_secret_refs {
+                    if !m.scanner_allowlist.token_secret_refs.contains(sr) {
+                        m.scanner_allowlist.token_secret_refs.push(sr.clone());
+                    }
+                }
             }
             if m.taint.multi_class_trap_threshold == 0 && gw.taint.multi_class_trap_threshold > 0 {
                 m.taint.multi_class_trap_threshold = gw.taint.multi_class_trap_threshold;
@@ -876,8 +1067,41 @@ impl DefensePolicy {
             if !m.deception.labyrinth.enabled && gw.deception.labyrinth.enabled {
                 m.deception.labyrinth = gw.deception.labyrinth.clone();
             }
-            if m.deception.persona.is_default() && !gw.deception.persona.is_default() {
-                m.deception.persona = gw.deception.persona.clone();
+            {
+                let (gp, mp) = (&gw.deception.persona, &mut m.deception.persona);
+                if mp.domain.is_none() {
+                    mp.domain = gp.domain.clone();
+                }
+                if mp.fallback_domain.is_none() {
+                    mp.fallback_domain = gp.fallback_domain.clone();
+                }
+                if mp.cloud_provider.is_none() {
+                    mp.cloud_provider = gp.cloud_provider.clone();
+                }
+                if mp.regions.is_empty() {
+                    mp.regions = gp.regions.clone();
+                }
+                if mp.watermark_prefix.is_none() {
+                    mp.watermark_prefix = gp.watermark_prefix.clone();
+                }
+                if mp.canary_prefix.is_none() {
+                    mp.canary_prefix = gp.canary_prefix.clone();
+                }
+                if mp.mcp_server_name.is_none() {
+                    mp.mcp_server_name = gp.mcp_server_name.clone();
+                }
+                if mp.mcp_tools.is_empty() {
+                    mp.mcp_tools = gp.mcp_tools.clone();
+                }
+                if mp.graphql_type_name.is_none() {
+                    mp.graphql_type_name = gp.graphql_type_name.clone();
+                }
+                if mp.graphql_query_field.is_none() {
+                    mp.graphql_query_field = gp.graphql_query_field.clone();
+                }
+                for (k, v) in &gp.custom_vars {
+                    mp.custom_vars.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
             m.taint.no_xdp_ban_cidrs = gw.taint.no_xdp_ban_cidrs.clone();
             extend_unique_strings(
@@ -912,6 +1136,12 @@ impl DefensePolicy {
         }
         m.waf.extra_headers = gw.waf.extra_headers.clone();
         extend_unique_strings(&mut m.waf.extra_headers, &rt.waf.extra_headers, true);
+        m.forensic.extra_redact_headers = gw.forensic.extra_redact_headers.clone();
+        extend_unique_strings(
+            &mut m.forensic.extra_redact_headers,
+            &rt.forensic.extra_redact_headers,
+            true,
+        );
         m.waf.exclusions = gw
             .waf
             .exclusions
@@ -986,9 +1216,9 @@ impl DefensePolicy {
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let fast_json_ct = !skip_ct_lower
-            .iter()
-            .any(|s| "application/json".starts_with(s.as_str()));
+        let fast_json_ct = !skip_ct_lower.iter().any(|s| {
+            "application/json".starts_with(s.as_str()) || s.starts_with("application/json")
+        });
         let mut extra_set: BTreeSet<String> = w
             .extra_headers
             .iter()
@@ -1045,6 +1275,18 @@ impl DefensePolicy {
             }
         }
         let effective_decoys = self.deception.effective_decoys();
+        for d in &effective_decoys {
+            if let Some(cmr) = &d.body_config_map_ref
+                && d.body.is_empty()
+            {
+                log::warn!(
+                    "defense decoy {:?} references bodyConfigMapRef {}/{} which is unresolved outside Kubernetes controller; decoy body will be empty",
+                    d.name,
+                    cmr.name,
+                    cmr.key
+                );
+            }
+        }
         let mut canary_set: BTreeSet<String> = effective_decoys
             .iter()
             .filter_map(|d| d.canary_cookie.clone())
@@ -1064,10 +1306,18 @@ impl DefensePolicy {
             || self.deception.labyrinth.enabled
             || effective_decoys.iter().any(|d| {
                 d.body.contains("{{canary_token}}")
+                    || d.near_miss_steps
+                        .iter()
+                        .any(|s| s.contains("{{canary_token}}"))
                     || matches!(
                         d.kind,
                         deception::DecoyKind::SyntheticMcp | deception::DecoyKind::SyntheticGraphql
                     )
+            })
+            || self.deception.shadow_writes.iter().any(|sw| {
+                sw.response_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("{{canary_token}}"))
             });
         let compiled_breadcrumbs = self
             .deception
@@ -1087,6 +1337,12 @@ impl DefensePolicy {
         let custom_watermark_finder = custom_watermark_prefix
             .as_deref()
             .map(|p| memchr::memmem::Finder::new(p.as_bytes()).into_owned());
+        let custom_canary_prefix = self
+            .deception
+            .persona
+            .canary_prefix
+            .clone()
+            .filter(|p| p != gossip::canary_prefix());
         let key_header_lower = t.key_header.as_deref().map(str::to_ascii_lowercase);
         let body_inspection = if self.mode == DefenseMode::Off {
             Inspection::Off
@@ -1126,6 +1382,7 @@ impl DefensePolicy {
             has_watermarked_decoys,
             custom_watermark_prefix,
             custom_watermark_finder,
+            custom_canary_prefix,
             compiled_breadcrumbs,
             compiled_kya,
             compiled_scanner_allowlist,
@@ -1188,6 +1445,7 @@ pub struct DefenseTemplate {
     pub has_watermarked_decoys: bool,
     pub custom_watermark_prefix: Option<String>,
     pub(crate) custom_watermark_finder: Option<memchr::memmem::Finder<'static>>,
+    pub custom_canary_prefix: Option<String>,
     pub compiled_breadcrumbs: Vec<shadow::CompiledBreadcrumb>,
     pub compiled_kya: Option<kya::CompiledKya>,
     pub compiled_scanner_allowlist: Option<kya::CompiledScannerAllowlist>,
@@ -1231,6 +1489,13 @@ impl std::fmt::Debug for CompiledDefense {
     }
 }
 impl CompiledDefense {
+    #[inline]
+    pub fn effective_canary_prefix(&self) -> &str {
+        match &self.custom_canary_prefix {
+            Some(p) => p.as_str(),
+            None => gossip::canary_prefix(),
+        }
+    }
     #[inline]
     pub fn is_active(&self) -> bool {
         self.policy.mode != DefenseMode::Off
@@ -1318,19 +1583,15 @@ impl CompiledDefense {
             req.headers.count_raw_all("content-type") > 1,
         ) {
             BodyKind::Skip => {
-                if self.body_inspection == Inspection::Off {
-                    let decoy_hit =
-                        self.decoy_index
-                            .might_match_req(&req.path, &req.query, &req.headers);
-                    let shadow_write_hit = !self.policy.deception.shadow_writes.is_empty()
-                        && self.policy.deception.shadow_writes.iter().any(|r| {
-                            r.matches_path(&req.path) && r.matches_write_method(&req.method)
-                        });
-                    if decoy_hit || shadow_write_hit {
-                        Inspection::Prefix(65_536)
-                    } else {
-                        Inspection::Off
-                    }
+                let decoy_hit =
+                    self.decoy_index
+                        .might_match_req(&req.path, &req.query, &req.headers);
+                let shadow_write_hit = !self.policy.deception.shadow_writes.is_empty()
+                    && self.policy.deception.shadow_writes.iter().any(|r| {
+                        r.matches_path_or_item(&req.path) && r.matches_write_method(&req.method)
+                    });
+                if decoy_hit || shadow_write_hit {
+                    Inspection::Prefix(65_536)
                 } else {
                     Inspection::Off
                 }

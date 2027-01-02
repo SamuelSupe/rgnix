@@ -184,6 +184,9 @@ pub struct OperatorOptions {
     pub controller_name: Option<String>,
     /// Optional Server-Side Apply fieldManager & `managed-by` label override (defaults to `rgnix-operator`).
     pub field_manager: Option<String>,
+    /// Optional XDP/eBPF ban Unix socket path forwarded to provisioned data-plane Pods (`--ebpf-ban-socket`)
+    /// together with a `hostPath` (`DirectoryOrCreate`) mount of its parent directory.
+    pub data_plane_ebpf_ban_socket: Option<String>,
 }
 
 impl Default for OperatorOptions {
@@ -211,6 +214,7 @@ impl Default for OperatorOptions {
             data_plane_binary_name: None,
             controller_name: None,
             field_manager: None,
+            data_plane_ebpf_ban_socket: None,
         }
     }
 }
@@ -282,6 +286,15 @@ impl OperatorOptions {
             .secret_label_selector
             .as_deref()
             .is_none_or(|s| crate::gateway::controller::validate_secret_label_selector(s).is_ok());
+        let ban_ok = self.data_plane_ebpf_ban_socket.as_deref().is_none_or(|p| {
+            p.starts_with('/')
+                && !p.ends_with('/')
+                && p.len() <= 256
+                && p.rfind('/').is_some_and(|idx| idx > 0)
+                && !p.split('/').any(|seg| seg == ".." || seg == ".")
+                && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+        });
+        ensure!(ban_ok, "invalid operator data_plane_ebpf_ban_socket");
         let x = !self.extra_args.iter().any(bad);
         ensure!(
             a && pp_ok && ps_ok && lh_ok && b && st && ln && lns && id_ok && sel_ok && x,
@@ -698,6 +711,16 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     if o.effective_controller_name() != CONTROLLER {
         args.push(format!("--controller-name={}", o.effective_controller_name()).into());
     }
+    if let Some(custom_fm) = o.field_manager.as_deref().filter(|s| !s.is_empty()) {
+        args.push(format!("--field-manager={custom_fm}").into());
+    }
+    let ban_sock = o
+        .data_plane_ebpf_ban_socket
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    if let Some(sock) = ban_sock {
+        args.push(format!("--ebpf-ban-socket={sock}").into());
+    }
     args.extend(o.extra_args.iter().map(|a| a.as_str().into()));
     if let Some(rt) = rt_cfg {
         args.extend(rt.extra_args.iter().map(|a| a.as_str().into()));
@@ -753,9 +776,12 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     let resources_val = cfg
         .and_then(|c| c.resources.clone())
         .unwrap_or_else(|| default_res.clone());
-    let psc_val = cfg
+    let mut psc_val = cfg
         .and_then(|c| c.pod_security_context.clone())
         .unwrap_or_else(|| default_psc.clone());
+    if let Some(map) = psc_val.as_object_mut() {
+        map.retain(|_, v| !v.is_null());
+    }
     let env = build_pod_env(cfg.map_or(&[], |c| c.env.as_slice()));
 
     let mut cont = Map::new();
@@ -796,6 +822,26 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
             .any(|v| v.get("name").and_then(Value::as_str) == Some("drain"))
         {
             volumes.push(j!({"emptyDir": {}, "name": "drain"}));
+        }
+    }
+    if let Some(sock) = ban_sock
+        && let Some(idx) = sock.rfind('/')
+        && idx > 0
+    {
+        let ban_dir = &sock[..idx];
+        if !volume_mounts
+            .iter()
+            .any(|v| v.get("name").and_then(Value::as_str) == Some("ebpf-ban-socket"))
+        {
+            volume_mounts.push(j!({"mountPath": ban_dir, "name": "ebpf-ban-socket"}));
+        }
+        if !volumes
+            .iter()
+            .any(|v| v.get("name").and_then(Value::as_str) == Some("ebpf-ban-socket"))
+        {
+            volumes.push(
+                j!({"hostPath": {"path": ban_dir, "type": "DirectoryOrCreate"}, "name": "ebpf-ban-socket"}),
+            );
         }
     }
     if !volume_mounts.is_empty() {
@@ -853,12 +899,17 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
 
     // When HPA (managed or external) owns scaling, OMIT spec.replicas from the SSA Deployment
     // manifest so periodic operator reconciliation never overwrites live autoscaled replicas.
+    let static_replicas = if !cfg.is_some_and(ProxyConfigSpec::omits_deployment_replicas) {
+        Some(
+            cfg.and_then(|c| c.replicas)
+                .unwrap_or(o.replicas)
+                .clamp(0, 1000),
+        )
+    } else {
+        None
+    };
     let mut dep_spec = Map::new();
-    if !cfg.is_some_and(ProxyConfigSpec::omits_deployment_replicas) {
-        let replicas = cfg
-            .and_then(|c| c.replicas)
-            .unwrap_or(o.replicas)
-            .clamp(0, 1000);
+    if let Some(replicas) = static_replicas {
         dep_spec.insert("replicas".into(), Value::from(replicas));
     }
     if let Some(mrs) = cfg.and_then(|c| c.min_ready_seconds) {
@@ -989,6 +1040,20 @@ pub fn desired_bundle(g: &Dyn, o: &Opts, cfg: Option<&ProxyConfigSpec>) -> Desir
     let pdb = cfg
         .and_then(|c| c.pdb.as_ref())
         .filter(|p| p.enabled)
+        .filter(|p| {
+            // Suppress drain-deadlocking PDB when static replicas <= 1 and minAvailable >= replicas.
+            let Some(reps) = static_replicas else {
+                return true;
+            };
+            if reps > 1 {
+                return true;
+            }
+            match (&p.min_available, &p.max_unavailable) {
+                (Some(super::proxy_config::IntOrString::Int(n)), _) => *n < reps,
+                (None, None) => 1 < reps,
+                _ => true,
+            }
+        })
         .map(|p| {
             let mut pspec = Map::new();
             pspec.insert("selector".into(), j!({"matchLabels": (sm.clone())}));
@@ -1749,68 +1814,46 @@ async fn handle_operator_health_conn<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(0);
-    if n == 0 {
+    const MAX_HEADER_BYTES: usize = 32 * 1024;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut too_large = false;
+    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, s.read(&mut chunk)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_HEADER_BYTES {
+            too_large = true;
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    if raw.is_empty() && !too_large {
         return;
     }
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    let head = std::str::from_utf8(&raw).unwrap_or("");
     let line = head.lines().next().unwrap_or("");
-    let raw_target = line.split_whitespace().nth(1).unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let raw_target = parts.next().unwrap_or("");
+    let is_head = method.eq_ignore_ascii_case("HEAD");
     let path = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
-    let (status, content_type, body): (&str, &str, Vec<u8>) =
-        if !matches!(path, "/healthz" | "/readyz")
-            && let Some(verifier) = auth_verifier
-        {
-            let headers = parse_operator_http_headers(head);
-            match verifier.verify(&headers) {
-                crate::diagnostics::auth::AuthDecision::Authenticated(_) => match path {
-                    "/status" => {
-                        let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
-                        ("200 OK", "application/json", body)
-                    }
-                    "/metrics" => (
-                        "200 OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        health.metrics_text().into_bytes(),
-                    ),
-                    _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
-                },
-                crate::diagnostics::auth::AuthDecision::Deny { .. }
-                | crate::diagnostics::auth::AuthDecision::Abstain => (
-                    "401 Unauthorized",
-                    "text/plain; charset=utf-8",
-                    b"authentication required\n".to_vec(),
-                ),
-            }
-        } else {
-            match path {
-                "/healthz" => {
-                    if health.is_live() {
-                        ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
-                    } else {
-                        (
-                            "503 Service Unavailable",
-                            "text/plain; charset=utf-8",
-                            b"stalled\n".to_vec(),
-                        )
-                    }
-                }
-                "/readyz" => {
-                    if health.is_ready() {
-                        ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
-                    } else {
-                        (
-                            "503 Service Unavailable",
-                            "text/plain; charset=utf-8",
-                            b"not ready\n".to_vec(),
-                        )
-                    }
-                }
+    let (status, content_type, body): (&str, &str, Vec<u8>) = if too_large {
+        (
+            "431 Request Header Fields Too Large",
+            "text/plain; charset=utf-8",
+            b"request headers exceed 32 KiB\n".to_vec(),
+        )
+    } else if !matches!(path, "/healthz" | "/readyz")
+        && let Some(verifier) = auth_verifier
+    {
+        let headers = parse_operator_http_headers(head);
+        match verifier.verify(&headers) {
+            crate::diagnostics::auth::AuthDecision::Authenticated(_) => match path {
                 "/status" => {
                     let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
                     ("200 OK", "application/json", body)
@@ -1821,15 +1864,57 @@ async fn handle_operator_health_conn<S>(
                     health.metrics_text().into_bytes(),
                 ),
                 _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+            },
+            crate::diagnostics::auth::AuthDecision::Deny { .. }
+            | crate::diagnostics::auth::AuthDecision::Abstain => (
+                "401 Unauthorized",
+                "text/plain; charset=utf-8",
+                b"authentication required\n".to_vec(),
+            ),
+        }
+    } else {
+        match path {
+            "/healthz" => {
+                if health.is_live() {
+                    ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        b"stalled\n".to_vec(),
+                    )
+                }
             }
-        };
+            "/readyz" => {
+                if health.is_ready() {
+                    ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        b"not ready\n".to_vec(),
+                    )
+                }
+            }
+            "/status" => {
+                let body = serde_json::to_vec(&health.status_json()).unwrap_or_default();
+                ("200 OK", "application/json", body)
+            }
+            "/metrics" => (
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                health.metrics_text().into_bytes(),
+            ),
+            _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+        }
+    };
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
         s.write_all(header.as_bytes()).await?;
-        if !body.is_empty() {
+        if !is_head && !body.is_empty() {
             s.write_all(&body).await?;
         }
         Ok::<_, std::io::Error>(())
@@ -3880,5 +3965,82 @@ mod tests {
         .unwrap();
         assert!(ProxyConfigSpec::from_dynamic_for_class(&class_gpc_dyn).is_ok());
         assert!(ProxyConfigSpec::from_dynamic(&class_gpc_dyn).is_err());
+    }
+
+    #[test]
+    fn operator_audit_regressions_ban_socket_field_manager_pdb_and_null_psc() {
+        let opts = OperatorOptions {
+            field_manager: Some("custom-op".into()),
+            data_plane_ebpf_ban_socket: Some("/run/rgnix-xdp/ban.sock".into()),
+            replicas: 1,
+            ..Default::default()
+        };
+        opts.validate().unwrap();
+        let gw: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "edge", "namespace": "prod", "uid": "uid-audit-1" },
+            "spec": {
+                "gatewayClassName": "rgnix",
+                "listeners": [{ "name": "http", "protocol": "HTTP", "port": 80 }]
+            }
+        }))
+        .unwrap();
+        let cfg = ProxyConfigSpec {
+            replicas: Some(1),
+            pdb: Some(crate::gateway::proxy_config::PdbSpec::default()),
+            pod_security_context: Some(json!({
+                "runAsNonRoot": true,
+                "runAsUser": null,
+                "runAsGroup": null,
+                "fsGroup": null,
+                "seccompProfile": { "type": "RuntimeDefault" }
+            })),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let bundle = desired_bundle(&gw, &opts, Some(&cfg));
+        let container = &bundle.deployment["spec"]["template"]["spec"]["containers"][0];
+        let args: Vec<&str> = container["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(args.contains(&"--field-manager=custom-op"));
+        assert!(args.contains(&"--ebpf-ban-socket=/run/rgnix-xdp/ban.sock"));
+        assert!(
+            container["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "ebpf-ban-socket" && m["mountPath"] == "/run/rgnix-xdp")
+        );
+        assert!(
+            bundle.deployment["spec"]["template"]["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "ebpf-ban-socket"
+                    && v["hostPath"]["path"] == "/run/rgnix-xdp"
+                    && v["hostPath"]["type"] == "DirectoryOrCreate")
+        );
+        // Null keys stripped from podSecurityContext (OpenShift restricted SCC compatibility).
+        let psc = bundle.deployment["spec"]["template"]["spec"]["securityContext"]
+            .as_object()
+            .unwrap();
+        assert!(!psc.contains_key("runAsUser"));
+        assert!(!psc.contains_key("runAsGroup"));
+        assert!(!psc.contains_key("fsGroup"));
+        // Single-replica static Deployment suppresses drain-deadlocking PDB (minAvailable: 1).
+        assert!(
+            bundle.pdb.is_none(),
+            "static 1-replica Deployment with minAvailable=1 must suppress deadlocking PDB"
+        );
+        // Multi-replica Deployment emits PDB normally.
+        let mut cfg2 = cfg;
+        cfg2.replicas = Some(2);
+        let bundle2 = desired_bundle(&gw, &opts, Some(&cfg2));
+        assert!(bundle2.pdb.is_some());
     }
 }

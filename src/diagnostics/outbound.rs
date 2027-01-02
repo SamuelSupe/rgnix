@@ -12,6 +12,7 @@ pub(super) struct Preview<'a> {
     pub request: &'a RequestData,
     pub edits: &'a Edits,
     pub backend: Option<String>,
+    pub plugin_mirrors: &'a [String],
     pub original_uri: &'a str,
     pub original_peer: &'a str,
     pub scheme: &'a str,
@@ -222,19 +223,45 @@ impl Preview<'_> {
             .mirror_guard
             .as_ref()
             .map(|g| g.max_body_bytes);
-        let mirror = self.route.rollout.as_ref().and_then(|r| r.policy.mirror.as_ref()).map(|m| {
-            let cap = guard_cap.map_or(m.max_body_bytes, |g| m.max_body_bytes.min(g));
-            let protocol = grpc || self.request.headers.get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-            let eligible = !protocol && self.body_len <= cap;
-            json!({"backend":m.service,"eligible":eligible,"selected":eligible && self.sample%100 < u64::from(m.percent),"percent":m.percent,"reason":if protocol {"streaming protocol"} else if self.body_len > cap {"body exceeds mirror cap"} else {"sampling"}})
-        }).or_else(|| self.route.settings.gateway.as_ref().and_then(|p| p.mirror.as_ref()).map(|m| {
-            let cap = guard_cap.unwrap_or(64 * 1024);
+        let mut mirrors: Vec<Value> = Vec::new();
+        if let Some(rollout) = self.route.rollout.as_ref() {
+            for m in rollout.policy.all_mirrors() {
+                let cap = guard_cap.map_or(m.max_body_bytes, |g| m.max_body_bytes.min(g));
+                let protocol = grpc
+                    || self
+                        .request
+                        .headers
+                        .get("upgrade")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                let eligible = !protocol && self.body_len <= cap;
+                mirrors.push(json!({"source":"rollout","backend":m.service,"eligible":eligible,"selected":eligible && self.sample % 100 < u64::from(m.percent),"percent":m.percent,"reason":if protocol {"streaming protocol"} else if self.body_len > cap {"body exceeds mirror cap"} else {"sampling"}}));
+            }
+        }
+        if mirrors.is_empty()
+            && let Some(policy) = self.route.settings.gateway.as_ref()
+        {
+            let mut seen = std::collections::HashSet::new();
+            let cap = guard_cap.unwrap_or_else(crate::proxy::mirror::default_gw_mirror_body_bytes);
             let protocol = grpc || self.request.headers.contains_key("upgrade");
-            let eligible = m.backend.is_some() && !protocol && self.body_len <= cap;
-            json!({"backend":m.backend,"eligible":eligible,"selected":eligible && self.sample % u64::from(m.denominator) < u64::from(m.numerator),"fraction":{"numerator":m.numerator,"denominator":m.denominator},"reason":if m.backend.is_none() {"unresolved mirror reference"} else if protocol {"streaming protocol"} else if self.body_len > cap {"body exceeds mirror cap"} else {"sampling"}})
-        }));
+            for m in policy.mirrors.iter().chain(policy.mirror.iter()) {
+                let key = (m.backend.clone(), m.numerator, m.denominator);
+                if !seen.insert(key) {
+                    continue;
+                }
+                let eligible = m.backend.is_some() && !protocol && self.body_len <= cap;
+                mirrors.push(json!({"source":"gateway","backend":m.backend,"eligible":eligible,"selected":eligible && self.sample % u64::from(m.denominator) < u64::from(m.numerator),"fraction":{"numerator":m.numerator,"denominator":m.denominator},"reason":if m.backend.is_none() {"unresolved mirror reference"} else if protocol {"streaming protocol"} else if self.body_len > cap {"body exceeds mirror cap"} else {"sampling"}}));
+            }
+        }
+        for alias in self.plugin_mirrors {
+            let resolved = self.route.allowed_backends.get(alias).cloned();
+            let cap = guard_cap.unwrap_or_else(crate::proxy::mirror::default_gw_mirror_body_bytes);
+            let protocol = grpc || self.request.headers.contains_key("upgrade");
+            let eligible = resolved.is_some() && !protocol && self.body_len <= cap;
+            mirrors.push(json!({"source":"plugin","alias":alias,"backend":resolved,"eligible":eligible,"selected":eligible,"reason":if resolved.is_none() {"unresolved mirror reference"} else if protocol {"streaming protocol"} else if self.body_len > cap {"body exceeds mirror cap"} else {"staged"}}));
+        }
+        let mirror = mirrors.first().cloned();
         Ok(
-            json!({"kind":"proxy","backend":backend,"uri":target,"headers":headers,"backend_state":upstream.diagnostic(),"traffic":self.route.rollout.as_ref().map(|r|r.diagnostic()),"mirror":mirror,"io_executed":false}),
+            json!({"kind":"proxy","backend":backend,"uri":target,"headers":headers,"backend_state":upstream.diagnostic(),"traffic":self.route.rollout.as_ref().map(|r|r.diagnostic()),"mirror":mirror,"mirrors":mirrors,"io_executed":false}),
         )
     }
 }

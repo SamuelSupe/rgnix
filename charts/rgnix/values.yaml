@@ -5,7 +5,7 @@ requireMultipleNodes: false
 reportReplicas: false
 image:
   repository: ghcr.io/samuelsupe/rgnix
-  tag: "2.3.8"
+  tag: "2.4.0"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 serviceAccount:
@@ -119,6 +119,11 @@ service:
   httpPort: 80
   httpsPort: 443
   externalTrafficPolicy: Cluster
+  internalTrafficPolicy: ""
+  sessionAffinity: ""
+  healthCheckNodePort: null
+  loadBalancerSourceRanges: []
+  externalIPs: []
   # Optional dual-stack / IPv6 settings (e.g. PreferDualStack / [IPv4, IPv6]).
   ipFamilyPolicy: ""
   ipFamilies: []
@@ -140,6 +145,8 @@ probes:
     periodSeconds: 10
 extraArgs: []
 extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
 pdb:
   enabled: true
   minAvailable: 1
@@ -167,6 +174,15 @@ metrics:
     relabelings: []
     metricRelabelings: []
     tlsConfig: {}
+  # Optional PodMonitor scraping Operator-provisioned Gateway data-plane Pods (mode=operator).
+  dataPlanePodMonitor:
+    enabled: false
+    labels: {}
+    interval: 30s
+    scrapeTimeout: 10s
+    honorLabels: false
+    relabelings: []
+    metricRelabelings: []
   defensePrometheusRule:
     enabled: false
     labels: {}
@@ -341,6 +357,18 @@ xdp:
     kubernetes.io/os: linux
     rgnix.io/xdp: enabled
   tolerations: []
+  securityContext: {}
+  otlpCaConfigMap:
+    name: ""
+    key: ca.crt
+  serviceMonitor:
+    enabled: false
+    labels: {}
+    interval: 30s
+    scrapeTimeout: 10s
+    honorLabels: false
+    relabelings: []
+    metricRelabelings: []
   hostPaths:
     bpf: /sys/fs/bpf
     locks: /run/rgnix-xdp
@@ -350,12 +378,13 @@ xdp:
       periodSeconds: 5
     liveness:
       periodSeconds: 10
+  otlpServiceName: rgnix-xdp
   otlpLogsEndpoint: ""
   otlpHeadersSecret: ""
   otlpHeadersSecretKey: headers
   extraArgs: []
   extraEnv: []
-  banSocketGid: 10101
+  banSocketGid: null
   banSocket:
     enabled: false
     hostPath: /run/rgnix-xdp-bans

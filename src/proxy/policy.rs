@@ -531,7 +531,17 @@ impl Proxy {
             let tok = it
                 .next()
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
+                .and_then(|v| {
+                    // RFC 9110 §11.1: auth scheme is case-insensitive, separated by horizontal whitespace.
+                    let trimmed = v.trim_start_matches([' ', '\t']);
+                    let split = trimmed.find([' ', '\t'])?;
+                    if !trimmed[..split].eq_ignore_ascii_case("bearer") {
+                        return None;
+                    }
+                    let rest = trimmed[split..].trim_matches([' ', '\t']);
+                    (!rest.is_empty() && !rest.bytes().any(|b| b.is_ascii_whitespace()))
+                        .then_some(rest)
+                })
                 .filter(|_| it.next().is_none())
                 .ok_or_else(|| error(401, "bearer token required"))?;
             ctx.request.claims = jwt

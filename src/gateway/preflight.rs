@@ -62,6 +62,8 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
                 "Gateway",
                 "HTTPRoute",
                 "GRPCRoute",
+                "TLSRoute",
+                "TCPRoute",
                 "BackendTLSPolicy",
                 "ReferenceGrant"
             ]
@@ -69,7 +71,7 @@ fn kind(candidate: &DynamicObject) -> Result<&str> {
             || (types.api_version == "gateway.networking.k8s.io/v1alpha2"
                 && ["GRPCRoute", "TLSRoute", "TCPRoute"].contains(&types.kind.as_str()))
             || (types.api_version == "gateway.networking.k8s.io/v1alpha3"
-                && types.kind == "BackendTLSPolicy")
+                && ["BackendTLSPolicy", "TLSRoute"].contains(&types.kind.as_str()))
             || (types.api_version == "gateway.networking.k8s.io/v1beta1"
                 && types.kind == "ReferenceGrant"),
         "expected a Gateway API resource, ConfigMap, or rgnix.io/v1beta1 policy/config"
@@ -185,7 +187,14 @@ pub(crate) fn managed(shared: &Shared, candidate: &DynamicObject) -> Result<bool
     if kind == super::proxy_config::PROXY_CONFIG_KIND {
         return Ok(input.options.watches_namespace(&namespace));
     }
-    if matches!(kind, "BackendTLSPolicy" | "ReferenceGrant") {
+    if kind == "BackendTLSPolicy" {
+        return Ok(super::tls_policy::is_policy_in_scope(
+            &input.resources,
+            &input.options,
+            candidate,
+        ));
+    }
+    if kind == "ReferenceGrant" {
         return Ok(input.options.watches_namespace(&namespace));
     }
     if kind == super::route_policy::POLICY_KIND
@@ -230,7 +239,66 @@ pub(crate) fn validate(shared: &Shared, mut candidate: DynamicObject) -> Result<
         "namespace/name is required"
     );
     if kind == super::proxy_config::PROXY_CONFIG_KIND {
-        super::proxy_config::ProxyConfigSpec::from_dynamic_for_class(&candidate)?;
+        let is_class_config = objects(&input.resources, "GatewayClass").iter().any(|gc| {
+            let p = &gc.data["spec"]["parametersRef"];
+            p["group"].as_str() == Some(super::proxy_config::PROXY_CONFIG_GROUP)
+                && p["kind"].as_str() == Some(super::proxy_config::PROXY_CONFIG_KIND)
+                && p["name"].as_str() == Some(name.as_str())
+                && p["namespace"].as_str().unwrap_or(&input.options.namespace) == namespace
+        });
+        let is_gw_override = objects(&input.resources, "Gateway").iter().any(|gw| {
+            let p = &gw.data["spec"]["infrastructure"]["parametersRef"];
+            p["group"].as_str() == Some(super::proxy_config::PROXY_CONFIG_GROUP)
+                && p["kind"].as_str() == Some(super::proxy_config::PROXY_CONFIG_KIND)
+                && p["name"].as_str() == Some(name.as_str())
+                && gw.namespace().as_deref() == Some(namespace.as_str())
+        });
+        if is_class_config {
+            super::proxy_config::ProxyConfigSpec::from_dynamic_for_class(&candidate)?;
+        } else {
+            let parsed = super::proxy_config::ProxyConfigSpec::from_dynamic(&candidate)?;
+            if is_gw_override {
+                parsed.validate_gateway_override()?;
+            }
+        }
+        return Ok(json!({"valid": true, "errors": [], "warnings": warnings}));
+    }
+    if kind == "ReferenceGrant" {
+        let from = candidate.data["spec"]["from"]
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 16)
+            .context("ReferenceGrant spec.from must contain 1..=16 entries")?;
+        for entry in from {
+            ensure!(
+                entry.get("group").and_then(Value::as_str).is_some()
+                    && entry
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    && entry
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::tenancy::namespace_name),
+                "ReferenceGrant spec.from entry requires group, non-empty kind, and valid namespace"
+            );
+        }
+        let to = candidate.data["spec"]["to"]
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 16)
+            .context("ReferenceGrant spec.to must contain 1..=16 entries")?;
+        for entry in to {
+            ensure!(
+                entry.get("group").and_then(Value::as_str).is_some()
+                    && entry
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    && entry
+                        .get("name")
+                        .is_none_or(|n| n.is_null() || n.as_str().is_some_and(|s| !s.is_empty())),
+                "ReferenceGrant spec.to entry requires group, non-empty kind, and optional non-empty name"
+            );
+        }
         return Ok(json!({"valid": true, "errors": [], "warnings": warnings}));
     }
     if kind == super::route_policy::POLICY_KIND {
@@ -539,5 +607,139 @@ mod tests {
             bad["valid"], false,
             "broken annotated script CM must fail preflight: {bad}"
         );
+    }
+
+    #[test]
+    fn gateway_proxy_config_preflight_enforces_gateway_vs_class_privileges_and_forbidden_args() {
+        use crate::gateway::proxy_config::{ProxyConfigSpec, RuntimeConfigSpec};
+
+        // 1. Newly forbidden control-plane / resource-exhaustion flags are rejected everywhere.
+        for flag in [
+            "--allowed-secret-name=stolen",
+            "--no-gateway-class-status",
+            "--field-manager=spoof",
+            "--identity=spoof",
+            "--hyper-max-connections=999999",
+            "--cache-max-size=1024",
+            "--max-mirrors=999",
+            "--admin-ui",
+        ] {
+            let spec = ProxyConfigSpec {
+                runtime: Some(RuntimeConfigSpec {
+                    extra_args: vec![flag.into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                spec.validate().is_err(),
+                "expected forbidden flag {flag} to fail GatewayProxyConfig validation"
+            );
+        }
+
+        // 2. GatewayClass-referenced GatewayProxyConfig may set image + secret volume,
+        //    whereas Gateway-referenced GatewayProxyConfig MUST fail closed on privileged overrides.
+        let mut resources = Resources::new();
+        resources.insert(
+            "GatewayClass".into(),
+            vec![obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": {"name": "rgnix"},
+                "spec": {
+                    "controllerName": "rgnix.io/gateway-controller",
+                    "parametersRef": {
+                        "group": "rgnix.io",
+                        "kind": "GatewayProxyConfig",
+                        "name": "class-defaults",
+                        "namespace": "edge"
+                    }
+                }
+            }))],
+        );
+        resources.insert(
+            "Gateway".into(),
+            vec![obj(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "edge", "uid": "gw-1"},
+                "spec": {
+                    "gatewayClassName": "rgnix",
+                    "infrastructure": {
+                        "parametersRef": {
+                            "group": "rgnix.io",
+                            "kind": "GatewayProxyConfig",
+                            "name": "gw-override"
+                        }
+                    },
+                    "listeners": [{"name": "http", "protocol": "HTTP", "port": 80}]
+                }
+            }))],
+        );
+        let shared = Shared::for_test(crate::model::RuntimeSnapshot::empty(vec![
+            crate::model::Listener::for_test("127.0.0.1:18080", false),
+        ]));
+        *shared.gateway_preview.lock().unwrap() =
+            Some(PreviewInput::for_test(Options::for_test(), resources));
+
+        let class_gpc = (*obj(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "GatewayProxyConfig",
+            "metadata": {"name": "class-defaults", "namespace": "edge"},
+            "spec": {
+                "image": "ghcr.io/samuelsupe/rgnix:2.3.8",
+                "volumes": [{"name": "ca-bundle", "secret": {"secretName": "corp-ca"}}],
+                "volumeMounts": [{"name": "ca-bundle", "mountPath": "/etc/corp-ca"}]
+            }
+        })))
+        .clone();
+        let class_res = validate(&shared, class_gpc).unwrap();
+        assert_eq!(
+            class_res["valid"], true,
+            "GatewayClass GatewayProxyConfig must permit class-admin fields: {class_res}"
+        );
+
+        let gw_priv_gpc = (*obj(json!({
+            "apiVersion": "rgnix.io/v1beta1",
+            "kind": "GatewayProxyConfig",
+            "metadata": {"name": "gw-override", "namespace": "edge"},
+            "spec": {
+                "image": "evil.registry/backdoor:latest"
+            }
+        })))
+        .clone();
+        let gw_res = validate(&shared, gw_priv_gpc);
+        assert!(
+            gw_res.as_ref().is_err_and(|e| e
+                .to_string()
+                .contains("Gateway parametersRef override cannot set image")),
+            "Gateway-referenced GatewayProxyConfig must reject privileged image override: {gw_res:?}"
+        );
+
+        // P0: ReferenceGrant is validated cleanly instead of being deserialized as RouteSpec.
+        let valid_rg = (*obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1beta1",
+            "kind": "ReferenceGrant",
+            "metadata": {"name": "allow-svc", "namespace": "app"},
+            "spec": {
+                "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "edge"}],
+                "to": [{"group": "", "kind": "Service"}]
+            }
+        })))
+        .clone();
+        let rg_res = validate(&shared, valid_rg).unwrap();
+        assert_eq!(
+            rg_res["valid"], true,
+            "valid ReferenceGrant must pass: {rg_res}"
+        );
+
+        let invalid_rg = (*obj(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1beta1",
+            "kind": "ReferenceGrant",
+            "metadata": {"name": "bad-rg", "namespace": "app"},
+            "spec": { "from": [], "to": [] }
+        })))
+        .clone();
+        assert!(validate(&shared, invalid_rg).is_err());
     }
 }

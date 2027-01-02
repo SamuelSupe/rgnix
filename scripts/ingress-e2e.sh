@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ns="${1:?usage: ingress-e2e.sh dedicated-namespace [context]}"
-context="${2:-orbstack}"
+context="${2:-$(kubectl config current-context 2>/dev/null || echo orbstack)}"
+default_tag="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
 k=(kubectl --context "$context" -n "$ns")
 release=rgnix-qa
 class="$ns"
@@ -23,7 +24,7 @@ helm upgrade --install "$release" charts/rgnix --kube-context "$context" -n "$ns
   --set ingressClass="$class" --set service.type=LoadBalancer --set image.pullPolicy=Never \
   --set service.loadBalancerClass=rgnix.io/acceptance --set service.allocateLoadBalancerNodePorts=false \
   --set image.repository="${RGNIX_IMAGE_REPOSITORY:-ghcr.io/samuelsupe/rgnix}" \
-  --set image.tag="${RGNIX_IMAGE_TAG:-0.4.0}" \
+  --set image.tag="${RGNIX_IMAGE_TAG:-$default_tag}" \
   --set engine="${RGNIX_ENGINE:-}" \
   --wait --timeout 180s
 "${k[@]}" delete ingress fallback wildcard conflicting --ignore-not-found

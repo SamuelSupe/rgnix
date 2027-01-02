@@ -447,6 +447,8 @@ fn route_policy_supports_https_external_auth_custom_health_compression_levels_an
     assert_eq!(hc.timeout, std::time::Duration::from_secs(2));
     assert_eq!(hc.status, 204);
     let ext = settings.security.external.as_ref().unwrap();
-    assert_eq!(ext.url, "https://10.42.0.9:8443/verify");
+    assert_eq!(ext.url, "https://auth-svc.app.svc:8443/verify");
+    assert_eq!(ext.server_name.as_deref(), Some("auth-svc.app.svc"));
+    assert_eq!(ext.endpoints, vec!["10.42.0.9:8443".parse().unwrap()]);
     let _ = &mut k8s_res;
 }

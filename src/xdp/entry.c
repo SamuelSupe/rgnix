@@ -203,7 +203,10 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
     if (!owner || owner->magic != 0x52474e4958584433ULL || owner->abi_version != 3 || !cfg) return 2;
 #endif
     struct packet packet = {};
-    int parsed = parse_frame(ctx, &packet, cfg->encap_mode, cfg->vxlan_port ? cfg->vxlan_port : 4789);
+    u16 tunnel_port = cfg->encap_mode == 4
+        ? (cfg->geneve_port ? cfg->geneve_port : 6081)
+        : (cfg->vxlan_port ? cfg->vxlan_port : 4789);
+    int parsed = parse_frame(ctx, &packet, cfg->encap_mode, tunnel_port);
 #ifdef DISPATCHER
     int destination = dispatcher_destination(&packet);
 #else
@@ -252,7 +255,7 @@ SEC("xdp") int rgnix_xdp(struct xdp_md *ctx) {
         verdict = 4 * 4 + cfg->fragments;
     } else if (!in_scope(&packet, cfg)) {
         count(5); count(0); record_rule(1, 0, &packet); return 2;
-    } else if (cfg->ceiling_rate && !token_rate(&packet, cfg, cfg->ceiling_id, (1ULL << 24) | (1ULL << 32), ((u64)cfg->ceiling_rate << 32) | (u64)cfg->ceiling_burst)) {
+    } else if (KEYED_RATES && cfg->ceiling_rate && !token_rate(&packet, cfg, cfg->ceiling_id, (1ULL << 24) | (1ULL << 32), ((u64)cfg->ceiling_rate << 32) | (u64)cfg->ceiling_burst)) {
         verdict = 5 * 4 + 1;
     } else {
         verdict = policy(&packet, cfg);

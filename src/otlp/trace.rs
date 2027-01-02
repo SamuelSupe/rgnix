@@ -80,8 +80,10 @@ impl Trace {
     }
 
     pub fn push_custom_attribute(&mut self, key: &str, value: &str) {
-        let cap =
-            crate::runtime::env_parse_clamped("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", 8usize, 1, 256);
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| {
+            crate::runtime::env_parse_clamped("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", 128usize, 1, 256)
+        });
         if self.custom_attributes.len() < cap {
             self.custom_attributes.push(string_attribute(key, value));
         }

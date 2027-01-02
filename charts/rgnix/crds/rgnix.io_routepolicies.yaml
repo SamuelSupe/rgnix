@@ -94,19 +94,19 @@ spec:
                       properties:
                         service: { type: string }
                         percent: { type: integer, minimum: 0, maximum: 100 }
-                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                        timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 16777216 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 60000 }
                     mirrors:
                       type: array
-                      maxItems: 4
+                      maxItems: 16
                       items:
                         type: object
                         required: [service, percent]
                         properties:
                           service: { type: string }
                           percent: { type: integer, minimum: 0, maximum: 100 }
-                          maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                          timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
+                          maxBodyBytes: { type: integer, minimum: 0, maximum: 16777216 }
+                          timeoutMs: { type: integer, minimum: 1, maximum: 60000 }
                     expiresAt:
                       type: string
                       description: RFC3339 absolute expiration timestamp; after expiry traffic reverts to fallback and mirrors stop.
@@ -134,7 +134,7 @@ spec:
                           type: string
                           enum: [perReplica, cluster]
                           default: perReplica
-                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 16777216 }
                         timeout: { type: string, default: 5s }
                         newTraceId: { type: boolean, default: false }
                         allowSelfMirror: { type: boolean, default: false }
@@ -163,13 +163,15 @@ spec:
                             key: { type: string }
                     rollback:
                       type: object
-                      required: [fallback, minRequests, errorPercent, windowSeconds]
+                      required: [fallback, minRequests, windowSeconds]
                       properties:
                         fallback: { type: string }
                         minRequests: { type: integer, minimum: 1 }
-                        errorPercent: { type: integer, minimum: 1, maximum: 100 }
+                        errorPercent: { type: integer, minimum: 0, maximum: 100 }
+                        errorBasisPoints: { type: integer, minimum: 1, maximum: 10000 }
                         windowSeconds: { type: integer, minimum: 1 }
                         maxP95Ms: { type: integer, minimum: 1 }
+                        latencyPercentile: { type: integer, minimum: 50, maximum: 99 }
                     steps:
                       type: array
                       items:
@@ -237,13 +239,19 @@ spec:
                         secretName: { type: string }
                         issuer: { type: string }
                         audience: { type: string }
-                        algorithm: { type: string, enum: [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA], default: RS256 }
+                        algorithm: { type: string, minLength: 1, default: RS256 }
                     externalAuth:
                       type: object
                       required: [service]
                       properties:
                         service: { type: string }
                         timeout: { type: string, default: 3s }
+                        method: { type: string, enum: [GET, POST, HEAD], default: GET }
+                        forwardHeaders:
+                          type: array
+                          items: { type: string }
+                        caSecretRef: { type: string }
+                        serverName: { type: string }
                         responseHeaders:
                           type: array
                           items: { type: string }
@@ -346,7 +354,7 @@ spec:
                     fuel:
                       type: integer
                       minimum: 10000
-                      maximum: 1000000
+                      maximum: 100000000
                     strictNullCheck:
                       type: boolean
                       default: false
@@ -500,19 +508,19 @@ spec:
                       properties:
                         service: { type: string }
                         percent: { type: integer, minimum: 0, maximum: 100 }
-                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                        timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 16777216 }
+                        timeoutMs: { type: integer, minimum: 1, maximum: 60000 }
                     mirrors:
                       type: array
-                      maxItems: 4
+                      maxItems: 16
                       items:
                         type: object
                         required: [service, percent]
                         properties:
                           service: { type: string }
                           percent: { type: integer, minimum: 0, maximum: 100 }
-                          maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
-                          timeoutMs: { type: integer, minimum: 1, maximum: 30000 }
+                          maxBodyBytes: { type: integer, minimum: 0, maximum: 16777216 }
+                          timeoutMs: { type: integer, minimum: 1, maximum: 60000 }
                     expiresAt:
                       type: string
                       description: RFC3339 absolute expiration timestamp; after expiry traffic reverts to fallback and mirrors stop.
@@ -540,7 +548,7 @@ spec:
                           type: string
                           enum: [perReplica, cluster]
                           default: perReplica
-                        maxBodyBytes: { type: integer, minimum: 0, maximum: 1048576 }
+                        maxBodyBytes: { type: integer, minimum: 0, maximum: 16777216 }
                         timeout: { type: string, default: 5s }
                         newTraceId: { type: boolean, default: false }
                         allowSelfMirror: { type: boolean, default: false }
@@ -569,13 +577,15 @@ spec:
                             key: { type: string }
                     rollback:
                       type: object
-                      required: [fallback, minRequests, errorPercent, windowSeconds]
+                      required: [fallback, minRequests, windowSeconds]
                       properties:
                         fallback: { type: string }
                         minRequests: { type: integer, minimum: 1 }
-                        errorPercent: { type: integer, minimum: 1, maximum: 100 }
+                        errorPercent: { type: integer, minimum: 0, maximum: 100 }
+                        errorBasisPoints: { type: integer, minimum: 1, maximum: 10000 }
                         windowSeconds: { type: integer, minimum: 1 }
                         maxP95Ms: { type: integer, minimum: 1 }
+                        latencyPercentile: { type: integer, minimum: 50, maximum: 99 }
                     steps:
                       type: array
                       items:
@@ -643,13 +653,19 @@ spec:
                         secretName: { type: string }
                         issuer: { type: string }
                         audience: { type: string }
-                        algorithm: { type: string, enum: [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA], default: RS256 }
+                        algorithm: { type: string, minLength: 1, default: RS256 }
                     externalAuth:
                       type: object
                       required: [service]
                       properties:
                         service: { type: string }
                         timeout: { type: string, default: 3s }
+                        method: { type: string, enum: [GET, POST, HEAD], default: GET }
+                        forwardHeaders:
+                          type: array
+                          items: { type: string }
+                        caSecretRef: { type: string }
+                        serverName: { type: string }
                         responseHeaders:
                           type: array
                           items: { type: string }
@@ -741,7 +757,7 @@ spec:
                     fuel:
                       type: integer
                       minimum: 10000
-                      maximum: 1000000
+                      maximum: 100000000
                     strictNullCheck:
                       type: boolean
                       default: false

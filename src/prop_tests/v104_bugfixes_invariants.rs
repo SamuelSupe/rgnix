@@ -359,7 +359,11 @@ fn prop_a03_pqc_tls_policy_hot_reload_publishes_without_restart() {
         (PqcMode::Disabled, classical),
         (PqcMode::Preferred, None),
     ] {
-        let policy = TlsPolicy { pqc, groups };
+        let policy = TlsPolicy {
+            pqc,
+            groups,
+            ..Default::default()
+        };
         let mut next = base_listener.clone();
         next.tls_policy = policy.clone();
         let next_snap = RuntimeSnapshot::empty(vec![next]);
@@ -1607,7 +1611,7 @@ fn prop_a19_h2c_upgrade_filters_non_trailers_te() {
 
 #[test]
 fn prop_a20_access_log_fields_compression_sticky_and_json_null() {
-    // 20a: All 29 valid access log fields (including experiment & script fields) accepted simultaneously.
+    // 20a: All 31 valid access log fields (including experiment, git_commit, warmup & script fields) accepted simultaneously.
     let policy = AccessLogPolicy {
         fields: AccessLogPolicy::ALLOWED_FIELDS
             .iter()
@@ -1615,10 +1619,10 @@ fn prop_a20_access_log_fields_compression_sticky_and_json_null() {
             .collect(),
         ..Default::default()
     };
-    assert_eq!(policy.fields.len(), 29);
+    assert_eq!(policy.fields.len(), 31);
     policy
         .validate_fields()
-        .expect("Bug A20a: all 29 allowed access log fields must validate");
+        .expect("Bug A20a: all 31 allowed access log fields must validate");
 
     // 20b: gzip off; gzip_comp_level N keeps gzip == 0; gzip_comp_level N; gzip on sets N.
     let dir = tempfile::tempdir().unwrap();

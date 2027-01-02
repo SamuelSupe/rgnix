@@ -381,16 +381,18 @@ async fn reconcile(
                     }
                 }
                 if matches!(update.kind.as_str(), "HTTPRoute" | "GRPCRoute")
-                    && let Err(error) = crate::ingress::release::reconcile_object(
-                        client,
-                        shared,
-                        &update.kind,
-                        version_for(versions, &update.kind),
-                        &update.object,
-                        &route_policies,
-                        acquired,
-                    )
-                    .await
+                    && let Err(error) =
+                        crate::ingress::release::reconcile_object_with_field_manager(
+                            client,
+                            shared,
+                            &update.kind,
+                            version_for(versions, &update.kind),
+                            &update.object,
+                            &route_policies,
+                            acquired,
+                            options.field_manager.as_deref(),
+                        )
+                        .await
                 {
                     log::warn!(
                         "Gateway rollout {} {}: {error:#}",

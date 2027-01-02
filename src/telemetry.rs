@@ -1137,6 +1137,8 @@ mod tests {
                     pair_id: "-",
                     script_decision: "-",
                     script_reason: "-",
+                    git_commit: "-",
+                    warmup: false,
                 }),
             );
         }

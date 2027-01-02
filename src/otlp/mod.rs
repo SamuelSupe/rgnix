@@ -31,47 +31,58 @@ const DEFAULT_MAX_BATCH_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 fn max_record_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_OTLP_MAX_RECORD_BYTES",
-        DEFAULT_MAX_RECORD_BYTES,
-        4 * 1024,
-        1024 * 1024,
-    )
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_OTLP_MAX_RECORD_BYTES",
+            DEFAULT_MAX_RECORD_BYTES,
+            4 * 1024,
+            1024 * 1024,
+        )
+    })
 }
 
 fn max_batch_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_OTLP_MAX_BATCH_BYTES",
-        DEFAULT_MAX_BATCH_BYTES,
-        64 * 1024,
-        16 * 1024 * 1024,
-    )
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_OTLP_MAX_BATCH_BYTES",
+            DEFAULT_MAX_BATCH_BYTES,
+            64 * 1024,
+            16 * 1024 * 1024,
+        )
+    })
 }
 
 fn max_response_bytes() -> usize {
-    crate::runtime::env_parse_clamped(
-        "RGNIX_OTLP_MAX_RESPONSE_BYTES",
-        DEFAULT_MAX_RESPONSE_BYTES,
-        4 * 1024,
-        4 * 1024 * 1024,
-    )
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped(
+            "RGNIX_OTLP_MAX_RESPONSE_BYTES",
+            DEFAULT_MAX_RESPONSE_BYTES,
+            4 * 1024,
+            4 * 1024 * 1024,
+        )
+    })
 }
 
 fn shutdown_timeout() -> Duration {
-    Duration::from_secs(crate::runtime::env_parse_clamped(
-        "RGNIX_OTLP_SHUTDOWN_TIMEOUT_SECS",
-        5u64,
-        1,
-        120,
-    ))
+    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_secs(*VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_OTLP_SHUTDOWN_TIMEOUT_SECS", 5u64, 1, 120)
+    }))
 }
 
 fn max_retries() -> u32 {
-    crate::runtime::env_parse_clamped("RGNIX_OTLP_MAX_RETRIES", 2u32, 0, 10)
+    static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| crate::runtime::env_parse_clamped("RGNIX_OTLP_MAX_RETRIES", 2u32, 0, 10))
 }
 
 fn retry_base_ms() -> u64 {
-    crate::runtime::env_parse_clamped("RGNIX_OTLP_RETRY_BASE_MS", 200u64, 10, 10_000)
+    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        crate::runtime::env_parse_clamped("RGNIX_OTLP_RETRY_BASE_MS", 200u64, 10, 10_000)
+    })
 }
 
 crate::telemetry::define_metrics! {

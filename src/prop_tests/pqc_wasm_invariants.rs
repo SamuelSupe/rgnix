@@ -246,6 +246,7 @@ fn prop_bug1_ingress_tls_policy_propagation_and_conflict_fail_closed() {
                 Some(TlsPolicy {
                     pqc: p.map(|s| PqcMode::parse(s).unwrap()).unwrap_or_default(),
                     groups: g.and_then(|s| TlsPolicy::parse_groups_list(s).unwrap()),
+                    ..Default::default()
                 })
             };
             let pol_a = parse_expected(inp.a_pqc.as_deref(), inp.a_groups.as_deref());
@@ -805,6 +806,7 @@ fn prop_invariant_tls_pqc_no_downgrade_and_bounded_cardinality() {
             let policy = TlsPolicy {
                 pqc: inp.pqc,
                 groups: inp.groups.clone(),
+                ..Default::default()
             };
             let eff = policy.effective_groups();
             let valid = policy.validate(inp.for_h3);

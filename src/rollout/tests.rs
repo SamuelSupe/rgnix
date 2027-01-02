@@ -547,3 +547,86 @@ fn cohort_hashing_preserves_current_stage_assignments_when_later_stage_has_large
         );
     }
 }
+
+#[test]
+fn rollout_window_sizes_sample_cap_to_high_min_requests() {
+    let min_req = 10_050u64;
+    let policy = Policy::parse(
+        &serde_json::json!({
+            "revision": "high-min-req",
+            "backends": [
+                {"service": "stable", "weight": 90},
+                {"service": "canary", "weight": 10}
+            ],
+            "rollback": {
+                "fallback": "stable",
+                "min_requests": min_req,
+                "error_percent": 50,
+                "window_seconds": 60
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = Rollouts::default().get(
+        "ns/high-min-req",
+        "uid-high-min",
+        policy,
+        BTreeMap::from([
+            ("stable".into(), "stable".into()),
+            ("canary".into(), "canary".into()),
+        ]),
+    );
+    let (stage, epoch) = state.observation_window();
+    for _ in 0..(min_req - 1) {
+        assert!(
+            !state.completed_in_window("canary", true, Duration::from_millis(5), stage, epoch,)
+        );
+    }
+    assert!(!state.rolled_back());
+    assert!(state.completed_in_window("canary", true, Duration::from_millis(5), stage, epoch,));
+    assert!(state.rolled_back());
+}
+
+#[test]
+fn rollback_error_basis_points_supports_sub_percent_slo_thresholds() {
+    let policy = Policy::parse(
+        &serde_json::json!({
+            "revision": "sub-pct-1",
+            "backends": [
+                {"service": "stable", "weight": 50},
+                {"service": "canary", "weight": 50}
+            ],
+            "rollback": {
+                "fallback": "stable",
+                "min_requests": 200,
+                "error_basis_points": 50,
+                "window_seconds": 60
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        policy
+            .rollback
+            .as_ref()
+            .unwrap()
+            .effective_error_basis_points(),
+        50
+    );
+    let state = Rollouts::default().get(
+        "ns/subpct",
+        "uid-sub",
+        policy,
+        BTreeMap::from([
+            ("stable".into(), "stable".into()),
+            ("canary".into(), "canary".into()),
+        ]),
+    );
+    for _ in 0..199 {
+        assert!(!state.completed("canary", false, Duration::from_millis(5), 0));
+    }
+    assert!(state.completed("canary", true, Duration::from_millis(5), 0));
+    assert!(state.rolled_back());
+}

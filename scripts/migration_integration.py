@@ -68,8 +68,9 @@ with tempfile.TemporaryDirectory() as temporary:
     passed("unmapped authentication is never silently dropped")
     ingress["metadata"].pop("annotations"); ingress["spec"]["rules"][0]["host"] = "*.example.test"
     manifest.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [ingress, service]}))
-    assert not run("migrate", "ingress", "-f", manifest, success=False)["compatible"]
-    passed("wildcard conversion cannot widen hostname access")
+    wild = run("migrate", "ingress", "-f", manifest)
+    assert wild["compatible"] and any(f["severity"] == "review" and "*.example.test" in f["message"] for f in wild["findings"]), wild
+    passed("wildcard conversion migrates with explicit multi-label review warning")
     ingress["spec"]["rules"][0].pop("host")
     ingress["spec"]["defaultBackend"] = {"service": {"name": "app", "port": {"number": 8080}}}
     manifest.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [ingress, service]}))

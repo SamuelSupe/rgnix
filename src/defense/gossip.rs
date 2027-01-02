@@ -177,8 +177,9 @@ pub(crate) fn canary_prefix() -> &'static str {
         .get_or_init(|| {
             std::env::var("RGNIX_DEFENSE_CANARY_PREFIX")
                 .ok()
+                .map(|s| s.trim().to_owned())
                 .filter(|s| {
-                    s.len() <= 24
+                    (2..=24).contains(&s.len())
                         && s.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 })
@@ -187,10 +188,19 @@ pub(crate) fn canary_prefix() -> &'static str {
         .as_str()
 }
 
-/// Mints a stateless HMAC-SHA256 signed canary cookie value: `cnry_<ts12>_<nonce16>_<mac16>`.
+/// Mints a stateless HMAC-SHA256 signed canary cookie value: `<prefix><ts12>_<nonce16>_<mac16>`.
 pub fn sign_canary_token(secret: &[u8; 32], cookie_name: &str, now_unix: u64) -> String {
+    sign_canary_token_with_prefix(secret, cookie_name, now_unix, canary_prefix())
+}
+
+pub fn sign_canary_token_with_prefix(
+    secret: &[u8; 32],
+    cookie_name: &str,
+    now_unix: u64,
+    prefix: &str,
+) -> String {
     let nonce: u64 = rand::random();
-    sign_canary_token_with_nonce(secret, cookie_name, now_unix, nonce)
+    sign_canary_token_with_nonce_and_prefix(secret, cookie_name, now_unix, nonce, prefix)
 }
 
 #[inline]
@@ -209,6 +219,16 @@ pub fn sign_canary_token_with_nonce(
     now_unix: u64,
     nonce: u64,
 ) -> String {
+    sign_canary_token_with_nonce_and_prefix(secret, cookie_name, now_unix, nonce, canary_prefix())
+}
+
+pub fn sign_canary_token_with_nonce_and_prefix(
+    secret: &[u8; 32],
+    cookie_name: &str,
+    now_unix: u64,
+    nonce: u64,
+    prefix: &str,
+) -> String {
     let ts = now_unix.min(MAX_CANARY_TS);
     let mut ts_buf = [0u8; 12];
     let mut nonce_buf = [0u8; 16];
@@ -221,7 +241,6 @@ pub fn sign_canary_token_with_nonce(
     let mac_u64 = u64::from_be_bytes(mac[..8].try_into().unwrap());
     let mut mac_buf = [0u8; 16];
     fmt_hex_lower(mac_u64, &mut mac_buf);
-    let prefix = canary_prefix();
     let mut out = String::with_capacity(prefix.len() + 12 + 1 + 16 + 1 + 16);
     out.push_str(prefix);
     out.push_str(std::str::from_utf8(&ts_buf).unwrap());
@@ -240,7 +259,24 @@ pub fn verify_canary_token(
     now_unix: u64,
     max_age_secs: u64,
 ) -> bool {
-    let prefix = canary_prefix();
+    verify_canary_token_with_prefix(
+        secret,
+        cookie_name,
+        token,
+        now_unix,
+        max_age_secs,
+        canary_prefix(),
+    )
+}
+
+pub fn verify_canary_token_with_prefix(
+    secret: &[u8; 32],
+    cookie_name: &str,
+    token: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+    prefix: &str,
+) -> bool {
     let Some(rest) = token.strip_prefix(prefix) else {
         return false;
     };
@@ -302,6 +338,11 @@ pub enum GossipEvent {
         ip: IpKey,
         route_hash: Option<u64>,
     },
+    ClearDiscriminator {
+        ip: Option<IpKey>,
+        disc: u64,
+        route_hash: Option<u64>,
+    },
     ClearAll,
 }
 
@@ -328,6 +369,14 @@ fn encode_event_payload(dst: &mut [u8; 36], event: GossipEvent) {
         GossipEvent::ClearIp { ip, route_hash } => match route_hash {
             None => (2u8, 0, 0, 0, 0, 0, Some(ip), 0),
             Some(rh) => (3u8, 1, 0, 0, 0, rh, Some(ip), 0),
+        },
+        GossipEvent::ClearDiscriminator {
+            ip,
+            disc,
+            route_hash,
+        } => match route_hash {
+            None => (5u8, 0, 0, 0, 0, 0, ip, disc),
+            Some(rh) => (6u8, 1, 0, 0, 0, rh, ip, disc),
         },
         GossipEvent::ClearAll => (4u8, 0, 0, 0, 0, 0, None, 0),
     };
@@ -380,15 +429,7 @@ fn decode_event_payload_ext(
         ))),
         6 => {
             let p64 = u64::from_be_bytes(src[20..28].try_into().unwrap());
-            let local_prefix = super::taint::taint_ipv6_prefix();
-            if local_prefix < 64 {
-                Some(IpKey::from_ip_with_v6_prefix(
-                    IpAddr::V6(std::net::Ipv6Addr::from(u128::from(p64) << 64)),
-                    local_prefix,
-                ))
-            } else {
-                Some(IpKey::V6Prefix64(p64))
-            }
+            Some(IpKey::V6Prefix64(p64))
         }
         7 => {
             let ext = ext.ok_or(DecodeError::Malformed)?;
@@ -429,6 +470,16 @@ fn decode_event_payload_ext(
             route_hash: Some(route_hash),
         }),
         4 => Ok(GossipEvent::ClearAll),
+        5 if disc != 0 => Ok(GossipEvent::ClearDiscriminator {
+            ip,
+            disc,
+            route_hash: None,
+        }),
+        6 if disc != 0 => Ok(GossipEvent::ClearDiscriminator {
+            ip,
+            disc,
+            route_hash: Some(route_hash),
+        }),
         _ => Err(DecodeError::Malformed),
     }
 }
@@ -449,6 +500,10 @@ pub fn encode_wire_packet(
         }
         | GossipEvent::ClearIp {
             ip: IpKey::V6Masked(addr, prefix),
+            ..
+        }
+        | GossipEvent::ClearDiscriminator {
+            ip: Some(IpKey::V6Masked(addr, prefix)),
             ..
         } => Some((addr, prefix)),
         _ => None,
@@ -1015,7 +1070,9 @@ impl GossipReplayCache {
     /// Returns `true` if `packet` has not been observed within the replay window (and records it),
     /// or `false` if it is a replay. Supports both `RGT2` (96B) and legacy `RGT1` (88B).
     pub fn check_and_insert(&mut self, raw_packet: &[u8], now: Instant) -> bool {
-        if raw_packet.len() == GOSSIP_PACKET_LEN && raw_packet[0..4] == GOSSIP_MAGIC {
+        if (raw_packet.len() == GOSSIP_PACKET_LEN && raw_packet[0..4] == GOSSIP_MAGIC)
+            || (raw_packet.len() == GOSSIP_EXT_PACKET_LEN && raw_packet[0..4] == GOSSIP_EXT_MAGIC)
+        {
             let origin_id = u64::from_be_bytes(raw_packet[12..20].try_into().unwrap());
             let seq = u64::from_be_bytes(raw_packet[20..28].try_into().unwrap());
             return self.check_and_insert_seq(origin_id, seq, now);
@@ -1052,6 +1109,15 @@ fn configured_wire_mode() -> GossipWireMode {
 }
 
 /// Runs the authenticated UDP taint gossip send/receive loop until `shutdown` fires.
+pub(crate) fn peer_liveness_ttl() -> Duration {
+    Duration::from_millis(crate::runtime::env_parse_clamped(
+        "RGNIX_GOSSIP_PEER_TTL_MS",
+        DEFAULT_PEER_LIVENESS_TTL.as_millis() as u64,
+        150,
+        300_000,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gossip_loop(
     socket: UdpSocket,
@@ -1088,12 +1154,7 @@ pub async fn run_gossip_loop_with_rate_limiter(
         crate::runtime::env_parse_clamped("RGNIX_RATELIMIT_GOSSIP_FLUSH_MS", 100u64, 20, 2000);
     let heartbeat_ms =
         crate::runtime::env_parse_clamped("RGNIX_GOSSIP_HEARTBEAT_MS", 5_000u64, 50, 60_000);
-    let peer_ttl_ms = crate::runtime::env_parse_clamped(
-        "RGNIX_GOSSIP_PEER_TTL_MS",
-        DEFAULT_PEER_LIVENESS_TTL.as_millis() as u64,
-        150,
-        300_000,
-    );
+    let peer_ttl = peer_liveness_ttl();
     run_gossip_loop_with_intervals(
         socket,
         secret,
@@ -1107,7 +1168,7 @@ pub async fn run_gossip_loop_with_rate_limiter(
         shutdown,
         Duration::from_millis(flush_ms),
         Duration::from_millis(heartbeat_ms),
-        Duration::from_millis(peer_ttl_ms),
+        peer_ttl,
     )
     .await;
 }
@@ -1338,6 +1399,24 @@ pub(crate) async fn run_gossip_loop_with_intervals(
                         } else {
                             legacy_v1_peers.remove(&src_ip);
                         }
+                        let normalize_ip = |ip: IpKey| -> IpKey {
+                            let local_prefix = super::taint::taint_ipv6_prefix();
+                            match ip {
+                                IpKey::V6Prefix64(p64) if local_prefix < 64 => {
+                                    IpKey::from_ip_with_v6_prefix(
+                                        IpAddr::V6(std::net::Ipv6Addr::from(u128::from(p64) << 64)),
+                                        local_prefix,
+                                    )
+                                }
+                                IpKey::V6Masked(addr, prefix) if prefix > local_prefix => {
+                                    IpKey::from_ip_with_v6_prefix(
+                                        IpAddr::V6(std::net::Ipv6Addr::from(addr)),
+                                        local_prefix,
+                                    )
+                                }
+                                other => other,
+                            }
+                        };
                         match decoded.event {
                             GossipEvent::Record {
                                 scope,
@@ -1352,13 +1431,33 @@ pub(crate) async fn run_gossip_loop_with_intervals(
                                     u64::from(ttl_secs).clamp(1, MAX_TAINT_TTL.as_secs()),
                                 );
                                 taint.apply_remote_record(
-                                    scope, route_hash, ip, disc, level, score, ttl, now_inst,
+                                    scope,
+                                    route_hash,
+                                    normalize_ip(ip),
+                                    disc,
+                                    level,
+                                    score,
+                                    ttl,
+                                    now_inst,
                                 );
                                 sync_gauges();
                                 inc("received", "ok");
                             }
                             GossipEvent::ClearIp { ip, route_hash } => {
-                                taint.clear_ip_key_local(ip, route_hash);
+                                taint.clear_ip_key_local(normalize_ip(ip), route_hash);
+                                sync_gauges();
+                                inc("received", "ok");
+                            }
+                            GossipEvent::ClearDiscriminator {
+                                ip,
+                                disc,
+                                route_hash,
+                            } => {
+                                taint.clear_discriminator_local(
+                                    ip.map(normalize_ip),
+                                    disc,
+                                    route_hash,
+                                );
                                 sync_gauges();
                                 inc("received", "ok");
                             }

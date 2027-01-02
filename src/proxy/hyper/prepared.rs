@@ -643,7 +643,12 @@ impl Prepared {
             if let Some(idle_timeout) = quic_idle_timeout {
                 let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
                     Some(config) => config.clone(),
-                    None => super::h3_tls::config(certificates, listener, idle_timeout)?,
+                    None => super::h3_tls::config(
+                        certificates,
+                        listener,
+                        idle_timeout,
+                        snapshot.acme_state.clone(),
+                    )?,
                 };
                 quic.insert(listener.address, config);
             }

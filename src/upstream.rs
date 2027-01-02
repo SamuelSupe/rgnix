@@ -28,6 +28,54 @@ impl Protocol {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "PascalCase")]
+pub enum SubjectAltName {
+    Hostname {
+        hostname: String,
+    },
+    #[serde(rename = "URI")]
+    Uri {
+        uri: String,
+    },
+}
+
+impl SubjectAltName {
+    /// RFC 6125 single-label DNS wildcard match against a certificate DNS SAN.
+    fn dns_san_matches(cert_dns: &str, expected: &str) -> bool {
+        if cert_dns.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        if let Some(suffix) = cert_dns.strip_prefix("*.") {
+            // Single non-empty left-most label in `expected` followed by `.{suffix}`.
+            if let Some((first_label, rest)) = expected.split_once('.') {
+                return !first_label.is_empty() && rest.eq_ignore_ascii_case(suffix);
+            }
+        }
+        false
+    }
+
+    pub fn matches_x509(&self, cert: &openssl::x509::X509Ref) -> bool {
+        let Some(sans) = cert.subject_alt_names() else {
+            return false;
+        };
+        match self {
+            Self::Hostname { hostname } => sans
+                .iter()
+                .filter_map(|gn| gn.dnsname())
+                .any(|dns| Self::dns_san_matches(dns, hostname)),
+            Self::Uri { uri } => sans
+                .iter()
+                .filter_map(|gn| gn.uri())
+                .any(|cert_uri| cert_uri == uri),
+        }
+    }
+
+    pub fn matches_any_x509(expected: &[Self], cert: &openssl::x509::X509Ref) -> bool {
+        expected.iter().any(|san| san.matches_x509(cert))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Transport {
     pub protocol: Protocol,
@@ -42,6 +90,8 @@ pub struct Transport {
     ca_digest: [u8; 32],
     #[serde(default)]
     pub tls_policy: crate::tls_policy::TlsPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_alt_names: Vec<SubjectAltName>,
 }
 /// Strictly validates a configured upstream TLS server name (`upstream-server-name`,
 /// `RoutePolicy.spec.upstream.serverName`, `proxy_ssl_name`) as a non-wildcard DNS hostname.
@@ -140,9 +190,11 @@ impl Transport {
         // Always reuse our cached native root store via `rustls_client_config` instead of
         // letting reqwest synchronously reload OS CA bundles on Tokio worker threads, and
         // configure ALPN explicitly so HTTP/2 works under all TLS policies.
-        let mut tls_config = self
-            .tls_policy
-            .rustls_client_config(self.ca_pem.as_deref(), self.identity_pem.as_ref())?;
+        let mut tls_config = self.tls_policy.rustls_client_config_with_sans(
+            self.ca_pem.as_deref(),
+            self.identity_pem.as_ref(),
+            &self.subject_alt_names,
+        )?;
         tls_config.alpn_protocols = match self.protocol {
             Protocol::Http1 => vec![b"http/1.1".to_vec()],
             Protocol::Http2 => vec![b"h2".to_vec()],
@@ -168,6 +220,7 @@ impl Transport {
         self.identity_digest.hash(&mut hash);
         self.protocol.versions().hash(&mut hash);
         self.tls_policy.hash(&mut hash);
+        self.subject_alt_names.hash(&mut hash);
         hash.finish()
     }
 }
@@ -192,6 +245,7 @@ mod tests {
         required.tls_policy = TlsPolicy {
             pqc: PqcMode::Required,
             groups: None,
+            ..Default::default()
         };
         assert_ne!(base.pool_key(), required.pool_key());
         assert!(required.client_builder().unwrap().build().is_ok());

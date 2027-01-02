@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.3.8.md"><img height="17" src="https://img.shields.io/badge/release-v2.3.8-86081b?style=flat-square&amp;labelColor=570312" alt="v2.3.8"></a>
+  <a href="docs/releases/v2.4.0.md"><img height="17" src="https://img.shields.io/badge/release-v2.4.0-86081b?style=flat-square&amp;labelColor=570312" alt="v2.4.0"></a>
   <a href="Cargo.toml"><img height="17" src="https://img.shields.io/badge/Rust-2024-86081b?style=flat-square&amp;labelColor=570312" alt="Rust 2024 edition"></a>
   <a href="LICENSE"><img height="17" src="https://img.shields.io/badge/license-Apache_2.0-86081b?style=flat-square&amp;labelColor=570312" alt="Apache 2.0"></a>
   <a href="https://github.com/SamuelSupe/rgnix/actions/workflows/ci.yml"><img height="17" src="https://img.shields.io/github/actions/workflow/status/SamuelSupe/rgnix/ci.yml?branch=main&amp;label=CI&amp;style=flat-square&amp;labelColor=570312&amp;color=86081b" alt="CI"></a>
@@ -36,9 +36,9 @@
 
 ## Quick start
 
-Download the [v2.3.8 release](https://github.com/SamuelSupe/rgnix/releases/tag/v2.3.8) for Linux amd64 or arm64. Follow the [installation guide](docs/install-binary.en.md) to verify the archive against `SHA256SUMS` and start the example server.
+Download the [v2.4.0 release](https://github.com/SamuelSupe/rgnix/releases/tag/v2.4.0) for Linux amd64 or arm64. Follow the [installation guide](docs/install-binary.en.md) to verify the archive against `SHA256SUMS` and start the example server.
 
-For Kubernetes, use the signed image `ghcr.io/samuelsupe/rgnix:2.3.8` and chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` version `2.3.8`. The commands below use paths relative to the repository root.
+For Kubernetes, use the signed image `ghcr.io/samuelsupe/rgnix:2.4.0` and chart `oci://ghcr.io/samuelsupe/rgnix/charts/rgnix` version `2.4.0`. The commands below use paths relative to the repository root.
 
 ### Option 1: Kubernetes Gateway API (Single-Gateway or Multi-Gateway Operator)
 
@@ -51,7 +51,7 @@ kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_securitypolicies.yaml
 kubectl apply --server-side -f charts/rgnix/crds/rgnix.io_gatewayproxyconfigs.yaml
 
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.3.8 -n edge --create-namespace \
+  --version 2.4.0 -n edge --create-namespace \
   --set mode=gateway \
   --set gateway.className=edge \
   --set shutdown.enabled=true \
@@ -232,7 +232,7 @@ Install [`editors/vscode-rgl/`](editors/vscode-rgl/) in VS Code for TextMate hig
 <summary><strong>Gateway, Operator, and standalone proxy</strong></summary>
 
 ```text
-rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.3.8 --service-type LoadBalancer
+rgnix operator --data-plane-image ghcr.io/samuelsupe/rgnix:2.4.0 --service-type LoadBalancer
 rgnix gateway  --gateway ns/name --publish-service ns/svc [--gateway-extra-ports tls:8443=18443,tcp:5432=15432]
 rgnix ingress  --ingress-class rgnix --publish-service ns/svc [--cache-dir DIR]
 rgnix serve    -c nginx.conf [--admin 127.0.0.1:9090] [--threads 2]  # Admin embedded Web Console at /ui
@@ -315,14 +315,14 @@ rgnix xdp      compile|check|run|status|rollback|detach ...
 | **Proxy, Caching & Migration** | [NGINX Compatibility](docs/compatibility.en.md) · [Proxy Cache & Buffering](docs/proxy-cache.en.md) · [Request Buffering & Retries](docs/proxy-request.en.md) · [Rate-Limit Scope & RLS](docs/shared-rate-limits.en.md) · [Migration Tools](docs/migration.md) |
 | **Operations & Observability** | [Deployment & Helm](docs/deployment.en.md) · [Traffic Policies](docs/product-features.en.md) · [OTLP Logs](docs/otlp.en.md) · [Tracing](docs/tracing.en.md) · [Log Rotation](docs/log-rotation.en.md) · [Metrics](docs/metrics.en.md) · [Publication Gates](docs/publication.en.md) |
 | **TLS and Wasm delivery** | [Hybrid post-quantum TLS](docs/tls-pqc.en.md) · [Wasm plugin delivery](docs/route-policy.md#wasm-plugin-delivery) |
-| **Performance** | [v2.3.1 vs NGINX](docs/validation-rgnix-2.3.1-nginx-2026-12-28.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
+| **Performance** | [v2.4.0 vs NGINX & Envoy](docs/validation-rgnix-2.4.0-nginx-2027-01-02.md) · [v2.3.1 vs NGINX](docs/validation-rgnix-2.3.1-nginx-2026-12-28.md) · [v1.0.0 vs NGINX Benchmark](docs/validation-rgnix-1.0-nginx-2026-12-08.md) · [Performance](docs/performance.md) · [Production Readiness](docs/production-readiness.en.md) |
 | **Optional Linux Add-ons** | [RGL XDP Packet Policies](docs/xdp.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) |
-| **Releases** | [v2.3.8 Release Notes](docs/releases/v2.3.8.md) · [Rust Library Extensions](docs/library-extensions.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) |
+| **Releases** | [v2.4.0 Release Notes](docs/releases/v2.4.0.md) · [Rust Library Extensions](docs/library-extensions.md) · [Upgrade to 2.0](docs/upgrade-2.0.md) · [Changelog](CHANGELOG.md) |
 
 <details>
 <summary><strong>Previous release notes</strong></summary>
 
-[v2.3.7](docs/releases/v2.3.7.md) · [v2.3.6](docs/releases/v2.3.6.md) · [v2.3.5](docs/releases/v2.3.5.md) · [v2.3.4](docs/releases/v2.3.4.md) · [v2.3.3](docs/releases/v2.3.3.md) · [v2.3.2](docs/releases/v2.3.2.md) · [v2.3.1](docs/releases/v2.3.1.md) · [v2.3.0](docs/releases/v2.3.0.md) · [v2.2.1](docs/releases/v2.2.1.md) · [v2.2.0](docs/releases/v2.2.0.md) · [v2.1.2](docs/releases/v2.1.2.md) · [v2.1.1](docs/releases/v2.1.1.md) · [v2.1.0](docs/releases/v2.1.0.md) · [v2.0.0](docs/releases/v2.0.0.md) · [v1.1.0](docs/releases/v1.1.0.md) · [v1.0.4](docs/releases/v1.0.4.md) · [v1.0.0](docs/releases/v1.0.0.md)
+[v2.3.8](docs/releases/v2.3.8.md) · [v2.3.7](docs/releases/v2.3.7.md) · [v2.3.6](docs/releases/v2.3.6.md) · [v2.3.5](docs/releases/v2.3.5.md) · [v2.3.4](docs/releases/v2.3.4.md) · [v2.3.3](docs/releases/v2.3.3.md) · [v2.3.2](docs/releases/v2.3.2.md) · [v2.3.1](docs/releases/v2.3.1.md) · [v2.3.0](docs/releases/v2.3.0.md) · [v2.2.1](docs/releases/v2.2.1.md) · [v2.2.0](docs/releases/v2.2.0.md) · [v2.1.2](docs/releases/v2.1.2.md) · [v2.1.1](docs/releases/v2.1.1.md) · [v2.1.0](docs/releases/v2.1.0.md) · [v2.0.0](docs/releases/v2.0.0.md) · [v1.1.0](docs/releases/v1.1.0.md) · [v1.0.4](docs/releases/v1.0.4.md) · [v1.0.0](docs/releases/v1.0.0.md)
 
 </details>
 

@@ -176,12 +176,15 @@ pub fn validate(bytes: &[u8], abi: PluginAbi) -> Result<ModuleInspection> {
             Payload::MemorySection(memories) => {
                 memories_count = memories.count();
                 ensure!(memories_count <= 1, "Wasm exceeds one memory");
+                let max_mem_bytes = super::engine::wasm_memory_limit_bytes();
+                let max_pages = (max_mem_bytes / 65_536).max(1) as u64;
                 for memory in memories {
                     let memory = memory?;
                     initial_memory_pages = memory.initial;
                     ensure!(
-                        !memory.memory64 && !memory.shared && memory.initial <= 128,
-                        "Wasm requires unshared 32-bit memory at most 8 MiB"
+                        !memory.memory64 && !memory.shared && memory.initial <= max_pages,
+                        "Wasm requires unshared 32-bit memory at most {} bytes ({max_pages} pages)",
+                        max_mem_bytes
                     );
                 }
             }

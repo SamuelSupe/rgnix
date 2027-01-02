@@ -469,6 +469,7 @@ pub fn open_route(settings: &Settings, path: &str, prefix: &str) -> io::Result<O
         let candidate = match candidate.as_str() {
             "$uri" => mapped.to_string(),
             "$uri/" => format!("{}/", mapped.trim_end_matches('/')),
+            other if other.contains("$uri") => other.replace("$uri", &mapped),
             _ => candidate.clone(),
         };
         let candidate = super::normalize_decoded_path(&candidate)

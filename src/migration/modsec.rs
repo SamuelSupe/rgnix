@@ -135,8 +135,6 @@ fns! {
     fn parse_acts(acts: St<'_>, full: bool, rs_mask: u8) -> Acts<'_> => {
         let (mut r, mut kb, mut vb, mut sb) = (Acts(None, 2, 0, 2, 0, vec![], (None, None)), [0u8; 16], [0u8; 64], [0u8; 40]);
         each_act(acts, |a| {
-            let (ab, b0) = (a.as_bytes(), a.as_bytes()[0] | 0x20);
-            if full && (matches!(b0, b'm' | b'd' | b'b' | b'n' | b'l' | b'u' | b'v') || (b0 == b's' && ab.get(1).is_none_or(|&x| (x | 0x20) != b'k')) || (rs_mask == 0xff && b0 == b't' && ab.get(1).is_some_and(|&x| (x | 0x20) == b'a'))) { return; }
             let (k, rv) = a.split_once(':').map_or((a, None), |(k, v)| (k, Some(unq(v))));
             match (lc(k, &mut kb), rv) {
                 ("id", Some(v)) => r.0 = Some(v),
@@ -150,8 +148,21 @@ fns! {
                 ("t", Some(v)) if v.eq_ignore_ascii_case("lowercase") => r.2 |= 2,
                 ("severity", Some(v)) if !full => r.3 = tbl(SEVS, lc(v, &mut vb), false).map_or(4, |i| i.as_bytes()[0] - b'0'),
                 ("tag", Some(v)) if rs_mask != 0xff => {
-                    let s = if v.bytes().any(|x| x.is_ascii_uppercase()) { lc(v, &mut vb) } else { v };
-                    r.4 |= tbl(TAGS, s.strip_prefix("attack-").unwrap_or(s), true).map_or(0, |b| 1 << (b.as_bytes()[0] - b'0'));
+                    let owned;
+                    let s = if v.bytes().any(|x| x.is_ascii_uppercase()) {
+                        owned = v.to_ascii_lowercase();
+                        owned.as_str()
+                    } else {
+                        v
+                    };
+                    let norm = s.strip_prefix("attack-").unwrap_or(s);
+                    for entry in TAGS.split('|') {
+                        if let Some((needle, bit)) = entry.split_once(':')
+                            && norm.contains(needle)
+                        {
+                            r.4 |= 1 << (bit.as_bytes()[0] - b'0');
+                        }
+                    }
                 }
                 (kl @ ("ctl" | "setvar"), Some(v)) => {
                     let (ck, cv) = v.split_once('=').unwrap_or(("", ""));
@@ -184,6 +195,9 @@ impl Parser {
     fns! {
         fn n(&mut self, rev: bool, id: Option<St>, m: impl Into<Cow<'static, str>>) => {
             self.o.findings.push(ModSecFinding { severity: ["warning", "review"][rev as usize], line: self.fl.3, message: m.into(), rule_id: id.map(str::to_owned) });
+        };
+        fn blocker(&mut self, id: Option<St>, m: impl Into<Cow<'static, str>>) => {
+            self.o.findings.push(ModSecFinding { severity: "blocker", line: self.fl.3, message: m.into(), rule_id: id.map(str::to_owned) });
         };
         fn flush_rx(&mut self) => {
             let (pend, sv, mut bad) = (std::mem::take(&mut self.pend), self.fl.3, Vec::new());
@@ -297,7 +311,7 @@ impl Parser {
         fn feed(&mut self, line: usize, mut rest: St) => {
             self.fl.3 = line;
             let Ok(Some(d0)) = next_tok(&mut rest) else {
-                if !rest.trim_ascii().is_empty() { self.o.parsed_directives += 1; self.n(false, None, "Unclosed quote"); }
+                if !rest.trim_ascii().is_empty() { self.o.parsed_directives += 1; self.blocker(None, "Unclosed quote"); }
                 return;
             };
             self.o.parsed_directives += 1;
@@ -311,13 +325,14 @@ impl Parser {
                     return;
                 }
             }
-            let Ok(t1) = next_tok(&mut rest) else { return self.n(false, None, "Unclosed quote"); };
+            let Ok(t1) = next_tok(&mut rest) else { return self.blocker(None, "Unclosed quote"); };
             match (dl, t1) {
                 ("secrule", v) => match (v, next_tok(&mut rest), next_tok(&mut rest)) {
                     (Some(v), Ok(Some(op)), Ok(ac)) => {
                         let a = parse_acts(ac.as_deref().unwrap_or(""), self.fl.5, self.fl.0);
                         if let Err(m) = self.eval_rule(&v, &op, &a) { self.n(true, a.0, m); }
                     }
+                    (_, Err(()), _) | (_, _, Err(())) => self.blocker(None, "Unclosed quote"),
                     _ => self.n(false, None, "Malformed SecRule"),
                 },
                 ("secaction", Some(raw)) => {
@@ -365,7 +380,7 @@ impl Parser {
                     }
                 }
                 ("secruleupdatetargetbyid", None) => {}
-                ("include" | "includeoptional", v) => self.n(true, None, format!("Include `{}` skipped", v.as_deref().unwrap_or(""))),
+                ("include" | "includeoptional", v) => self.blocker(None, format!("Unresolved Include `{}` skipped; inline included rules or pass --allow-partial", v.as_deref().unwrap_or(""))),
                 (d, None) if has("secaction|secdefaultaction|secruleengine|secruleremovebyid", d) => {}
                 (d, _) if has(NOTED, d) => self.n(false, None, format!("Noted `{d0}`")),
                 _ => self.n(false, None, format!("Ignored `{d0}`")),
@@ -390,7 +405,7 @@ fns! {
         if !acc.is_empty() { p.feed(start, &acc); }
         p.flush_rx();
         for (i, &s) in ALL_RULESETS.iter().enumerate() { if p.fl.0 & (1 << i) != 0 { p.o.rulesets.insert(s.to_owned()); } }
-        if p.cap.0 > 0 { p.fl.3 = p.cap.1; p.n(true, None, format!("customRules cap ({}); skipped {}", max_custom_rules(), p.cap.0)); }
+        if p.cap.0 > 0 { p.fl.3 = p.cap.1; p.blocker(None, format!("customRules cap ({}); dropped {} rules (raise RGNIX_WAF_MAX_CUSTOM_RULES or pass --allow-partial)", max_custom_rules(), p.cap.0)); }
         p.o
     };
     pub(crate) fn build_security_policy_manifest(t: &Tr, n: St, s: St, k: St, g: St, o: bool) -> Value => {
@@ -406,17 +421,68 @@ fns! {
         _ = s.as_object_mut().and_then(|o| o.remove("targetRefs"));
         serde_json::from_value::<DefensePolicy>(s)?.validate()
     };
-    pub(super) fn convert(p: &Path, out: Option<&Path>, nm: St, ns: St, k: St, g: St, w: bool) -> Result<Value> => {
-        let (d, n) = (tenancy::dns_subdomain_name, tenancy::namespace_name);
-        ensure!(d(nm) && d(g) && n(ns) && has("Gateway|HTTPRoute|GRPCRoute", k), "invalid target");
-        let tr = translate_modsec_text(std::str::from_utf8(&read_bounded(p, 4 * 1024 * 1024)?).context("UTF-8")?);
-        let m = build_security_policy_manifest(&tr, nm, ns, k, g, w);
-        validate_security_policy_manifest(&m)?;
-        let ok = !tr.findings.iter().any(|f| f.severity == "blocker");
-        if ok && let Some(dst) = out { super::write_new(dst, serde_yaml_ng::to_string(&m)?.as_bytes())?; }
-        let out = ok.then_some(out).flatten();
-        Ok(json!({"kind": "modsec-to-security-policy", "compatible": ok, "mode": tr.mode, "parsed_directives": tr.parsed_directives, "converted_rules": tr.converted_rules, "custom_rules": tr.custom_rules.len(), "exclusions": tr.exclusions.len(), "rulesets": tr.rulesets, "bypass_cidrs": tr.bypass_cidrs, "findings": tr.findings, "output": out, "next_step": "Validate zero false positives before applying: rgnix defense verify -f <output> --corpus benign.json --attacks attacks.json"}))
-    };
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn convert(
+    p: &Path,
+    out: Option<&Path>,
+    nm: St,
+    ns: St,
+    k: St,
+    g: St,
+    w: bool,
+) -> Result<Value> {
+    convert_with_options(p, out, nm, ns, k, g, w, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_with_options(
+    p: &Path,
+    out: Option<&Path>,
+    nm: St,
+    ns: St,
+    k: St,
+    g: St,
+    w: bool,
+    allow_partial: bool,
+) -> Result<Value> {
+    let (d, n) = (tenancy::dns_subdomain_name, tenancy::namespace_name);
+    ensure!(
+        d(nm) && d(g) && n(ns) && has("Gateway|HTTPRoute|GRPCRoute", k),
+        "invalid target"
+    );
+    let max_input = crate::runtime::env_parse_clamped(
+        "RGNIX_MIGRATE_MAX_INPUT_BYTES",
+        4 * 1024 * 1024usize,
+        256 * 1024,
+        64 * 1024 * 1024,
+    );
+    let tr =
+        translate_modsec_text(std::str::from_utf8(&read_bounded(p, max_input)?).context("UTF-8")?);
+    let m = build_security_policy_manifest(&tr, nm, ns, k, g, w);
+    validate_security_policy_manifest(&m)?;
+    let has_blockers = tr.findings.iter().any(|f| f.severity == "blocker");
+    let ok = !has_blockers || allow_partial;
+    if ok && let Some(dst) = out {
+        super::write_new(dst, serde_yaml_ng::to_string(&m)?.as_bytes())?;
+    }
+    let out = ok.then_some(out).flatten();
+    Ok(json!({
+        "kind": "modsec-to-security-policy",
+        "compatible": ok,
+        "partial": has_blockers && allow_partial,
+        "mode": tr.mode,
+        "parsed_directives": tr.parsed_directives,
+        "converted_rules": tr.converted_rules,
+        "custom_rules": tr.custom_rules.len(),
+        "exclusions": tr.exclusions.len(),
+        "rulesets": tr.rulesets,
+        "bypass_cidrs": tr.bypass_cidrs,
+        "findings": tr.findings,
+        "output": out,
+        "next_step": "Validate zero false positives before applying: rgnix defense verify -f <output> --corpus benign.json --attacks attacks.json"
+    }))
 }
 
 #[cfg(test)]
@@ -482,5 +548,48 @@ SecRuleUpdateTargetById 942190 !ARGS:comment
             emitted["spec"]["bypassCidrs"],
             json!(["10.0.0.0/8", "192.168.1.5/32"])
         );
+
+        // Unresolved Include emits blocker by default, but succeeds with allow_partial=true;
+        // long (>64B) uppercase composite tags activate all matching rulesets.
+        let inc_src = dir.path().join("inc.conf");
+        let inc_dst = dir.path().join("inc-out.yaml");
+        let long_tag = format!("ATTACK-{}-SQLI-XSS", "X".repeat(70));
+        std::fs::write(
+            &inc_src,
+            format!(
+                "Include /etc/crs/rules.conf\nSecRule ARGS \"@rx bad\" \"id:5001,phase:2,deny,tag:'{long_tag}'\"\n"
+            ),
+        )
+        .unwrap();
+        let blocked = convert_with_options(
+            &inc_src,
+            Some(&inc_dst),
+            "inc-waf",
+            "prod",
+            "HTTPRoute",
+            "api",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(blocked["compatible"], false);
+        assert!(!inc_dst.exists());
+        let rs_long = blocked["rulesets"].as_array().unwrap();
+        assert!(rs_long.contains(&json!("sqli")) && rs_long.contains(&json!("xss")));
+
+        let partial = convert_with_options(
+            &inc_src,
+            Some(&inc_dst),
+            "inc-waf",
+            "prod",
+            "HTTPRoute",
+            "api",
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(partial["compatible"], true);
+        assert_eq!(partial["partial"], true);
+        assert!(inc_dst.exists());
     }
 }

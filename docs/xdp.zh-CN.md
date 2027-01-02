@@ -1,6 +1,6 @@
 # RGL XDP 报文策略
 
-支持 Linux amd64 和 arm64。**v2.3.8 使用 XDP ABI 3。** 请重新编译旧目标文件并使用配套 XDP 镜像。持久化部署需要先停掉旧代理，用旧二进制解除挂接，再启动新代理。切换期间策略会暂停执行，请安排节点维护窗口。与内建[高速 WAF 与主动蜜罐](waf-honeypot.md)通过 `--ebpf-ban-socket` 联动时，`Gateway` 作用域封禁与 `DELETE /v1/bans` 应急解禁可直接同步到 XDP 封禁表。
+支持 Linux amd64 和 arm64。**v2.4.0 使用 XDP ABI 3。** 请重新编译旧目标文件并使用配套 XDP 镜像。持久化部署需要先停掉旧代理，用旧二进制解除挂接，再启动新代理。切换期间策略会暂停执行，请安排节点维护窗口。与内建[高速 WAF 与主动蜜罐](waf-honeypot.md)通过 `--ebpf-ban-socket`（支持通过 `/proc/<pid>/status` 校验主组与附加组）联动时，`Gateway` 作用域封禁与 `DELETE /v1/bans` 应急解禁可直接同步到 XDP 封禁表。`--interface` 支持单网卡、`auto`（默认路由自动探测）及逗号分隔多网卡。
 
 `on_xdp()` 是管理员管理的报文钩子，编译链路为 RGL → C/Clang → eBPF → Linux 校验器/JIT。报文始终在内核中处理。单独的节点代理负责一个网络接口，HTTP 服务及租户插件仍以非特权身份运行。XDP 匹配报文的 IP 地址和端口。启用隧道解析后，也可匹配支持的内层报文。
 
@@ -52,7 +52,7 @@ end
 | `xdp.pass("rule")`、`xdp.drop("rule")` | 最终判定，可指定稳定规则名。隐式结束时放行 |
 | `xdp.allow_rate(PPS)` | 兼容接口，每个调用点共享一秒固定窗口。新策略建议用命名令牌桶 |
 
-可用键为 `global`、`src_ip`、`src_subnet`（IPv4 /24，IPv6 /64）、`dst_port`、`src_ip_dst_port`。报文或字节速率及突发容量均为 1 至 1,000,000,000 的整数字面量，按接口计量。默认 `rate_mode: exact` 使用原子时间戳在所有 CPU 间共享预算。可选的 `per_cpu` 使用各 CPU 独立状态，受接收队列和 CPU 分布影响。需要严格执行接口总配额时用 `exact`。检查返回 false 不直接丢包，由 RGL 决定最终动作。布尔短路决定哪些预算被消耗，后续检查失败不退回先前的消耗。
+可用键为 `global`、`src_ip`、`src_subnet`（默认 IPv4 /24、IPv6 /64，支持任意前缀 `src_subnet/<v4>/<v6>` 如 `src_subnet/20/56`）、`dst_port`、`src_ip_dst_port`。报文或字节速率及突发容量均为 1 至 1,000,000,000 的整数字面量，按接口计量。默认 `rate_mode: exact` 使用原子时间戳在所有 CPU 间共享预算。可选的 `per_cpu` 使用各 CPU 独立状态，受接收队列和 CPU 分布影响。需要严格执行接口总配额时用 `exact`。检查返回 false 不直接丢包，由 RGL 决定最终动作。布尔短路决定哪些预算被消耗，后续检查失败不退回先前的消耗。
 
 命名桶按保守的 GCRA 算法计量，突发流量立即扣除令牌，随后随时间补充至突发上限。纳秒取整可能使高限速下的准入量略低。连续 8 次 CAS 失败时保守拒绝，单独统计竞争指标。单包长度超过字节桶突发容量时拒绝。
 
@@ -73,7 +73,7 @@ JSON 版本 1 拒绝未知字段。参见[示例配置](../examples/xdp-policy.j
 | `revision` | 运维标签，最多 128 个字符。状态另报内容摘要 |
 | `observe` | 完整评估策略和预算，将丢包改为放行并记录 `would_drop` |
 | `scope.destinations`、`scope.ports`、`scope.protocols` | 同列表内取或，不同列表间取且。空列表表示不限。最多 32 个 CIDR、32 个端口、16 个 IP 协议号（TCP 为 6，UDP 为 17） |
-| `scope.encap`、`scope.vxlan_port` | 可选 `none`（默认）、`ipip`、`gre` 或 `vxlan`。识别指定隧道头后匹配内层 IP 报文。VXLAN 的 UDP 目标端口默认 4789 |
+| `scope.encap`、`scope.vxlan_port`、`scope.geneve_port` | 可选 `none`（默认）、`ipip`、`gre`、`vxlan` 或 `geneve`（RFC 8926 TEB+选项）。识别指定隧道头后匹配内层 IP 报文。默认端口：VXLAN `4789`，Geneve `6081` |
 | `malformed`、`unsupported` | `pass` 或 `drop`，默认 `drop` |
 | `fragments` | `pass`、`drop` 或 `policy`（默认）。`fragments: drop` 不能与非空 `scope.ports` 同用 |
 | `rate_mode` | `exact`（默认）或 `per_cpu` |
@@ -153,7 +153,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## Kubernetes 发布
 
-在 Helm 中设置 `xdp.enabled: true` 可部署独立 DaemonSet。它只请求必要权限，不挂载 API 令牌，使用宿主机 bpffs 和锁目录，支持可选的节点本地历史和检查配置收敛的探针。请设置 `xdp.image.tag: "2.3.8"`、`xdp.policyConfigMap`、接口及节点选择器。该功能默认关闭，不改变 HTTP Deployment 的权限。ConfigMap 必须同时包含编译产物及 JSON，并按整个卷挂载，以便接收投射更新。
+在 Helm 中设置 `xdp.enabled: true` 可部署独立 DaemonSet。它只请求必要权限，不挂载 API 令牌，默认按 Release 隔离宿主机 bpffs `--pin-dir` 与锁目录，支持可选节点本地历史、`xdp.otlpCaConfigMap`、`xdp.serviceMonitor`、`banSocketGid` 默认继承 `podSecurityContext.runAsGroup` 以及检查配置收敛的探针。请设置 `xdp.image.tag: "2.4.0"`、`xdp.policyConfigMap`、接口及节点选择器。该功能默认关闭，不改变 HTTP Deployment 的权限。ConfigMap 必须同时包含编译产物及 JSON，并按整个卷挂载，以便接收投射更新。
 
 使用互斥的节点标签（如 `rgnix.io/xdp-ring=canary|stable`），分别使用独立的 Helm 发布和 ConfigMap。先在灰度节点以观察模式运行，检查规则计数和节点 `/status`，再在灰度节点执行策略，最后推广相同摘要的不可变产物。配置 `maxUnavailable: 1`、`minReadySeconds: 10` 并用 `/readyz` 检查收敛，更新被拒绝时可停止推进。持久化链接能覆盖二进制重启间隙。移除节点、接口或 CNI 前请安排解除挂接。节点本地历史不跨节点复制。
 
@@ -161,7 +161,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## 回放与验证
 
-在目标节点启用策略前，使用 ABI 3 目标文件及 v2.3.8 可执行文件完成以下检查。
+在目标节点启用策略前，使用 ABI 3 目标文件及 v2.4.0 可执行文件完成以下检查。
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000

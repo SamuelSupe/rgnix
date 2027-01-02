@@ -21,6 +21,7 @@ use std::{any::Any, io, sync::Arc};
 pub(super) struct HandshakeData {
     pub server_name: Option<String>,
     pub negotiated_key_exchange_group: Option<NamedGroup>,
+    pub negotiated_cipher_suite: Option<rustls::SupportedCipherSuite>,
 }
 
 struct ServerCrypto {
@@ -149,6 +150,7 @@ impl crypto::Session for ServerSession {
                 .inner
                 .negotiated_key_exchange_group()
                 .map(|group| group.name()),
+            negotiated_cipher_suite: self.inner.negotiated_cipher_suite(),
         }))
     }
 
@@ -258,9 +260,27 @@ impl crypto::Session for ServerSession {
     }
 }
 
+fn build_certified_key(
+    certificate: &crate::model::Certificate,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<Arc<CertifiedKey>> {
+    let chain = std::iter::once(&certificate.leaf)
+        .chain(&certificate.chain)
+        .map(|cert| cert.to_der().map(CertificateDer::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certificate.key.private_key_to_pkcs8()?,
+    ));
+    let key = provider.key_provider.load_private_key(key)?;
+    Ok(Arc::new(CertifiedKey::new(chain, key)))
+}
+
 struct Certificates {
     certificates: Arc<TlsHosts>,
     keys: Vec<Option<Arc<CertifiedKey>>>,
+    acme: Option<Arc<crate::acme::AcmeState>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    acme_cache: std::sync::Mutex<std::collections::HashMap<usize, Arc<CertifiedKey>>>,
 }
 impl std::fmt::Debug for Certificates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -269,9 +289,35 @@ impl std::fmt::Debug for Certificates {
 }
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let (index, host) = self
-            .certificates
-            .select(hello.server_name().unwrap_or(""))?;
+        let sni = hello.server_name().unwrap_or("");
+        let (index, host) = self.certificates.select(sni)?;
+        // Prefer live ACME-issued certificates (matching TCP TLS resolver behavior) so renewals
+        // and newly issued certs take effect immediately on HTTP/3 without waiting for reload.
+        if !host.name.is_empty()
+            && host.name != "_"
+            && let Some(acme) = &self.acme
+            && let Some(live) = acme.lookup_issued(sni)
+            && live.valid_time().is_ok()
+            && live.matches_name(&host.name)
+        {
+            let ptr = Arc::as_ptr(&live) as usize;
+            if let Some(cached) = self
+                .acme_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ptr)
+            {
+                return Some(cached.clone());
+            }
+            if let Ok(built) = build_certified_key(&live, &self.provider) {
+                let mut map = self.acme_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if map.len() >= 128 {
+                    map.clear();
+                }
+                map.insert(ptr, built.clone());
+                return Some(built);
+            }
+        }
         host.certificate.as_ref()?.valid_time().ok()?;
         self.keys[index].clone()
     }
@@ -333,6 +379,7 @@ pub(super) fn config(
     certificates: Arc<TlsHosts>,
     listener: &crate::model::Listener,
     max_idle_timeout: std::time::Duration,
+    acme: Option<Arc<crate::acme::AcmeState>>,
 ) -> Result<quinn::ServerConfig> {
     let provider = listener.tls_policy.rustls_provider()?;
     let keys = certificates
@@ -341,17 +388,7 @@ pub(super) fn config(
         .map(|host| {
             host.certificate
                 .as_ref()
-                .map(|certificate| -> Result<_> {
-                    let chain = std::iter::once(&certificate.leaf)
-                        .chain(&certificate.chain)
-                        .map(|cert| cert.to_der().map(CertificateDer::from))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                        certificate.key.private_key_to_pkcs8()?,
-                    ));
-                    let key = provider.key_provider.load_private_key(key)?;
-                    Ok(Arc::new(CertifiedKey::new(chain, key)))
-                })
+                .map(|certificate| build_certified_key(certificate, &provider))
                 .transpose()
         })
         .collect::<Result<_>>()?;
@@ -375,13 +412,21 @@ pub(super) fn config(
         // QUIC selects its TLS configuration before SNI is decoded. Request a
         // certificate against the listener's CA union; connection setup and routing
         // revalidate the peer against that host's current CA and required/optional policy.
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        );
         builder.with_client_cert_verifier(verifier.allow_unauthenticated().build()?)
     } else {
         builder.with_no_client_auth()
     };
-    let mut tls = builder.with_cert_resolver(Arc::new(Certificates { certificates, keys }));
+    let mut tls = builder.with_cert_resolver(Arc::new(Certificates {
+        certificates,
+        keys,
+        acme,
+        provider,
+        acme_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+    }));
     // Match TCP TLS mTLS & resumption policy: disable session tickets/resumption on listeners
     // with any mTLS host (or when RGNIX_TLS_SESSION_CACHE_SIZE=0).
     let cache_size = super::tls::tls_session_cache_size();
@@ -486,6 +531,7 @@ mod tests {
             snapshot.tls_names(addr).unwrap().clone(),
             &listener,
             DEFAULT_QUIC_IDLE_TIMEOUT,
+            None,
         )?;
         let server_ep = quinn::Endpoint::server(server_cfg, addr)?;
         let bound = server_ep.local_addr()?;
@@ -533,10 +579,12 @@ mod tests {
         let required = TlsPolicy {
             pqc: PqcMode::Required,
             groups: None,
+            ..Default::default()
         };
         let disabled = TlsPolicy {
             pqc: PqcMode::Disabled,
             groups: Some(vec![KxGroup::X25519]),
+            ..Default::default()
         };
 
         assert_eq!(
@@ -569,13 +617,16 @@ mod tests {
         let (listener, snapshot) = test_tls_snapshot(addr, TlsPolicy::default(), Some(cert));
         let hosts = snapshot.tls_names(addr).unwrap().clone();
         let provider = listener.tls_policy.rustls_provider().unwrap();
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(Certificates {
                 certificates: hosts,
                 keys: vec![None],
+                acme: None,
+                provider,
+                acme_cache: Default::default(),
             }));
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let crypto = ServerCrypto::new(tls).unwrap();

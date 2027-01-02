@@ -472,6 +472,9 @@ pub(crate) const OPERATOR_OWNED_DATA_PLANE_FLAGS: &[&str] = &[
     "--watch-namespace",
     "--report-replicas",
     "--controller-name",
+    "--no-gateway-class-status",
+    "--field-manager",
+    "--identity",
 ];
 
 /// Additional workload/security CLI flags forbidden inside `GatewayProxyConfig.runtime.extraArgs`.
@@ -482,6 +485,16 @@ pub(crate) const PROXY_CONFIG_FORBIDDEN_DATA_PLANE_FLAGS: &[&str] = &[
     "--threads",
     "--max-inflight",
     "--max-plugin-instances",
+    "--max-mirrors",
+    "--max-tarpit-concurrent",
+    "--taint-table-capacity",
+    "--forensic-ring-capacity",
+    "--rate-limit-table-capacity",
+    "--hyper-max-connections",
+    "--hyper-max-connections-per-ip",
+    "--hyper-max-connections-per-listener",
+    "--hyper-max-handshakes",
+    "--hyper-max-handshakes-per-ip",
     "--admin-token-file",
     "--admin-read-token-file",
     "--admin-users-file",
@@ -489,10 +502,12 @@ pub(crate) const PROXY_CONFIG_FORBIDDEN_DATA_PLANE_FLAGS: &[&str] = &[
     "--admin-tls-cert",
     "--admin-tls-key",
     "--admin-auth-max-stale-seconds",
+    "--admin-ui",
     "--tenant-policy-file",
     "--plugin-trust-policy-file",
     "--rollout-metrics-file",
     "--secret-label-selector",
+    "--allowed-secret-name",
     "--allowed-artifact-registry",
     "--allowed-artifact-host",
     "--artifact-ca-file",
@@ -518,8 +533,13 @@ pub(crate) const PROXY_CONFIG_FORBIDDEN_DATA_PLANE_FLAGS: &[&str] = &[
     "--real-ip-recursive",
     "--proxy-protocol",
     "--plugin-cache-dir",
+    "--plugin-cache-max-bytes",
     "--cache-dir",
+    "--cache-max-size",
+    "--cache-keys-size",
+    "--cache-inactive-secs",
     "--upload-temp-dir",
+    "--max-upload-temp-bytes",
 ];
 
 pub(crate) fn matches_flag(arg: &str, flag: &str) -> bool {
@@ -557,16 +577,28 @@ fn validate_pod_security_context(psc: &Value) -> Result<()> {
             "podSecurityContext.runAsNonRoot cannot be false"
         );
     }
-    if let Some(v) = map.get("runAsUser") {
+    if let Some(v) = map.get("runAsUser")
+        && !v.is_null()
+    {
         ensure!(
             v.as_i64().is_some_and(|u| u > 0),
-            "podSecurityContext.runAsUser must be > 0 (non-root)"
+            "podSecurityContext.runAsUser must be > 0 (non-root) or null"
         );
     }
-    if let Some(v) = map.get("runAsGroup") {
+    if let Some(v) = map.get("runAsGroup")
+        && !v.is_null()
+    {
         ensure!(
             v.as_i64().is_some_and(|g| g > 0),
-            "podSecurityContext.runAsGroup must be > 0 (non-root)"
+            "podSecurityContext.runAsGroup must be > 0 (non-root) or null"
+        );
+    }
+    if let Some(v) = map.get("fsGroup")
+        && !v.is_null()
+    {
+        ensure!(
+            v.as_i64().is_some_and(|g| g > 0),
+            "podSecurityContext.fsGroup must be > 0 (non-root) or null"
         );
     }
     if let Some(sp) = map.get("seccompProfile") {

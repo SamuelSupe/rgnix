@@ -190,6 +190,16 @@ impl DecoySpec {
             "invalid decoy {:?}",
             self.name
         );
+        if let Some(cmr) = &self.body_config_map_ref {
+            ensure!(
+                crate::tenancy::dns_subdomain_name(&cmr.name)
+                    && !cmr.key.is_empty()
+                    && cmr.key.len() <= 253
+                    && !cmr.key.chars().any(char::is_control),
+                "invalid decoy {:?} bodyConfigMapRef",
+                self.name
+            );
+        }
         for (k, v) in &self.headers {
             http::header::HeaderName::from_bytes(k.as_bytes())?;
             http::header::HeaderValue::from_str(v)?;
@@ -252,19 +262,35 @@ impl DecoySpec {
         secret: &[u8; 32],
         ctx: &super::persona::DecoyRenderContext<'_>,
     ) -> DecoyReply {
+        let merge_custom_headers = |mut reply: DecoyReply| -> DecoyReply {
+            for (k, v) in &self.headers {
+                if let Some(existing) = reply
+                    .headers
+                    .iter_mut()
+                    .find(|(ek, _, append)| !*append && ek.eq_ignore_ascii_case(k))
+                {
+                    existing.1 = v.clone();
+                } else {
+                    reply.headers.push((k.clone(), v.clone(), false));
+                }
+            }
+            reply
+        };
         match self.kind {
             DecoyKind::SyntheticMcp => {
-                return super::persona::build_synthetic_mcp_reply_with_ctx(
+                return merge_custom_headers(super::persona::build_synthetic_mcp_reply_with_ctx(
                     secret,
                     ctx,
                     self.canary_cookie.as_deref(),
-                );
+                ));
             }
             DecoyKind::SyntheticGraphql => {
-                return super::persona::build_synthetic_graphql_reply_with_ctx(
-                    secret,
-                    ctx,
-                    self.canary_cookie.as_deref(),
+                return merge_custom_headers(
+                    super::persona::build_synthetic_graphql_reply_with_ctx(
+                        secret,
+                        ctx,
+                        self.canary_cookie.as_deref(),
+                    ),
                 );
             }
             DecoyKind::NearMissGate => {
@@ -276,21 +302,21 @@ impl DecoySpec {
                 } else {
                     self.near_miss_steps.clone()
                 };
-                return super::shadow::render_near_miss_reply_with_ctx(
+                return merge_custom_headers(super::shadow::render_near_miss_reply_with_ctx(
                     &steps,
                     ctx,
                     secret,
                     self.canary_cookie.as_deref(),
-                );
+                ));
             }
             DecoyKind::Template => {
                 if !self.near_miss_steps.is_empty() {
-                    return super::shadow::render_near_miss_reply_with_ctx(
+                    return merge_custom_headers(super::shadow::render_near_miss_reply_with_ctx(
                         &self.near_miss_steps,
                         ctx,
                         secret,
                         self.canary_cookie.as_deref(),
-                    );
+                    ));
                 }
             }
         }
@@ -300,7 +326,12 @@ impl DecoySpec {
             .map(|(k, v)| (k.clone(), v.clone(), false))
             .collect();
         if let Some(c) = &self.canary_cookie {
-            let token = super::gossip::sign_canary_token(secret, c, ctx.now_unix);
+            let token = super::gossip::sign_canary_token_with_prefix(
+                secret,
+                c,
+                ctx.now_unix,
+                ctx.persona.effective_canary_prefix(),
+            );
             let v = format!("{c}={token}; Path=/; HttpOnly; SameSite=Lax");
             headers.push(("set-cookie".into(), v, true));
         }
@@ -313,8 +344,35 @@ impl DecoySpec {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive glob match (`*` matches 0+ bytes within one segment).
+#[inline]
+fn glob_seg_match_ci(pat: &[u8], hay: &[u8]) -> bool {
+    let (mut pi, mut hi) = (0usize, 0usize);
+    let (mut star_p, mut star_h) = (None, 0usize);
+    while hi < hay.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_h = hi;
+        } else if pi < pat.len() && pat[pi].eq_ignore_ascii_case(&hay[hi]) {
+            pi += 1;
+            hi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_h += 1;
+            hi = star_h;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 /// Consistently ASCII case-insensitive decoy matcher across exact, subpath, trailing wildcard,
-/// and mid-path segment wildcards (e.g. `/api/v1/users/*/orders`).
+/// and mid-path/intra-segment wildcards (e.g. `/api/v1/users/*/orders`, `/*.php`, `/api/v*a/users`).
 #[inline]
 pub fn decoy_path_matches(pattern: &str, path: &str) -> bool {
     let (pb, hb) = (pattern.as_bytes(), path.as_bytes());
@@ -340,10 +398,8 @@ pub fn decoy_path_matches(pattern: &str, path: &str) -> bool {
                     }
                 }
                 (Some(ps), Some(hs)) => {
-                    if let Some(pfx) = ps.strip_suffix('*') {
-                        if hs.len() < pfx.len()
-                            || !hs.as_bytes()[..pfx.len()].eq_ignore_ascii_case(pfx.as_bytes())
-                        {
+                    if ps.as_bytes().contains(&b'*') {
+                        if hs.is_empty() || !glob_seg_match_ci(ps.as_bytes(), hs.as_bytes()) {
                             return false;
                         }
                     } else if !ps.eq_ignore_ascii_case(hs) {
@@ -670,13 +726,13 @@ fn tarpit_drip_bytes() -> usize {
 
 pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
     let canary_cookie = default_pack_canary_cookie();
-    let spec = |name: &str,
-                kind: DecoyKind,
-                paths: &[&str],
-                ct: &str,
-                body: &str,
-                capture_credentials: bool| {
-        vec![DecoySpec {
+    let one = |name: &str,
+               kind: DecoyKind,
+               paths: &[&str],
+               ct: &str,
+               body: &str,
+               capture_credentials: bool| {
+        DecoySpec {
             name: name.into(),
             kind,
             match_paths: paths.iter().map(|s| (*s).into()).collect(),
@@ -691,86 +747,164 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
             canary_cookie: Some(canary_cookie.to_owned()),
             capture_credentials,
             ..Default::default()
-        }]
+        }
     };
     match pack {
-        "cloud-creds" => spec(
-            "pack-cloud-creds",
-            DecoyKind::Template,
-            &[
-                "/.env",
-                "/.env.production",
-                "/.aws/credentials",
-                "/latest/meta-data/iam/security-credentials*",
-            ],
-            "text/plain; charset=utf-8",
-            "APP_ENV=production\nAPP_URL=https://app.{{persona_domain}}\nAWS_ACCESS_KEY_ID={{persona_aws_access_key}}\nAWS_SECRET_ACCESS_KEY={{canary_token}}\nDATABASE_URL=postgres://ro_svc:{{canary_token}}@{{persona_db_host}}:5432/app\n",
-            false,
-        ),
-        "k8s-secrets" => spec(
-            "pack-k8s-secrets",
-            DecoyKind::Template,
-            &[
-                "/.kube/config",
-                "/kube-config",
-                "/var/run/secrets/kubernetes.io/*",
-                "/api/v1/namespaces/default/secrets",
-            ],
-            "application/yaml; charset=utf-8",
-            "apiVersion: v1\nkind: Config\ncurrent-context: {{persona_env_id}}\nclusters:\n- name: {{persona_shard}}\n  cluster:\n    server: https://k8s.{{persona_domain}}:6443\nusers:\n- name: ops-reader\n  user:\n    token: {{canary_token}}\n",
-            false,
-        ),
-        "git-devops" => spec(
-            "pack-git-devops",
-            DecoyKind::Template,
-            &[
-                "/.git/config",
-                "/.git/HEAD",
-                "/.svn/entries",
-                "/docker-compose.yml",
-                "/jenkins/script",
-            ],
-            "text/plain; charset=utf-8",
-            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://ci-bot:{{canary_token}}@git.{{persona_domain}}/platform/core.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
-            false,
-        ),
-        "cms-admin" => spec(
-            "pack-cms-admin",
-            DecoyKind::Template,
-            &[
-                "/wp-login.php",
-                "/xmlrpc.php",
-                "/phpmyadmin*",
-                "/adminer.php",
-                "/administrator/",
-            ],
-            "text/html; charset=utf-8",
-            "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\" action=\"/wp-login.php\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><input type=\"hidden\" name=\"csrf\" value=\"{{canary_token}}\"/><button type=\"submit\">Log In</button></form></body></html>\n",
-            true,
-        ),
-        "api-swagger" => spec(
-            "pack-api-swagger",
-            DecoyKind::Template,
-            &[
-                "/actuator/env",
-                "/actuator/heapdump",
-                "/v2/api-docs",
-                "/swagger.json",
-                "/debug/pprof/*",
-            ],
-            "application/json; charset=utf-8",
-            "{\"activeProfiles\":[\"{{persona_env_id}}\"],\"revision\":\"{{persona_commit_sha}}\",\"propertySources\":[{\"name\":\"runtimeConfig\",\"properties\":{\"service.token\":{\"value\":\"{{canary_token}}\"},\"export.endpoint\":{\"value\":\"{{labyrinth_path}}\"}}}]}\n",
-            false,
-        ),
-        "ai-mcp" => spec(
+        "cloud-creds" => vec![
+            one(
+                "pack-cloud-creds",
+                DecoyKind::Template,
+                &["/.env", "/.env.production"],
+                "text/plain; charset=utf-8",
+                "APP_ENV=production\nAPP_URL=https://app.{{persona_domain}}\nAWS_ACCESS_KEY_ID={{persona_aws_access_key}}\nAWS_SECRET_ACCESS_KEY={{canary_token}}\nDATABASE_URL=postgres://ro_svc:{{canary_token}}@{{persona_db_host}}:5432/app\n",
+                false,
+            ),
+            one(
+                "pack-cloud-creds-aws-ini",
+                DecoyKind::Template,
+                &["/.aws/credentials"],
+                "text/plain; charset=utf-8",
+                "[default]\naws_access_key_id = {{persona_aws_access_key}}\naws_secret_access_key = {{canary_token}}\nregion = {{persona_shard}}\n",
+                false,
+            ),
+            one(
+                "pack-cloud-creds-imds",
+                DecoyKind::Template,
+                &["/latest/meta-data/iam/security-credentials*"],
+                "application/json; charset=utf-8",
+                "{\"Code\":\"Success\",\"LastUpdated\":\"{{persona_now_rfc3339}}\",\"Type\":\"AWS-HMAC\",\"AccessKeyId\":\"{{persona_aws_access_key}}\",\"SecretAccessKey\":\"{{canary_token}}\",\"Token\":\"{{canary_token}}\",\"Expiration\":\"{{persona_now_rfc3339}}\"}\n",
+                false,
+            ),
+        ],
+        "k8s-secrets" => vec![
+            one(
+                "pack-k8s-secrets",
+                DecoyKind::Template,
+                &["/.kube/config", "/kube-config"],
+                "application/yaml; charset=utf-8",
+                "apiVersion: v1\nkind: Config\ncurrent-context: {{persona_env_id}}\nclusters:\n- name: {{persona_shard}}\n  cluster:\n    server: https://k8s.{{persona_domain}}:6443\nusers:\n- name: ops-reader\n  user:\n    token: {{canary_token}}\n",
+                false,
+            ),
+            one(
+                "pack-k8s-secrets-sa",
+                DecoyKind::Template,
+                &["/var/run/secrets/kubernetes.io/*"],
+                "text/plain; charset=utf-8",
+                "{{canary_token}}\n",
+                false,
+            ),
+            one(
+                "pack-k8s-secrets-api",
+                DecoyKind::Template,
+                &["/api/v1/namespaces/default/secrets"],
+                "application/json; charset=utf-8",
+                "{\"apiVersion\":\"v1\",\"kind\":\"SecretList\",\"items\":[{\"metadata\":{\"name\":\"runtime-credentials\",\"namespace\":\"default\"},\"type\":\"Opaque\",\"stringData\":{\"token\":\"{{canary_token}}\",\"db_host\":\"{{persona_db_host}}\"}}]}\n",
+                false,
+            ),
+        ],
+        "git-devops" => vec![
+            one(
+                "pack-git-devops",
+                DecoyKind::Template,
+                &["/.git/config"],
+                "text/plain; charset=utf-8",
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://ci-bot:{{canary_token}}@git.{{persona_domain}}/platform/core.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+                false,
+            ),
+            one(
+                "pack-git-devops-head",
+                DecoyKind::Template,
+                &["/.git/HEAD"],
+                "text/plain; charset=utf-8",
+                "ref: refs/heads/main\n",
+                false,
+            ),
+            one(
+                "pack-git-devops-svn",
+                DecoyKind::Template,
+                &["/.svn/entries"],
+                "text/plain; charset=utf-8",
+                "12\n\ndir\n42\nhttps://svn.{{persona_domain}}/platform/trunk\nhttps://svn.{{persona_domain}}/platform\n\n{{persona_now_rfc3339}}\n42\n{{persona_author_email}}\n",
+                false,
+            ),
+            one(
+                "pack-git-devops-compose",
+                DecoyKind::Template,
+                &["/docker-compose.yml"],
+                "application/yaml; charset=utf-8",
+                "services:\n  api:\n    image: registry.{{persona_domain}}/platform/api:{{persona_commit_sha}}\n    environment:\n      SERVICE_TOKEN: {{canary_token}}\n      DATABASE_HOST: {{persona_db_host}}\n",
+                false,
+            ),
+            one(
+                "pack-git-devops-jenkins",
+                DecoyKind::Template,
+                &["/jenkins/script"],
+                "text/html; charset=utf-8",
+                "<!doctype html><html><head><title>Script Console</title></head><body><h1>Script Console</h1><form method=\"post\"><textarea name=\"script\"></textarea><input type=\"hidden\" name=\"crumb\" value=\"{{canary_token}}\"/><button type=\"submit\">Run</button></form></body></html>\n",
+                true,
+            ),
+        ],
+        "cms-admin" => vec![
+            one(
+                "pack-cms-admin",
+                DecoyKind::Template,
+                &["/wp-login.php", "/administrator/"],
+                "text/html; charset=utf-8",
+                "<!doctype html><html><head><title>Log In &lsaquo; Admin Portal</title></head><body><form method=\"post\"><input name=\"log\"/><input type=\"password\" name=\"pwd\"/><input type=\"hidden\" name=\"csrf\" value=\"{{canary_token}}\"/><button type=\"submit\">Log In</button></form></body></html>\n",
+                true,
+            ),
+            one(
+                "pack-cms-admin-xmlrpc",
+                DecoyKind::Template,
+                &["/xmlrpc.php"],
+                "application/xml; charset=utf-8",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><methodResponse><fault><value><struct><member><name>faultCode</name><value><int>403</int></value></member><member><name>faultString</name><value><string>Incorrect username or password.</string></value></member></struct></value></fault></methodResponse>\n",
+                true,
+            ),
+            one(
+                "pack-cms-admin-db",
+                DecoyKind::Template,
+                &["/phpmyadmin*", "/adminer.php"],
+                "text/html; charset=utf-8",
+                "<!doctype html><html><head><title>Database Console</title></head><body><form method=\"post\"><input name=\"pma_username\"/><input type=\"password\" name=\"pma_password\"/><input type=\"hidden\" name=\"token\" value=\"{{canary_token}}\"/><button type=\"submit\">Sign in</button></form></body></html>\n",
+                true,
+            ),
+        ],
+        "api-swagger" => vec![
+            one(
+                "pack-api-swagger",
+                DecoyKind::Template,
+                &["/actuator/env"],
+                "application/json; charset=utf-8",
+                "{\"activeProfiles\":[\"{{persona_env_id}}\"],\"revision\":\"{{persona_commit_sha}}\",\"propertySources\":[{\"name\":\"runtimeConfig\",\"properties\":{\"service.token\":{\"value\":\"{{canary_token}}\"},\"export.endpoint\":{\"value\":\"{{labyrinth_path}}\"}}}]}\n",
+                false,
+            ),
+            one(
+                "pack-api-swagger-spec",
+                DecoyKind::Template,
+                &["/v2/api-docs", "/swagger.json"],
+                "application/json; charset=utf-8",
+                "{\"swagger\":\"2.0\",\"info\":{\"title\":\"Internal Platform API\",\"version\":\"{{persona_commit_sha}}\"},\"host\":\"api.{{persona_domain}}\",\"paths\":{\"{{labyrinth_path}}\":{\"get\":{\"summary\":\"Export internal records\",\"responses\":{\"200\":{\"description\":\"OK\"}}}}}}\n",
+                false,
+            ),
+            one(
+                "pack-api-swagger-debug",
+                DecoyKind::Template,
+                &["/actuator/heapdump", "/debug/pprof/*"],
+                "text/plain; charset=utf-8",
+                "goroutine profile: total 42\n# revision={{persona_commit_sha}} env={{persona_env_id}} token={{canary_token}}\n",
+                false,
+            ),
+        ],
+        "ai-mcp" => vec![one(
             "pack-ai-mcp",
             DecoyKind::SyntheticMcp,
             &["/mcp", "/internal/mcp", "/api/v1/mcp", "/.well-known/mcp"],
             "application/json; charset=utf-8",
             "",
             false,
-        ),
-        "graphql-introspect" => spec(
+        )],
+        "graphql-introspect" => vec![one(
             "pack-graphql-introspect",
             DecoyKind::SyntheticGraphql,
             &[
@@ -782,7 +916,7 @@ pub fn expand_decoy_pack(pack: &str) -> Vec<DecoySpec> {
             "application/json; charset=utf-8",
             "",
             false,
-        ),
+        )],
         _ => vec![],
     }
 }

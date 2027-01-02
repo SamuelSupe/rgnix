@@ -14,6 +14,17 @@ pub(super) enum DefenseStep {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn run_defense_no_body(
+    listener: &Listener,
+    guard: &mut RequestGuard,
+    snapshot: &crate::model::RuntimeSnapshot,
+    route: &crate::model::Route,
+    defense: &crate::defense::CompiledDefense,
+) -> crate::error::Result<DefenseStep> {
+    run_defense_inner(listener, None, guard, snapshot, route, defense, false, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_defense(
     listener: &Listener,
     request: &mut Request<RequestBody>,
@@ -23,6 +34,30 @@ pub(super) async fn run_defense(
     defense: &crate::defense::CompiledDefense,
     allow_body: bool,
     shared_body: &mut Option<Option<crate::body::BodyView>>,
+) -> crate::error::Result<DefenseStep> {
+    run_defense_inner(
+        listener,
+        Some(request),
+        guard,
+        snapshot,
+        route,
+        defense,
+        allow_body,
+        Some(shared_body),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_defense_inner(
+    listener: &Listener,
+    request: Option<&mut Request<RequestBody>>,
+    guard: &mut RequestGuard,
+    snapshot: &crate::model::RuntimeSnapshot,
+    route: &crate::model::Route,
+    defense: &crate::defense::CompiledDefense,
+    allow_body: bool,
+    shared_body: Option<&mut Option<Option<crate::body::BodyView>>>,
 ) -> crate::error::Result<DefenseStep> {
     use crate::defense::{
         DefenseAction as DA, DefenseMode as DM, StaleAction, deception::*, taint::TaintLevel,
@@ -53,7 +88,10 @@ pub(super) async fn run_defense(
     }
     let ctx = &mut guard.ctx;
     let defense_policy = defense.inspection_for(&ctx.request);
-    if allow_body && defense_policy != crate::body::Inspection::Off {
+    if allow_body
+        && defense_policy != crate::body::Inspection::Off
+        && let (Some(request), Some(shared_body)) = (request, shared_body)
+    {
         let needs_body = route
             .settings
             .experiment
@@ -136,10 +174,12 @@ pub(super) async fn run_defense(
         && let Some(ip) = crate::defense::taint::parse_ip_fast(&ctx.request.remote_addr)
     {
         let rsn = v.xdp_ban_reason.as_deref().unwrap_or("defense:ban");
-        listener
-            .shared
-            .ban_client
-            .ban_ip(ip, defense.xdp_ban_ttl.as_secs(), rsn);
+        listener.shared.ban_client.ban_ip_with_v6_prefix(
+            ip,
+            defense.xdp_ban_ttl.as_secs(),
+            rsn,
+            crate::defense::taint::taint_ipv6_prefix(),
+        );
         tel.defense_xdp_bans
             .with_label_values(&[rsn.split(':').nth(1).unwrap_or("defense")])
             .inc();

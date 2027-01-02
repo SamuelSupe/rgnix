@@ -47,7 +47,7 @@ rgnix migrate modsec -f crs-custom.conf \
 rgnix defense verify -f security-policy.yaml --corpus benign.json --attacks attacks.json
 ```
 
-支持解析 `SecRuleEngine`、`SecAction`（`paranoia_level` / `inbound_anomaly_score_threshold`）、`SecRule`（`@rx`/`@pm`/`@contains`/`@streq`/`@beginsWith`/`@endsWith`/`@detectSQLi`/`@detectXSS`/`@ipMatch`）、`SecRuleRemoveById` 与 `SecRuleUpdateTargetById`，自动校验线性时间 Rust 正则并通过 `DefensePolicy` Schema 自检，不支持的 PCRE 回溯语法或响应阶段（phase 3/4）规则将在 JSON 报告中逐行标出。
+支持解析 `SecRuleEngine`、`SecAction`（`paranoia_level` / `inbound_anomaly_score_threshold`）、`SecRule`（`@rx`/`@pm`/`@contains`/`@streq`/`@beginsWith`/`@endsWith`/`@detectSQLi`/`@detectXSS`/`@ipMatch`）、`SecRuleRemoveById` 与 `SecRuleUpdateTargetById`，自动校验线性时间 Rust 正则并通过 `DefensePolicy` Schema 自检，对未解析的 `Include`、未闭合引号（`blocker`）、不支持的 PCRE 回溯语法或响应阶段（phase 3/4）规则在 JSON 报告中逐行标出；传入 `--allow-partial` 可在存在阻塞项时仍写出已转换策略供渐进评审。
 
 切流前请对照源部署复核候选清单。转换器处理上述注解，并按兼容性规则报告其余注解。存在冲突的源路由，或默认与无主机名的回退规则重叠时，无法在新资源中可靠复现创建顺序及回退优先级，因此会阻止转换。生成的路由名称含源标识摘要，避免截断后重名。
 

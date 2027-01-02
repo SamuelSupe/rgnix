@@ -42,11 +42,35 @@ fn walk(
         if ["proxy_pass", "proxy_set_header", "add_header", "location", "root", "try_files"].contains(&node.name.as_str()) {
             findings.push(json!({"severity":"review","source":node.source,"directive":node.name,"message":"Validate URI, header inheritance and file semantics with request fixtures; syntax acceptance does not prove NGINX equivalence"}));
         }
-        if ["root", "alias", "ssl_certificate", "ssl_certificate_key", "rgnix_script", "rgnix_defense_policy", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_trusted_certificate", "ssl_client_certificate", "access_log", "error_log", "proxy_cache_path", "proxy_temp_path", "client_body_temp_path"].contains(&node.name.as_str())
+        if [
+            "root",
+            "alias",
+            "ssl_certificate",
+            "ssl_certificate_key",
+            "rgnix_script",
+            "rgnix_defense_policy",
+            "rgnix_acme_storage",
+            "rgnix_acme_ca_certificate",
+            "rgnix_acme_dns_command",
+            "rgnix_acme_dns_webhook_token_file",
+            "rgnix_acme_eab_hmac_key_file",
+            "proxy_ssl_certificate",
+            "proxy_ssl_certificate_key",
+            "proxy_ssl_trusted_certificate",
+            "ssl_client_certificate",
+            "access_log",
+            "error_log",
+            "proxy_cache_path",
+            "proxy_temp_path",
+            "client_body_temp_path",
+        ]
+        .contains(&node.name.as_str())
             && let Some(path) = node.args.first_mut()
-            && !["off", "stderr"].contains(&path.as_str()) && !path.contains('$') {
-                *path = base.join(&*path).to_string_lossy().into_owned();
-            }
+            && !["off", "stderr"].contains(&path.as_str())
+            && !path.contains('$')
+        {
+            *path = base.join(&*path).to_string_lossy().into_owned();
+        }
         if node.name == "rgnix_script_config"
             && let Some(arg) = node.args.first_mut()
             && arg != "off"
@@ -60,10 +84,12 @@ fn walk(
             for argument in &mut node.args {
                 if let Some(path) = argument.strip_prefix("jwks=") && !path.starts_with("https://") {
                     *argument = format!("jwks={}", base.join(path).display());
+                } else if let Some(path) = argument.strip_prefix("ca_file=") {
+                    *argument = format!("ca_file={}", base.join(path).display());
                 }
             }
         }
-        if node.name == "rgnix_external_rate_limit" {
+        if matches!(node.name.as_str(), "rgnix_external_rate_limit" | "rgnix_auth_request") {
             for argument in &mut node.args {
                 if let Some(path) = argument.strip_prefix("ca_file=") {
                     *argument = format!("ca_file={}", base.join(path).display());

@@ -201,6 +201,8 @@ impl Bundle {
                         | "proxy_ssl_certificate"
                         | "proxy_ssl_certificate_key"
                         | "proxy_ssl_trusted_certificate"
+                        | "rgnix_acme_dns_webhook_token_file"
+                        | "rgnix_acme_eab_hmac_key_file"
                 );
                 let asset = is_secret_directive
                     || matches!(
@@ -292,7 +294,10 @@ impl Bundle {
                         }
                     }
                 }
-                if node.name == "rgnix_external_rate_limit" {
+                if matches!(
+                    node.name.as_str(),
+                    "rgnix_external_rate_limit" | "rgnix_auth_request"
+                ) {
                     for arg in &mut node.args {
                         if let Some(path) = arg.strip_prefix("ca_file=") {
                             let original = base.join(path);
@@ -318,6 +323,8 @@ impl Bundle {
                         | "proxy_cache_path"
                         | "proxy_temp_path"
                         | "client_body_temp_path"
+                        | "rgnix_acme_storage"
+                        | "rgnix_acme_dns_command"
                 ) && let Some(path) = node.args.first_mut()
                     && path != "off"
                     && path != "stderr"
@@ -375,6 +382,8 @@ impl Bundle {
                         | "proxy_ssl_certificate"
                         | "proxy_ssl_certificate_key"
                         | "proxy_ssl_trusted_certificate"
+                        | "rgnix_acme_dns_webhook_token_file"
+                        | "rgnix_acme_eab_hmac_key_file"
                 ) && node.args.len() == 1
                     && let Some(path) = map.get(&node.args[0])
                 {
@@ -407,6 +416,8 @@ impl Bundle {
                         | "proxy_ssl_certificate"
                         | "proxy_ssl_certificate_key"
                         | "proxy_ssl_trusted_certificate"
+                        | "rgnix_acme_dns_webhook_token_file"
+                        | "rgnix_acme_eab_hmac_key_file"
                 ) && node.args.len() == 1
                     && node.args[0].starts_with("asset-")
                 {

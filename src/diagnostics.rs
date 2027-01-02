@@ -578,28 +578,58 @@ impl Admin {
                     let clear_all = args
                         .get("all")
                         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    let rh = match args.get("route_hash") {
+                        Some(s) => match s.parse::<u64>() {
+                            Ok(v) => Some(v),
+                            Err(_) => {
+                                return (400, json!({"error":"invalid route_hash parameter"}));
+                            }
+                        },
+                        None => None,
+                    };
+                    let disc = match args.get("disc") {
+                        Some(s) => match crate::defense::cli::parse_discriminator_hash(s) {
+                            Ok(v) => Some(v),
+                            Err(_) => {
+                                return (400, json!({"error":"invalid disc parameter"}));
+                            }
+                        },
+                        None => None,
+                    };
                     let (cleared, xdp_unban_sent, ip_str, route_hash) = if clear_all {
                         self.shared.response_feedback.clear_all();
                         (self.shared.taint.clear_all(), false, None, None)
-                    } else if let Some(raw_ip) = args.get("ip") {
-                        let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
-                            return (400, json!({"error":"invalid ip query parameter"}));
-                        };
-                        let rh = match args.get("route_hash") {
-                            Some(s) => match s.parse::<u64>() {
-                                Ok(v) => Some(v),
+                    } else if let Some(d) = disc {
+                        let parsed_ip = match args.get("ip") {
+                            Some(raw_ip) => match raw_ip.trim().parse::<std::net::IpAddr>() {
+                                Ok(ip) => Some(ip),
                                 Err(_) => {
-                                    return (400, json!({"error":"invalid route_hash parameter"}));
+                                    return (400, json!({"error":"invalid ip query parameter"}));
                                 }
                             },
                             None => None,
                         };
+                        self.shared
+                            .response_feedback
+                            .clear_discriminator(parsed_ip, d, rh);
+                        let n = self.shared.taint.clear_discriminator(parsed_ip, d, rh);
+                        (n, false, parsed_ip.map(|i| i.to_string()), rh)
+                    } else if let Some(raw_ip) = args.get("ip") {
+                        let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
+                            return (400, json!({"error":"invalid ip query parameter"}));
+                        };
                         self.shared.response_feedback.clear_ip(ip, rh);
                         let n = self.shared.taint.clear_ip(ip, rh);
-                        let xdp = self.shared.ban_client.unban_ip(ip);
+                        let xdp = self.shared.ban_client.unban_ip_with_v6_prefix(
+                            ip,
+                            crate::defense::taint::taint_ipv6_prefix(),
+                        );
                         (n, xdp, Some(ip.to_string()), rh)
                     } else {
-                        return (400, json!({"error":"specify ?ip=<addr> or ?all=true"}));
+                        return (
+                            400,
+                            json!({"error":"specify ?ip=<addr>, ?disc=<hash>, or ?all=true"}),
+                        );
                     };
                     let stats = self.shared.taint.stats();
                     for (k, v) in [
@@ -614,7 +644,7 @@ impl Admin {
                     }
                     (
                         200,
-                        json!({"cleared": cleared, "all": clear_all, "ip": ip_str, "route_hash": route_hash, "xdp_unban_sent": xdp_unban_sent, "stats": stats}),
+                        json!({"cleared": cleared, "all": clear_all, "ip": ip_str, "disc": disc, "route_hash": route_hash, "xdp_unban_sent": xdp_unban_sent, "stats": stats}),
                     )
                 }
                 _ => (405, json!({"error":"GET or DELETE required"})),
@@ -729,10 +759,12 @@ fn route(route: &crate::model::Route) -> Value {
             *v = Value::String(u.into());
         }
     }
-    if let Some(v) = settings.pointer_mut("/traffic/external_rate/ca_pem")
-        && !v.is_null()
-    {
-        *v = json!("[redacted]");
+    for ca_ptr in ["/traffic/external_rate/ca_pem", "/security/external/ca_pem"] {
+        if let Some(v) = settings.pointer_mut(ca_ptr)
+            && !v.is_null()
+        {
+            *v = json!("[redacted]");
+        }
     }
     if let Some(v) = settings.get_mut("request_headers") {
         *v = json!(
@@ -766,11 +798,15 @@ fn route(route: &crate::model::Route) -> Value {
             }
         }
     }
+    let default_fuel = match route.script.as_ref().map(|s| s.abi) {
+        Some(crate::script::PluginAbi::V2) => crate::script::FUEL_V2,
+        _ => crate::script::FUEL,
+    };
     let fuel_limit = route
         .plugin_config
         .as_ref()
         .and_then(|c| c.fuel)
-        .unwrap_or(crate::script::FUEL);
+        .unwrap_or(default_fuel);
     json!({"id":route.id,"match":route.matcher,"action":route.action,"settings":settings,"script":route.script.as_ref().map(|s|&s.digest),"fuel_limit":fuel_limit,"allowed_backends":route.allowed_backends,"tenant":route.tenant.as_ref().map(|t|t.diagnostic()),"traffic":route.rollout.as_ref().map(|r|r.diagnostic())})
 }
 fn routes(snapshot: &RuntimeSnapshot) -> Value {
@@ -808,7 +844,7 @@ pub(crate) fn config_payload(
     let configured_peers = shared.taint_gossip.peers.len();
     let healthy_peers = shared.taint_gossip.peers.healthy_peer_count(
         std::time::Instant::now(),
-        crate::defense::gossip::DEFAULT_PEER_LIVENESS_TTL,
+        crate::defense::gossip::peer_liveness_ttl(),
     );
     let gossip_degraded = has_gossip_route
         && (!shared.taint_gossip.enabled || (configured_peers > 0 && healthy_peers == 0));
@@ -942,12 +978,14 @@ pub fn explain(
     )
 }
 
+pub(crate) const DEFAULT_ADMIN_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 fn admin_max_response_bytes() -> usize {
     static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| {
         crate::runtime::env_parse_clamped(
             "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
-            8 * 1024 * 1024usize,
+            DEFAULT_ADMIN_MAX_RESPONSE_BYTES,
             256 * 1024,
             128 * 1024 * 1024,
         )
@@ -955,7 +993,10 @@ fn admin_max_response_bytes() -> usize {
 }
 
 fn admin_max_request_bytes(path: &str) -> usize {
-    if path.starts_with("/validate") || path.contains("admission") {
+    if path.starts_with("/v1/validate")
+        || path.starts_with("/validate")
+        || path.contains("admission")
+    {
         static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *VAL.get_or_init(|| {
             crate::runtime::env_parse_clamped(
@@ -1080,6 +1121,7 @@ mod tests {
                 ..Default::default()
             },
             backend: None,
+            plugin_mirrors: &[],
             original_uri: "/",
             original_peer: "10.0.0.1",
             scheme: "http",
@@ -1145,5 +1187,109 @@ mod tests {
             ok_status, 200,
             "omitted listener defaults to first: {ok_body}"
         );
+    }
+
+    #[test]
+    fn admin_max_request_bytes_applies_admission_cap_to_v1_validate_routes() {
+        let admission_cap = admin_max_request_bytes("/validate");
+        let default_cap = admin_max_request_bytes("/v1/simulate");
+        assert!(admission_cap >= 4 * 1024 * 1024);
+        assert_eq!(admin_max_request_bytes("/v1/validate"), admission_cap);
+        assert_eq!(
+            admin_max_request_bytes("/v1/validate/gateway"),
+            admission_cap
+        );
+        assert_eq!(admin_max_request_bytes("/admission"), admission_cap);
+        assert!(default_cap <= admission_cap);
+    }
+
+    #[tokio::test]
+    async fn simulate_executes_declarative_experiments_enforces_capabilities_and_previews_mirrors()
+    -> Result<()> {
+        use crate::model::{Action, Endpoint};
+        let addr: SocketAddr = "127.0.0.1:18094".parse()?;
+        let mut snap = RuntimeSnapshot::empty(vec![Listener::for_test(&addr.to_string(), false)]);
+        snap.backends.insert(
+            "v1".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![Endpoint {
+                    address: "127.0.0.1:19001".parse()?,
+                    weight: 1,
+                }],
+                false,
+                "v1.svc".into(),
+                "v1.svc".into(),
+            )),
+        );
+        snap.backends.insert(
+            "v2".into(),
+            Arc::new(crate::backend::Backend::new(
+                vec![Endpoint {
+                    address: "127.0.0.1:19002".parse()?,
+                    weight: 1,
+                }],
+                false,
+                "v2.svc".into(),
+                "v2.svc".into(),
+            )),
+        );
+        let decl = crate::model::DeclarativeExperiment::from_params_value(&json!({
+            "enabled": true,
+            "rules": [{
+                "name": "shadow-v2",
+                "match": { "methods": ["GET"], "path_prefix": "/api" },
+                "sampling": "request",
+                "mirror_bps": 10000,
+                "mirrors": ["v2"],
+                "require_healthy": true
+            }]
+        }))?
+        .unwrap();
+        let mut route = Route::for_test("exp-route", PathMatch::GatewayPrefix("/api".into()));
+        route.action = Action::Proxy {
+            backend: "v1".into(),
+            uri: None,
+        };
+        route.allowed_backends.insert("v1".into(), "v1".into());
+        route.allowed_backends.insert("v2".into(), "v2".into());
+        route.settings.experiment.declarative = Some(Arc::new(decl));
+        route.settings.script_policy.capabilities.allow_mirror = true;
+        snap.hosts.push(VirtualHost {
+            listener: addr,
+            names: vec!["exp.test".into()],
+            default: false,
+            ingress: false,
+            routes: vec![Arc::new(route)],
+            rewrites: vec![],
+        });
+        snap.reindex();
+
+        let sim = simulate(
+            &snap,
+            serde_json::from_value(json!({"host": "exp.test", "path": "/api/items"})).unwrap(),
+            false,
+        )
+        .await?;
+        assert_eq!(sim["plugin"]["declarative"], true);
+        assert_eq!(sim["plugin"]["mirrors"], json!(["v2"]));
+        assert_eq!(sim["outbound"]["mirrors"][0]["source"], "plugin");
+        assert_eq!(sim["outbound"]["mirrors"][0]["backend"], "v2");
+
+        // Disabling experiments bypasses declarative execution cleanly.
+        let mut snap_dis = snap.clone();
+        Arc::make_mut(&mut snap_dis.hosts[0].routes[0])
+            .settings
+            .experiment
+            .experiments_disabled = true;
+        snap_dis.reindex();
+        let sim_dis = simulate(
+            &snap_dis,
+            serde_json::from_value(json!({"host": "exp.test", "path": "/api/items"})).unwrap(),
+            false,
+        )
+        .await?;
+        assert_eq!(sim_dis["plugin"]["bypassed"], true);
+        assert_eq!(sim_dis["outbound"]["mirrors"], json!([]));
+        Ok(())
     }
 }

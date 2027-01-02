@@ -250,6 +250,7 @@ pub fn serve_with_extensions(
     let caps = crate::tls_policy::CryptoCapabilities::detect();
     if limits.require_pqc {
         caps.verify_require_pqc()?;
+        crate::tls_policy::set_control_require_pqc(true);
     }
     crate::io_uring::validate_entries(limits.io_uring_entries)?;
     crate::io_uring::validate_buf_ring_entries(limits.io_uring_buf_ring_entries)?;
@@ -393,7 +394,8 @@ pub fn serve_with_extensions(
         .collect();
     #[cfg(feature = "http3")]
     let http3_shards = http3_listeners.len()
-        * (1 + (if threads > 1 { threads } else { 0 }) + host::http3_blocking_threads(threads));
+        * (1 + (if threads > 1 { threads } else { 0 })
+            + host::effective_http3_blocking_threads(threads));
     #[cfg(not(feature = "http3"))]
     let http3_shards = 0;
     let metric_workers = snapshot.listeners.len() * threads + http3_shards;
@@ -555,6 +557,7 @@ pub fn serve_with_extensions(
         max_plugins: limits.max_plugin_instances,
         max_mirrors: limits.max_mirrors,
         max_admission: max_admission_concurrency(),
+        metric_provider: extensions.metric_provider.clone(),
     });
     Telemetry::observe_runtime(&shared, &limits)?;
     let mut server = host::Host::new(shared.clone(), &limits);

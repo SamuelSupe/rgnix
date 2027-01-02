@@ -104,6 +104,12 @@ pub(super) fn apply_spec_fields(
                 !timeout.is_zero() && timeout <= Duration::from_secs(30),
                 "externalAuth timeout must be 1ms..=30s"
             );
+            if let Some(ca_ref) = &auth.ca_secret_ref {
+                ensure!(
+                    crate::tenancy::dns_subdomain_name(ca_ref.trim()),
+                    "invalid externalAuth.caSecretRef"
+                );
+            }
             let check = crate::security::External {
                 url: "http://auth/".into(),
                 timeout,
@@ -111,7 +117,16 @@ pub(super) fn apply_spec_fields(
                     .response_headers
                     .iter()
                     .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
                     .collect(),
+                method: auth.method.as_ref().map(|m| m.trim().to_ascii_uppercase()),
+                forward_headers: auth
+                    .forward_headers
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                server_name: auth.server_name.as_ref().map(|s| s.trim().to_owned()),
                 ..Default::default()
             };
             check.validate()?;
@@ -342,13 +357,17 @@ pub(super) fn apply_spec_fields(
         }
         if let Some(guard) = &t.mirror_guard {
             let timeout = crate::config::duration(&guard.timeout)?;
+            let max_mirror_timeout =
+                Duration::from_millis(crate::proxy::mirror::MAX_MIRROR_TIMEOUT_MS);
             ensure!(
-                !timeout.is_zero() && timeout <= Duration::from_secs(30),
-                "mirrorGuard.timeout must be 1ms..=30s"
+                !timeout.is_zero() && timeout <= max_mirror_timeout,
+                "mirrorGuard.timeout must be 1ms..={}ms",
+                crate::proxy::mirror::MAX_MIRROR_TIMEOUT_MS
             );
+            let max_mirror_body = crate::proxy::mirror::max_mirror_body_bytes();
             ensure!(
-                guard.max_body_bytes <= 1024 * 1024,
-                "mirrorGuard.maxBodyBytes must be <= 1 MiB"
+                guard.max_body_bytes <= max_mirror_body,
+                "mirrorGuard.maxBodyBytes must be <= {max_mirror_body}"
             );
             ensure!(
                 guard.max_qps.is_none_or(|q| (1..=1_000_000).contains(&q)),

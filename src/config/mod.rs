@@ -124,6 +124,8 @@ pub(crate) const SUPPORTED_DIRECTIVES: &[&str] = &[
     // Frontend & upstream TLS / HTTP versions
     "ssl_certificate",
     "ssl_certificate_key",
+    "ssl_protocols",
+    "ssl_ciphers",
     "ssl_pqc",
     "ssl_ecdh_curve",
     "http2",
@@ -188,6 +190,11 @@ pub(crate) const SUPPORTED_DIRECTIVES: &[&str] = &[
     "rgnix_acme_key_type",
     "rgnix_acme_dns_command",
     "rgnix_acme_dns_webhook",
+    "rgnix_acme_dns_webhook_header",
+    "rgnix_acme_dns_webhook_token_file",
+    "rgnix_acme_eab_kid",
+    "rgnix_acme_eab_hmac_key",
+    "rgnix_acme_eab_hmac_key_file",
     "rgnix_acme_domains",
     "rgnix_acme_ca_certificate",
     "rgnix_acme_check_interval",
@@ -697,19 +704,38 @@ fn build_route(
         }
     }
     if let Some(defense_policy) = &scope.defense_policy {
-        let resolve_standalone = |target: Option<&str>, label: &str| -> Result<Option<String>> {
-            let Some(name) = target else {
-                return Ok(None);
+        let mut resolve_standalone =
+            |target: Option<&str>, label: &str| -> Result<Option<String>> {
+                let Some(name) = target else {
+                    return Ok(None);
+                };
+                if snapshot.backends.contains_key(name) {
+                    return Ok(Some(name.to_owned()));
+                }
+                if let Some((is_https, upstream_name)) = name
+                    .strip_prefix("https://")
+                    .map(|u| (true, u))
+                    .or_else(|| name.strip_prefix("http://").map(|u| (false, u)))
+                {
+                    let upstream_name = upstream_name.trim_end_matches('/');
+                    if let Some(group) = snapshot.backends.get(upstream_name).cloned() {
+                        let key = format!(
+                            "{}://{upstream_name}",
+                            if is_https { "https" } else { "http" }
+                        );
+                        let host = upstream_name.to_owned();
+                        snapshot.backends.entry(key.clone()).or_insert_with(|| {
+                            Arc::new(group.transport_shared_limits(is_https, host.clone(), host))
+                        });
+                        return Ok(Some(key));
+                    }
+                }
+                let http_key = format!("http://{name}");
+                if snapshot.backends.contains_key(&http_key) {
+                    return Ok(Some(http_key));
+                }
+                bail!("{label} {name:?} must reference a declared upstream block");
             };
-            if snapshot.backends.contains_key(name) {
-                return Ok(Some(name.to_owned()));
-            }
-            let http_key = format!("http://{name}");
-            if snapshot.backends.contains_key(&http_key) {
-                return Ok(Some(http_key));
-            }
-            bail!("{label} {name:?} must reference a declared upstream block");
-        };
         let hp = resolve_standalone(
             defense_policy.deception.honeypot_backend.as_deref(),
             "deception.honeypotBackend",
@@ -996,10 +1022,11 @@ fn apply(
                         );
                     } else {
                         ensure!(
-                            (v == "$uri"
-                                || v == "$uri/"
-                                || (v.starts_with('/') && !v.contains(['$', '?', '#']))),
-                            "try_files supports $uri, $uri/ and literal absolute paths"
+                            !v.is_empty()
+                                && !v.contains(['?', '#'])
+                                && (v.starts_with('/') || v.starts_with("$uri"))
+                                && !v.replace("$uri", "").contains('$'),
+                            "try_files supports literal absolute paths and $uri templates (e.g. $uri, $uri.html, /cached$uri)"
                         );
                     }
                 }
@@ -1173,6 +1200,29 @@ fn apply(
                 one(n)?;
                 ensure!(context != "location", "TLS is not valid in location");
                 s.key = Some(resolve_asset_path(assets, base, &n.args[0]));
+            }
+            "ssl_protocols" => {
+                ensure!(
+                    context != "location" && !n.args.is_empty(),
+                    "ssl_protocols is not valid in location and requires TLSv1.2 and/or TLSv1.3"
+                );
+                s.tls_policy.min_version =
+                    Some(crate::tls_policy::TlsMinVersion::parse_protocols(&n.args)?);
+                s.tls_policy.validate(false)?;
+            }
+            "ssl_ciphers" => {
+                one(n)?;
+                ensure!(
+                    context != "location",
+                    "ssl_ciphers is not valid in location"
+                );
+                let raw = n.args[0].trim();
+                ensure!(
+                    !raw.is_empty() && raw.len() <= 1024 && !raw.chars().any(char::is_control),
+                    "invalid ssl_ciphers"
+                );
+                s.tls_policy.ciphers = Some(raw.to_owned());
+                s.tls_policy.validate(false)?;
             }
             "ssl_pqc" => {
                 one(n)?;

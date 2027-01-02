@@ -98,17 +98,18 @@ Call `rgnix_wait_ready` using single-channel Kubernetes API mode (no `rgnix-admi
   "k8s_namespace": "<namespace>",
   "route_policy": "<route-policy-name>",
   "expected_sha256": "<sha256-from-step-3>",
-  "replicas": 2,
+  "replicas": "<gateway-replica-count>",
   "timeout_seconds": 60
 }
 ```
 
+- Set `replicas` to the actual ready replica count of the Gateway data-plane Deployment (not a hardcoded guess).
 - Never begin evaluation before `converged: true`.
 - If `rgnix_wait_ready` fails with `RoutePolicy auto-rollback triggered` or `RoutePolicy not accepted`, **stop immediately** and run the Emergency Stop procedure below.
 
 ### Step 6: Compare versions after warmup and report the results
 1. Wait until `now > warmup_until` and sufficient post-warmup samples accumulate.
-2. In your observability platform, compare `baseline` (`primary`) with `candidate-*` (`shadow`). Exclude requests where `rgnix.warmup == "true"`.
+2. In your observability platform, compare the primary `variant` with each shadow/canary `variant` discovered in `allowed_backends` from Step 1 (excluding warmup traffic where `rgnix.warmup == "true"` / JSON access log `warmup == true`).
 3. Immediately set `"enabled": false` in the params ConfigMap once evaluation completes or any regression is detected.
 4. Report the structured verdict (latency P50/P95/P99, error rate, paired parity, recommendation). Hand off canary rollout (`1% -> 5% -> 20% -> 100%`) and promotion to the **independent Release Controller**.
 
@@ -134,14 +135,15 @@ All requests passing through `rgnix` (including requests that bypass RGL or fall
 
 | Layer | Available Fields | Cardinality Rule |
 | :--- | :--- | :--- |
-| **OTLP Trace & Access Log** | `rgnix.exp.id`, `rgnix.variant`, `rgnix.service.version`, `rgnix.git.commit`, `rgnix.traffic_type` (`primary`/`canary`/`shadow`), `rgnix.pair_id`, `rgnix.warmup`, `rgnix.script.digest`, `rgnix.script.decision`, `rgnix.script.reason` | Full fidelity; use for paired comparison |
+| **OTLP Trace Spans** | `rgnix.exp.id`, `rgnix.variant`, `rgnix.service.version`, `rgnix.git.commit`, `rgnix.traffic_type` (`primary`/`canary`/`shadow`), `rgnix.pair_id`, `rgnix.warmup`, `rgnix.script.digest`, `rgnix.script.decision`, `rgnix.script.reason` | Full fidelity; use for paired comparison |
+| **JSON Access Log** | `exp_id`, `variant`, `service_version`, `git_commit`, `traffic_type`, `pair_id`, `warmup`, `script_decision`, `script_reason` | Full fidelity; exact JSON keys emitted by `access_log ... json` |
 | **Prometheus Metrics** | `route`, `variant`, `traffic_type`, `status_class`, `decision`, `reason` | Strictly low-cardinality (never contains `pair_id` or `commit`) |
 | **Downstream HTTP / W3C Baggage** | `X-Rgnix-Traffic-Type`, `X-Rgnix-Variant`, `X-Rgnix-Service-Version`, `X-Rgnix-Exp-Id`, `X-Rgnix-Pair-Id`, `X-Rgnix-Warmup`, `X-Rgnix-Mirror-ReadOnly`, `baggage: rgnix.*` | Automatically propagated to downstream app spans |
 
 **Evaluation discipline:**
 1. **Filter experiment scope & exclude warmup**:
-   `rgnix.exp.id == "<experiment_id>" AND rgnix.warmup != "true"`
-2. **Use paired comparison on `rgnix.pair_id`** for shadow traffic: join `rgnix.traffic_type == "primary"` (`variant == "baseline"`) with `rgnix.traffic_type == "shadow"` (`variant == "candidate-v2"`) on the same `rgnix.pair_id` to inspect paired status codes, response record counts (from app logs/spans), and latency deltas.
+   OTLP traces: `rgnix.exp.id == "<experiment_id>" AND rgnix.warmup != "true"` (or JSON access logs: `exp_id == "<experiment_id>" AND warmup == false`).
+2. **Use paired comparison on `rgnix.pair_id` (`pair_id`)** for shadow traffic: join `traffic_type == "primary"` (`variant == "<primary_variant>"`) with `traffic_type == "shadow"` (`variant == "<candidate_variant>"`) using the exact `variant` labels from `rgnix_inspect_route` on the same `pair_id` to inspect paired status codes, response record counts (from app logs/spans), and latency deltas.
 3. **Watch for shared-storage hot-cache bias**: because the primary request hits V1 milliseconds before the mirror hits V2, V2 may appear artificially faster when both read the same warm storage/page cache. Treat large latency drops with suspicion unless corroborated by CPU/query-plan profiling or A/A calibration.
 
 ---

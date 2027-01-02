@@ -103,7 +103,7 @@ Each step must assign a weight to every Service in `backends`. Individual weight
 
 RGL can override normal traffic selection. A locked rollback takes precedence over RGL, preventing a plugin from forcing traffic back to the failed candidate. Mirroring is independent. A mirror failure cannot trigger primary traffic rollback.
 
-Local automatic rollback retains up to the latest 10,000 candidate samples within the time window. Reaching the error percentage threshold triggers rollback. `max_p95_ms` uses nearest-rank p95 and triggers only when the value strictly exceeds the threshold. With 20 samples, exactly one slow request (5%) leaves p95 within bounds. Both window and latency comparisons use actual elapsed time. In a 60-second window a sample from 60.1 seconds ago has expired. A latency of exactly 100 ms meets a 100 ms threshold, while 100.001 ms exceeds it.
+Local automatic rollback retains up to the latest 10,000 candidate samples within the time window. Reaching the error percentage threshold (`error_percent` / `errorPercent`, or high-precision `error_basis_points` / `errorBasisPoints`, 1–10,000 bps = 0.01%–100%) triggers rollback. `max_p95_ms` uses nearest-rank p95 and triggers only when the value strictly exceeds the threshold. With 20 samples, exactly one slow request (5%) leaves p95 within bounds. Both window and latency comparisons use actual elapsed time. In a 60-second window a sample from 60.1 seconds ago has expired. A latency of exactly 100 ms meets a 100 ms threshold, while 100.001 ms exceeds it.
 
 Error and over-threshold counts update incrementally. Capacity eviction, expiry and stage changes remove the associated counts. Replica reports and diagnostics discard expired samples even without new traffic and read the stage and its statistics together.
 
@@ -132,7 +132,7 @@ Administrators define named providers via `--rollout-metrics-file` or Helm `roll
 }}}
 ```
 
-A JSON pointer selects a number or numeric string in an HTTP(S) response. Both `min` and `max` are inclusive. Configure up to 128 providers and 8 gates per rollout. Background checks run roughly every 5 seconds with a 2-second timeout, 64 KiB response limit and concurrency of 8. HTTPS uses system trust. Checks follow neither redirects nor environment proxy settings. Missing, timed-out, unparseable or more than 60-second-old results block advancement. Passing metrics still require aggregate replica health, sufficient observation time and approval. By default a failed gate only blocks advancement. Setting `metric_rollback` in the traffic policy directs traffic back to the stable backend after repeated business metric failures, even if candidate responses remain HTTP 200.
+A JSON pointer selects a number or numeric string in an HTTP(S) response. Both `min` and `max` are inclusive. Configure up to 128 providers and 8 gates per rollout. Background checks run roughly every 5 seconds with a configurable timeout (default 2s), response limit (default 64 KiB), optional private CA bundle (`ca_file`), and concurrency of 8. Checks follow neither redirects nor environment proxy settings. Missing, timed-out, unparseable or more than 60-second-old results block advancement. Passing metrics still require aggregate replica health, sufficient observation time and approval. By default a failed gate only blocks advancement. Setting `metric_rollback` in the traffic policy directs traffic back to the stable backend after repeated business metric failures, even if candidate responses remain HTTP 200.
 
 ```json
 {

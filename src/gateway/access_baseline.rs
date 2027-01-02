@@ -47,6 +47,14 @@ pub struct BaselineExternalAuthSpec {
     pub timeout: String,
     #[serde(default)]
     pub response_headers: Vec<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub forward_headers: Vec<String>,
+    #[serde(default)]
+    pub ca_secret_ref: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
 }
 
 fn default_auth_timeout() -> String {
@@ -187,6 +195,12 @@ impl AccessBaselineSpec {
                 !timeout.is_zero() && timeout <= Duration::from_secs(30),
                 "accessBaseline.defaultExternalAuth timeout must be 1ms..=30s"
             );
+            if let Some(ca_ref) = &ext.ca_secret_ref {
+                ensure!(
+                    crate::tenancy::dns_subdomain_name(ca_ref.trim()),
+                    "invalid accessBaseline.defaultExternalAuth.caSecretRef"
+                );
+            }
             let check = crate::security::External {
                 url: "http://auth/".into(),
                 timeout,
@@ -194,7 +208,16 @@ impl AccessBaselineSpec {
                     .response_headers
                     .iter()
                     .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
                     .collect(),
+                method: ext.method.as_ref().map(|m| m.trim().to_ascii_uppercase()),
+                forward_headers: ext
+                    .forward_headers
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                server_name: ext.server_name.as_ref().map(|s| s.trim().to_owned()),
                 ..Default::default()
             };
             check.validate()?;
@@ -308,9 +331,62 @@ impl CompiledAccessBaseline {
             );
             let endpoints = backend.endpoints.iter().map(|e| e.address).collect();
             let address = backend.endpoints[0].address;
-            let scheme = if use_tls { "https" } else { "http" };
+            let server_name = if use_tls {
+                Some(
+                    ext.server_name
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| backend.hostname.clone()),
+                )
+            } else {
+                None
+            };
+            let ca_pem = if let Some(ca_ref) = &ext.ca_secret_ref {
+                let ca_name = ca_ref.trim();
+                if tns != policy_ns {
+                    ensure!(
+                        permitted_from_group(
+                            res,
+                            SECURITY_POLICY_GROUP,
+                            policy_ns,
+                            SECURITY_POLICY_KIND,
+                            tns,
+                            "Secret",
+                            ca_name
+                        ),
+                        "RefNotPermitted: accessBaseline.defaultExternalAuth caSecretRef {tns}/{ca_name} requires ReferenceGrant"
+                    );
+                }
+                let sec = bidx.secret(tns, ca_name).with_context(|| {
+                    format!(
+                        "accessBaseline.defaultExternalAuth caSecretRef {tns}/{ca_name} not found"
+                    )
+                })?;
+                let bytes = sec
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("ca.crt"))
+                    .map(|b| b.0.as_slice())
+                    .with_context(|| {
+                        format!(
+                            "accessBaseline.defaultExternalAuth caSecretRef {tns}/{ca_name} missing ca.crt"
+                        )
+                    })?;
+                Some(
+                    String::from_utf8(bytes.to_vec())
+                        .context("accessBaseline.defaultExternalAuth ca.crt must be UTF-8")?,
+                )
+            } else {
+                None
+            };
+            let url = if let Some(sn) = &server_name {
+                format!("https://{sn}:{}{path}", address.port())
+            } else {
+                format!("http://{address}{path}")
+            };
             let auth = crate::security::External {
-                url: format!("{scheme}://{address}{path}"),
+                url,
                 endpoints,
                 pool: Some(Arc::new(backend)),
                 timeout: crate::config::duration(&ext.timeout)?,
@@ -318,8 +394,17 @@ impl CompiledAccessBaseline {
                     .response_headers
                     .iter()
                     .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
                     .collect(),
-                ..Default::default()
+                method: ext.method.as_ref().map(|m| m.trim().to_ascii_uppercase()),
+                forward_headers: ext
+                    .forward_headers
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                server_name,
+                ca_pem,
             };
             auth.validate()?;
             Some(auth)

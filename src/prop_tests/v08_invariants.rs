@@ -960,6 +960,7 @@ fn prop_v08_backend_tls_policy_preserves_pqc_and_wellknown_ca() {
             let expected_policy = TlsPolicy {
                 pqc: modes[m_idx],
                 groups: group_sets[g_idx].clone(),
+                ..Default::default()
             };
             let mut backend =
                 Backend::new(vec![], false, "svc.app.svc".into(), "svc.app.svc".into());

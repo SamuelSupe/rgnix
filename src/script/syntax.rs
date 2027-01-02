@@ -46,11 +46,18 @@ pub(crate) fn parse_entry(source: &str, entry: &str) -> Result<Vec<Function>> {
     Ok(parse_located(source, entry)?.functions)
 }
 
+pub(crate) fn parse_functions(source: &str) -> Result<Vec<Function>> {
+    Ok(parse_located_opt(source, None)?.functions)
+}
+
 pub(crate) struct Parsed {
     pub functions: Vec<Function>,
     pub locations: Vec<(usize, usize)>,
 }
 pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
+    parse_located_opt(source, Some(entry))
+}
+fn parse_located_opt(source: &str, entry: Option<&str>) -> Result<Parsed> {
     ensure!(source.len() <= 256 * 1024, "RGL source exceeds 256 KiB");
     let tokens = lex(source)?;
     let mut parser = Parser {
@@ -101,10 +108,12 @@ pub(crate) fn parse_located(source: &str, entry: &str) -> Result<Parsed> {
             stmt_locations,
         });
     }
-    ensure!(
-        functions.iter().any(|f| f.name == entry),
-        "{entry}() is required"
-    );
+    if let Some(entry) = entry {
+        ensure!(
+            functions.iter().any(|f| f.name == entry),
+            "{entry}() is required"
+        );
+    }
     Ok(Parsed {
         functions,
         locations: parser.locations,

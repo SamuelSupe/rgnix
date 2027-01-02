@@ -174,6 +174,35 @@ end''')
         rows = replay([frame(), frame(source="198.51.100.99"), frame(source="198.51.101.1"), frame(version=6), frame(version=6, source="2001:db8:1::99"), frame(version=6, source="2001:db8:2::1")])
         assert [row["action"] for row in rows] == ["pass", "drop", "pass", "pass", "drop", "pass"]
         passed("IPv4 /24 and IPv6 /64 share bounded subnet budgets")
+        policy.write_text('function on_xdp() if not xdp.allow("custom_subnets", "src_subnet/20/56", 1, 1) then return xdp.drop() end return xdp.pass() end')
+        rows = replay([
+            frame(source="198.51.100.1"),
+            frame(source="198.51.101.9"),
+            frame(source="198.51.112.1"),
+            frame(version=6, source="2001:db8:0:101::1"),
+            frame(version=6, source="2001:db8:0:1ff::9"),
+            frame(version=6, source="2001:db8:0:200::1"),
+        ])
+        assert [row["action"] for row in rows] == ["pass", "drop", "pass", "pass", "drop", "pass"], rows
+        passed("custom src_subnet/20/56 masks arbitrary IPv4/IPv6 prefixes in kernel")
+
+        def geneve_teb_frame(inner_dest="198.51.100.1"):
+            inner = frame(dest=inner_dest)
+            geneve = bytes([0x01, 0x00, 0x65, 0x58, 0, 0, 0, 0, 0x01, 0x02, 0x03, 0x04])  # ver=0, opt_len=1 (4B), proto=TEB
+            udp = struct.pack("!HHHH", 12345, 6081, 8 + len(geneve) + len(inner), 0)
+            src = ipaddress.ip_address("10.0.0.2").packed
+            dst = ipaddress.ip_address("10.0.0.1").packed
+            ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp) + len(geneve) + len(inner), 1, 0, 64, 17, 0, src, dst)
+            eth = bytes.fromhex("0200000000010200000000020800")
+            return eth + ip + udp + geneve + inner
+
+        policy.write_text('function on_xdp() return xdp.drop("geneve-inner") end')
+        rows = replay(
+            [geneve_teb_frame("198.51.100.1"), geneve_teb_frame("192.0.2.9")],
+            {"scope": {"encap": "geneve", "geneve_port": 6081, "destinations": ["198.51.100.0/24"], "protocols": [6]}},
+        )
+        assert [row["action"] for row in rows] == ["drop", "pass"], rows
+        passed("RFC 8926 Geneve TEB+options decapsulation enforces inner scope in kernel")
         policy.write_text('function on_xdp() if pkt.src_in_set("blocked") then return xdp.drop("blocklist") end return xdp.pass() end')
         rows = replay([frame(), frame(version=6), frame(source="192.0.2.1")], {"sets": {"blocked": [{"cidr": "198.51.100.0/24"}, {"cidr": "2001:db8::/32"}, {"cidr": "192.0.2.0/24", "expires_at": 1}]}})
         assert [row["action"] for row in rows] == ["drop", "drop", "pass"]

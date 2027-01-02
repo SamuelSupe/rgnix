@@ -82,8 +82,8 @@ pub(super) fn apply(
                 s.settings.security.external = None;
             } else {
                 ensure!(
-                    (1..=5).contains(&n.args.len()),
-                    "auth request expects URL [timeout=3s] [headers=x-user,x-tenant] [method=GET|POST|HEAD] [forward_headers=x-api-key]"
+                    (1..=7).contains(&n.args.len()),
+                    "auth request expects URL [timeout=3s] [headers=x-user,x-tenant] [method=GET|POST|HEAD] [forward_headers=x-api-key] [ca_file=ca.pem] [server_name=auth.internal]"
                 );
                 let mut auth = crate::security::External {
                     url: n.args[0].clone(),
@@ -108,6 +108,15 @@ pub(super) fn apply(
                             .map(|h| h.trim().to_ascii_lowercase())
                             .filter(|h| !h.is_empty())
                             .collect();
+                    } else if let Some(v) = arg.strip_prefix("ca_file=") {
+                        let ca_path = resolve_asset_path(assets, base, v);
+                        auth.ca_pem = Some(read_asset_string(assets, &ca_path)?);
+                    } else if let Some(v) = arg.strip_prefix("server_name=") {
+                        ensure!(
+                            !v.is_empty() && !v.chars().any(char::is_control),
+                            "invalid auth server_name"
+                        );
+                        auth.server_name = Some(v.to_owned());
                     } else {
                         bail!("unknown auth option {arg}");
                     }

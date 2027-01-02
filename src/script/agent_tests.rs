@@ -1757,3 +1757,279 @@ end
         rgl_fuzz.mirror_counts
     );
 }
+
+#[test]
+fn batch2_mcp_declarative_tests_schemas_and_multidoc_defense_apply() {
+    use crate::script::agent::{
+        BackendContract, McpPolicy, RouteContract, VerifyInput, handle_mcp_message, verify_rgl,
+    };
+
+    // 1. Scriptless declarative verify_rgl executes `input.tests` (both passing and failing).
+    let contract = RouteContract {
+        route: "app/orders".into(),
+        namespace: "app".into(),
+        allowed_backends: vec![
+            BackendContract {
+                alias: "v1".into(),
+                backend_key: None,
+                variant: Some("primary".into()),
+                version: None,
+                commit: None,
+                healthy: true,
+            },
+            BackendContract {
+                alias: "v2".into(),
+                backend_key: None,
+                variant: Some("shadow".into()),
+                version: None,
+                commit: None,
+                healthy: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let params = json!({
+        "enabled": true,
+        "rules": [{
+            "name": "mirror-vip",
+            "match": {
+                "methods": ["GET"],
+                "path_prefix": "/orders",
+                "headers": {"x-tier": "vip"}
+            },
+            "mirror_bps": 10000,
+            "mirrors": ["v2"],
+            "require_healthy": false
+        }]
+    });
+    let pass_rep = verify_rgl(VerifyInput {
+        source: String::new(),
+        params: Some(params.clone()),
+        contract: Some(contract.clone()),
+        strict: true,
+        tests: Some(json!({
+            "cases": [
+                {
+                    "name": "vip-mirrors-v2",
+                    "request": {"method": "GET", "path": "/orders/1", "headers": {"x-tier": "vip"}},
+                    "expect": {"decision": "pass", "mirrors": ["v2"]}
+                },
+                {
+                    "name": "regular-no-mirror",
+                    "request": {"method": "GET", "path": "/orders/1", "headers": {"x-tier": "std"}},
+                    "expect": {"decision": "pass", "mirrors": []}
+                }
+            ]
+        })),
+        fuzz_cases: 0,
+        max_fuel_pct: 50.0,
+        before_source: None,
+        before_params: None,
+        corpus: None,
+        validate_admin_url: None,
+        validate_token_file: None,
+        validate_ca_file: None,
+        validate_manifest_yaml: None,
+    })
+    .unwrap();
+    assert!(
+        pass_rep.ok,
+        "expected declarative tests to pass: {:?}",
+        pass_rep.diagnostics
+    );
+    assert_eq!(pass_rep.unit_tests.as_ref().unwrap().passed, 2);
+
+    let fail_rep = verify_rgl(VerifyInput {
+        source: String::new(),
+        params: Some(params),
+        contract: Some(contract),
+        strict: true,
+        tests: Some(json!({
+            "cases": [
+                {
+                    "name": "wrong-expectation",
+                    "request": {"method": "GET", "path": "/orders/1", "headers": {"x-tier": "vip"}},
+                    "expect": {"decision": "pass", "mirrors": ["v1"]}
+                }
+            ]
+        })),
+        fuzz_cases: 0,
+        max_fuel_pct: 50.0,
+        before_source: None,
+        before_params: None,
+        corpus: None,
+        validate_admin_url: None,
+        validate_token_file: None,
+        validate_ca_file: None,
+        validate_manifest_yaml: None,
+    })
+    .unwrap();
+    assert!(
+        !fail_rep.ok,
+        "failing declarative assertion must fail verify_rgl"
+    );
+    assert_eq!(fail_rep.unit_tests.as_ref().unwrap().failed, 1);
+
+    // 2. MCP tools/list exposes validate_ca_file on rgnix_verify_rgl and openapi_path on rgnix_defense_audit_coverage.
+    let list =
+        handle_mcp_message(&json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let verify_tool = tools
+        .iter()
+        .find(|t| t["name"] == "rgnix_verify_rgl")
+        .unwrap();
+    assert!(
+        verify_tool["inputSchema"]["properties"]
+            .get("validate_ca_file")
+            .is_some(),
+        "rgnix_verify_rgl schema must expose validate_ca_file"
+    );
+    let audit_tool = tools
+        .iter()
+        .find(|t| t["name"] == "rgnix_defense_audit_coverage")
+        .unwrap();
+    assert!(
+        audit_tool["inputSchema"]["properties"]
+            .get("openapi_path")
+            .is_some(),
+        "rgnix_defense_audit_coverage schema must expose openapi_path"
+    );
+
+    // 3. rgnix_defense_apply dry-run accepts multi-document YAML (ReferenceGrant + SecurityPolicy).
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("defense.yaml");
+    let write_pol = McpPolicy::from_guard(crate::defense::cli::WriteGuard {
+        enabled: true,
+        enforce_file_allowlist: true,
+        allowed_files: vec![target.clone()],
+        ..Default::default()
+    });
+    let multi_yaml = r#"
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-kya
+  namespace: sec-ns
+spec:
+  from:
+    - group: rgnix.io
+      kind: SecurityPolicy
+      namespace: app
+  to:
+    - group: ""
+      kind: Secret
+---
+apiVersion: rgnix.io/v1beta1
+kind: SecurityPolicy
+metadata:
+  name: app-defense
+  namespace: app
+spec:
+  mode: observe
+  waf:
+    rulesets: ["sqli"]
+"#;
+    let apply_resp = crate::script::agent::handle_mcp_message_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "rgnix_defense_apply",
+                "arguments": {
+                    "target_file": target.to_string_lossy(),
+                    "manifest_yaml": multi_yaml,
+                    "reason": "test-multidoc-dry-run",
+                    "dry_run": true
+                }
+            }
+        }),
+        &write_pol,
+    )
+    .unwrap();
+    assert_eq!(
+        apply_resp["result"]["isError"], false,
+        "multi-doc YAML rgnix_defense_apply dry-run must succeed: {apply_resp}"
+    );
+}
+
+#[test]
+fn holistic_audit_script_tools_fuzz_and_declarative_health_regressions() {
+    // 1. Declarative test runner honors unhealthy_backends AND strict `mirrors: []`.
+    let params = json!({
+        "enabled": true,
+        "rules": [{
+            "name": "shadow-v2",
+            "match": { "methods": ["GET"], "path_prefix": "/api" },
+            "sampling": "request",
+            "mirror_bps": 10000,
+            "mirrors": ["v2:8080"],
+            "require_healthy": true
+        }]
+    });
+    let suite: crate::script::tools::TestSuite = serde_json::from_value(json!({
+        "cases": [
+            {
+                "name": "healthy target mirrors",
+                "request": { "method": "GET", "path": "/api/items", "healthy_backends": ["v2:8080"] },
+                "expect": { "decision": "pass", "mirrors": ["v2:8080"] }
+            },
+            {
+                "name": "unhealthy target suppresses mirror",
+                "request": { "method": "GET", "path": "/api/items", "unhealthy_backends": ["v2:8080"] },
+                "expect": { "decision": "pass", "mirrors": [] }
+            }
+        ]
+    }))
+    .unwrap();
+    let decl = crate::model::DeclarativeExperiment::from_params_value(&params)
+        .unwrap()
+        .unwrap();
+    let report = crate::script::tools::run_tests_declarative("decl", &decl, suite).unwrap();
+    assert_eq!(report.failed, 0, "cases: {:?}", report.cases);
+
+    // Expecting `mirrors: []` when a mirror IS emitted must FAIL.
+    let bad_suite: crate::script::tools::TestSuite = serde_json::from_value(json!({
+        "cases": [{
+            "name": "unexpected mirror caught",
+            "request": { "method": "GET", "path": "/api/items" },
+            "expect": { "decision": "pass", "mirrors": [] }
+        }]
+    }))
+    .unwrap();
+    let bad_rep = crate::script::tools::run_tests_declarative("decl", &decl, bad_suite).unwrap();
+    assert_eq!(bad_rep.failed, 1);
+
+    // 2. AST-based diagnose_source does not misclassify comments mentioning `function on_xdp`.
+    let http_with_comment = r#"
+-- example note: function on_xdp() is for kernel hooks
+function on_request()
+    return route.pass()
+end
+"#;
+    assert!(
+        crate::script::tools::diagnose_source(http_with_comment).is_empty(),
+        "HTTP script mentioning function on_xdp in comment must diagnose as HTTP RGL"
+    );
+
+    // 3. AST-based verify_rgl fuzzing handles args, cookies, claims, and defense builtins cleanly.
+    let rgl = r#"
+function on_request()
+    local p = req.path()
+    if str.starts_with(p, "/v2/orders") and req.arg_or("mode", "") == "canary" then
+        if req.cookie("ring") == "beta" and sec.has_tag("sqli") then
+            return route.pass()
+        end
+    end
+    return route.pass()
+end
+"#;
+    let ver = verify_rgl(VerifyInput {
+        source: rgl.into(),
+        fuzz_cases: 32,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(ver.ok, "verify failed: {:?}", ver.diagnostics);
+    assert_eq!(ver.fuzz.as_ref().unwrap().traps, 0);
+}

@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ns="${1:?usage: otlp-collector-e2e.sh dedicated-namespace [context]}"
-context="${2:-orbstack}"
+context="${2:-$(kubectl config current-context 2>/dev/null || echo orbstack)}"
+default_tag="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
+otlp_replicas="${RGNIX_OTLP_REPLICAS:-2}"
 k=(kubectl --context "$context" -n "$ns")
 work="$(mktemp -d /tmp/rgnix-otlp.XXXXXX)"
 forward_pid=""
@@ -103,7 +105,9 @@ EOF
 helm upgrade --install rgnix-otlp charts/rgnix --kube-context "$context" -n "$ns" \
   --set ingressClass="$ns" --set service.type=ClusterIP --set image.pullPolicy=Never \
   --set "watchNamespaces[0]=$ns" \
-  --set image.tag="${RGNIX_IMAGE_TAG:-0.4.0}" \
+  --set replicaCount="$otlp_replicas" \
+  --set image.repository="${RGNIX_IMAGE_REPOSITORY:-ghcr.io/samuelsupe/rgnix}" \
+  --set image.tag="${RGNIX_IMAGE_TAG:-$default_tag}" \
   --set otlpLogs.endpoint="https://collector.$ns.svc:4318/v1/logs" \
   --set otlpLogs.serviceName=rgnix-ingress-qa \
   --set otlpLogs.headersSecret.name=otlp-auth --set otlpLogs.caConfigMap.name=otlp-ca \
@@ -134,7 +138,7 @@ spec:
 EOF
 
 pods="$("${k[@]}" get pods -l app.kubernetes.io/instance=rgnix-otlp -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}' | awk 'NF == 1 {print $1}')"
-[[ "$(wc -w <<< "$pods" | tr -d ' ')" == 2 ]] || { echo "Expected two controller replicas" >&2; exit 1; }
+[[ "$(wc -w <<< "$pods" | tr -d ' ')" == "$otlp_replicas" ]] || { echo "Expected $otlp_replicas controller replicas" >&2; exit 1; }
 for pod in $pods; do
   "${k[@]}" port-forward "pod/$pod" :8080 :9090 > "$work/forward.log" 2>&1 &
   forward_pid=$!

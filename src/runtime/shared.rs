@@ -61,6 +61,7 @@ pub(super) struct SharedInit<'a> {
     pub(super) max_plugins: usize,
     pub(super) max_mirrors: usize,
     pub(super) max_admission: usize,
+    pub(super) metric_provider: Option<Arc<dyn crate::rollout::metrics::MetricProvider>>,
 }
 
 pub struct Shared {
@@ -84,6 +85,7 @@ pub struct Shared {
     pub simulations: Arc<tokio::sync::Semaphore>,
     pub admission_validations: Arc<tokio::sync::Semaphore>,
     pub controls: Arc<crate::controls::Controls>,
+    pub metric_provider: Option<Arc<dyn crate::rollout::metrics::MetricProvider>>,
     pub metric_results:
         Mutex<std::collections::BTreeMap<String, crate::rollout::metrics::Observation>>,
     pub(super) publication: Mutex<Publication>,
@@ -111,6 +113,16 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Returns `true` when `name` is handled by a static metric gate in `controls`
+    /// or by a registered custom [`crate::rollout::metrics::MetricProvider`].
+    pub fn has_metric_gate(&self, controls: &crate::controls::State, name: &str) -> bool {
+        controls.metrics.gates.contains_key(name)
+            || self
+                .metric_provider
+                .as_ref()
+                .is_some_and(|provider| provider.handles_gate(name))
+    }
+
     /// Lazily constructs the shared `reqwest::Client` used by `auth_request` and
     /// rollout metric gates so deployments without external auth never load system
     /// root CAs or rustls/reqwest pools at startup.
@@ -272,6 +284,7 @@ impl Shared {
             max_plugins: 8,
             max_mirrors: 4,
             max_admission: 8,
+            metric_provider: None,
         })
     }
 
@@ -324,6 +337,7 @@ impl Shared {
             max_plugins,
             max_mirrors: 4,
             max_admission: 8,
+            metric_provider: None,
         })
     }
 
@@ -364,6 +378,7 @@ impl Shared {
             )),
             admission_validations: Arc::new(tokio::sync::Semaphore::new(init.max_admission)),
             controls: init.controls,
+            metric_provider: init.metric_provider,
             metric_results: Mutex::new(Default::default()),
             publication: Mutex::new(init.publication),
             controller_publication_failed: AtomicBool::new(false),
@@ -439,6 +454,7 @@ impl Shared {
             simulations: Arc::new(tokio::sync::Semaphore::new(1)),
             admission_validations: Arc::new(tokio::sync::Semaphore::new(1)),
             controls: self.controls.clone(),
+            metric_provider: self.metric_provider.clone(),
             metric_results: Mutex::new(Default::default()),
             publication: Mutex::new(Publication::default()),
             controller_publication_failed: AtomicBool::new(false),

@@ -299,18 +299,28 @@ type NamedSecretCache = Arc<std::sync::Mutex<Vec<Arc<Secret>>>>;
 
 fn spawn_named_secret_poller(
     client: Client,
-    namespaces: Vec<String>,
+    static_namespaces: Vec<String>,
+    dynamic_ingresses: Option<Vec<Store<Ingress>>>,
     names: Vec<String>,
     changed: watch::Sender<()>,
     mut shutdown: crate::runtime::ShutdownWatch,
     telemetry: Arc<crate::telemetry::Telemetry>,
 ) -> (NamedSecretCache, watch::Receiver<bool>) {
-    let store = Arc::new(std::sync::Mutex::new(Vec::new()));
+    use futures::StreamExt as _;
+    let store: NamedSecretCache = Arc::new(std::sync::Mutex::new(Vec::new()));
     let output = store.clone();
     let (ready_tx, ready_rx) = watch::channel(false);
     tokio::spawn(async move {
         let poll_secs =
             crate::runtime::env_parse_clamped("RGNIX_SECRET_POLL_INTERVAL_SECS", 10u64, 2, 300);
+        if let Some(stores) = &dynamic_ingresses {
+            let ready_all =
+                futures::future::try_join_all(stores.iter().map(|s| s.wait_until_ready()));
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::timeout(Duration::from_secs(5), ready_all) => {}
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut status = telemetry.controller.watch("Secret");
@@ -319,43 +329,81 @@ fn spawn_named_secret_poller(
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = tick.tick() => {
+                    let mut target_ns: BTreeSet<String> = static_namespaces.iter().cloned().collect();
+                    if let Some(stores) = &dynamic_ingresses {
+                        for ing in stores.iter().flat_map(|s| s.state()) {
+                            if let Some(ns) = ing.namespace()
+                                && !ns.is_empty()
+                            {
+                                target_ns.insert(ns);
+                            }
+                        }
+                    }
+                    let timeout = k8s::k8s_api_timeout();
+                    let pairs: Vec<(String, String)> = target_ns
+                        .into_iter()
+                        .flat_map(|ns| names.iter().map(move |nm| (ns.clone(), nm.clone())))
+                        .collect();
+                    let results = futures::stream::iter(pairs)
+                        .map(|(ns, nm)| {
+                            let client = client.clone();
+                            async move {
+                                let api: Api<Secret> = Api::namespaced(client, &ns);
+                                let res = tokio::time::timeout(timeout, api.get_opt(&nm)).await;
+                                (ns, nm, res)
+                            }
+                        })
+                        .buffer_unordered(8)
+                        .collect::<Vec<_>>()
+                        .await;
                     let mut next = Vec::new();
                     let mut next_rv = BTreeMap::new();
                     let mut any_err = false;
-                    for ns in &namespaces {
-                        let api: Api<Secret> = Api::namespaced(client.clone(), ns);
-                        for nm in &names {
-                            match tokio::time::timeout(Duration::from_secs(5), api.get_opt(nm)).await {
-                                Ok(Ok(Some(sec))) => {
-                                    next_rv.insert((ns.clone(), nm.clone()), sec.metadata.resource_version.clone());
-                                    next.push(Arc::new(sec));
-                                }
-                                Ok(Ok(None)) => {}
-                                Ok(Err(e)) => {
-                                    any_err = true;
-                                    telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
-                                    log::warn!("Ingress named Secret GET {ns}/{nm}: {e}");
-                                }
-                                Err(_) => {
-                                    any_err = true;
-                                    telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
-                                    log::warn!("Ingress named Secret GET {ns}/{nm} timed out");
-                                }
+                    let mut failed_keys = BTreeSet::new();
+                    for (ns, nm, outcome) in results {
+                        match outcome {
+                            Ok(Ok(Some(sec))) => {
+                                next_rv.insert((ns, nm), sec.metadata.resource_version.clone());
+                                next.push(Arc::new(sec));
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => {
+                                any_err = true;
+                                failed_keys.insert((ns.clone(), nm.clone()));
+                                telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                log::warn!("Ingress named Secret GET {ns}/{nm}: {e}");
+                            }
+                            Err(_) => {
+                                any_err = true;
+                                failed_keys.insert((ns.clone(), nm.clone()));
+                                telemetry.controller.watch_errors.with_label_values(&["Secret"]).inc();
+                                log::warn!("Ingress named Secret GET {ns}/{nm} timed out");
                             }
                         }
                     }
                     status.healthy(!any_err);
                     status.synchronized(true);
                     let first = !*ready_tx.borrow();
-                    if !any_err || first {
-                        *output.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                        if first {
-                            let _ = ready_tx.send(true);
+                    let mut guard = output.lock().unwrap_or_else(|e| e.into_inner());
+                    // Isolate per-namespace errors/403s: retain cached Secrets for failed keys
+                    // while still publishing fresh updates for all healthy namespaces.
+                    if !failed_keys.is_empty() {
+                        for prev_sec in guard.iter() {
+                            let k = (prev_sec.namespace().unwrap_or_default(), prev_sec.name_any());
+                            if failed_keys.contains(&k) {
+                                next_rv.insert(k, prev_sec.metadata.resource_version.clone());
+                                next.push(prev_sec.clone());
+                            }
                         }
-                        if first || next_rv != prev_rv {
-                            prev_rv = next_rv;
-                            let _ = changed.send(());
-                        }
+                    }
+                    *guard = next;
+                    drop(guard);
+                    if first {
+                        let _ = ready_tx.send(true);
+                    }
+                    if first || next_rv != prev_rv {
+                        prev_rv = next_rv;
+                        let _ = changed.send(());
                     }
                 }
             }
@@ -391,6 +439,7 @@ pub async fn run(
         shutdown: shutdown.clone(),
         telemetry: shared.telemetry.clone(),
     };
+    let ingresses = scope.watch_ns(&options.namespaces);
     let (secrets, named_secrets, named_secrets_ready) = if options.allowed_secret_names.is_empty() {
         (
             scope.watch_ns_with_selector(
@@ -402,12 +451,14 @@ pub async fn run(
         )
     } else {
         let mut secret_ns = options.namespaces.clone();
-        if secret_ns.is_empty() {
+        if !secret_ns.contains(&options.publish_namespace) {
             secret_ns.push(options.publish_namespace.clone());
         }
+        let dynamic_ing = options.namespaces.is_empty().then(|| ingresses.clone());
         let (st, rx) = spawn_named_secret_poller(
             client.clone(),
             secret_ns,
+            dynamic_ing,
             options.allowed_secret_names.clone(),
             scope.changed.clone(),
             shutdown.clone(),
@@ -416,7 +467,7 @@ pub async fn run(
         (vec![], Some(st), Some(rx))
     };
     let stores = Stores {
-        ingresses: scope.watch_ns(&options.namespaces),
+        ingresses,
         classes: scope.watch_all(),
         services: scope.watch_ns(&with_controller),
         slices: scope.watch_ns(&options.namespaces),
@@ -839,7 +890,7 @@ fn build(
                         traffic
                             .metric_gates
                             .iter()
-                            .all(|name| control_policy.metrics.gates.contains_key(name)),
+                            .all(|name| shared.has_metric_gate(&control_policy, name)),
                         "traffic policy references an unconfigured metric gate"
                     );
                 }

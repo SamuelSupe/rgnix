@@ -117,9 +117,6 @@ impl LabyrinthSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
         let no_ctl = |s: &str| !s.chars().any(char::is_control);
         ensure!(
             (1..=20).contains(&self.page_size)
@@ -185,12 +182,30 @@ fn derive_labyrinth_key(cluster_key: &[u8; 32]) -> [u8; 32] {
     gossip::derive_subkey(cluster_key, b"rgnix:defense:labyrinth:v1")
 }
 
+const LABYRINTH_CURSOR_MAX_AGE_SECS: u64 = 3600;
+
 pub fn sign_labyrinth_cursor(cluster_key: &[u8; 32], page: u32, hop: u16) -> String {
     let key = derive_labyrinth_key(cluster_key);
     let body = format!("{page:08x}_{hop:04x}");
     let mac = gossip::hmac_sha256(&key, body.as_bytes());
     let mac_u64 = u64::from_be_bytes(mac[..8].try_into().unwrap());
     format!("lb_{body}_{mac_u64:016x}")
+}
+
+pub fn sign_labyrinth_cursor_bound(
+    cluster_key: &[u8; 32],
+    host: &str,
+    page: u32,
+    hop: u16,
+    now_unix: u64,
+) -> String {
+    let key = derive_labyrinth_key(cluster_key);
+    let ts = (now_unix & 0xffff_ffff) as u32;
+    let body = format!("{page:08x}_{hop:04x}_{ts:08x}");
+    let msg = format!("{body}|{}", host.to_ascii_lowercase());
+    let mac = gossip::hmac_sha256(&key, msg.as_bytes());
+    let mac_u64 = u64::from_be_bytes(mac[..8].try_into().unwrap());
+    format!("lb2_{body}_{mac_u64:016x}")
 }
 
 pub fn verify_labyrinth_cursor(cluster_key: &[u8; 32], cursor: &str) -> Option<(u32, u16)> {
@@ -214,6 +229,52 @@ pub fn verify_labyrinth_cursor(cluster_key: &[u8; 32], cursor: &str) -> Option<(
         return None;
     }
     Some((page.max(1), hop))
+}
+
+pub fn verify_labyrinth_cursor_bound(
+    cluster_key: &[u8; 32],
+    host: &str,
+    cursor: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Option<(u32, u16)> {
+    if let Some(rest) = cursor.strip_prefix("lb2_") {
+        let mut parts = rest.split('_');
+        let (Some(p_hex), Some(h_hex), Some(ts_hex), Some(m_hex), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return None;
+        };
+        if p_hex.len() != 8 || h_hex.len() != 4 || ts_hex.len() != 8 || m_hex.len() != 16 {
+            return None;
+        }
+        let page = u32::from_str_radix(p_hex, 16).ok()?;
+        let hop = u16::from_str_radix(h_hex, 16).ok()?;
+        let ts = u64::from(u32::from_str_radix(ts_hex, 16).ok()?);
+        let got = u64::from_str_radix(m_hex, 16).ok()?;
+        if now_unix > 0 {
+            let now32 = now_unix & 0xffff_ffff;
+            if ts > now32.saturating_add(60) || now32.saturating_sub(ts) > max_age_secs {
+                return None;
+            }
+        }
+        let key = derive_labyrinth_key(cluster_key);
+        let msg = format!(
+            "{page:08x}_{hop:04x}_{:08x}|{}",
+            ts as u32,
+            host.to_ascii_lowercase()
+        );
+        let expected = gossip::hmac_sha256(&key, msg.as_bytes());
+        if !gossip::ct_eq(&got.to_be_bytes(), &expected[..8]) {
+            return None;
+        }
+        return Some((page.max(1), hop));
+    }
+    verify_labyrinth_cursor(cluster_key, cursor)
 }
 
 pub struct LabyrinthOutcome {
@@ -270,7 +331,13 @@ pub fn render_labyrinth_reply_with_ctx(
     }
 
     let (page, hop) = if let Some(cur) = raw_cursor.as_deref() {
-        let Some(decoded) = verify_labyrinth_cursor(cluster_key, cur) else {
+        let Some((decoded_page, decoded_hop)) = verify_labyrinth_cursor_bound(
+            cluster_key,
+            ctx.host,
+            cur,
+            ctx.now_unix,
+            LABYRINTH_CURSOR_MAX_AGE_SECS,
+        ) else {
             return LabyrinthOutcome {
                 reply: DecoyReply {
                     status: 400,
@@ -289,7 +356,7 @@ pub fn render_labyrinth_reply_with_ctx(
                 engage_tarpit: false,
             };
         };
-        decoded
+        (decoded_page.clamp(1, spec.max_pages), decoded_hop)
     } else {
         (raw_page.unwrap_or(1), 0u16)
     };
@@ -322,11 +389,11 @@ pub fn render_labyrinth_reply_with_ctx(
 
         let item_val = if let Some(tmpl) = &spec.item_template {
             let expanded = tmpl
-                .replace("{{item_id}}", &id_hex)
-                .replace("{{item_shard}}", &shard)
-                .replace("{{item_status}}", status)
-                .replace("{{item_scope}}", scope)
-                .replace("{{item_key_ref}}", &key_ref)
+                .replace("{{item_id}}", &json_escape_inner(&id_hex))
+                .replace("{{item_shard}}", &json_escape_inner(&shard))
+                .replace("{{item_status}}", &json_escape_inner(status))
+                .replace("{{item_scope}}", &json_escape_inner(scope))
+                .replace("{{item_key_ref}}", &json_escape_inner(&key_ref))
                 .replace("{{item_index}}", &idx.to_string())
                 .replace("{{page}}", &page.to_string());
             let rendered = persona::render_decoy_template_with_ctx(&expanded, cluster_key, ctx);
@@ -356,7 +423,13 @@ pub fn render_labyrinth_reply_with_ctx(
     let next_cursor = has_more.then(|| {
         let next_hop = ((usize::from(hop) + 1) % paths.len().max(1)) as u16;
         let next_path = &paths[usize::from(next_hop) % paths.len()];
-        let cur = sign_labyrinth_cursor(cluster_key, page.saturating_add(1), next_hop);
+        let cur = sign_labyrinth_cursor_bound(
+            cluster_key,
+            ctx.host,
+            page.saturating_add(1),
+            next_hop,
+            ctx.now_unix,
+        );
         (
             cur.clone(),
             format!("{next_path}?page={}&cursor={cur}", page + 1),
@@ -389,7 +462,12 @@ pub fn render_labyrinth_reply_with_ctx(
         ("X-Request-Id".into(), persona.request_id, false),
     ];
     if let Some(c) = &spec.canary_cookie {
-        let ctok = gossip::sign_canary_token(cluster_key, c, ctx.now_unix);
+        let ctok = gossip::sign_canary_token_with_prefix(
+            cluster_key,
+            c,
+            ctx.now_unix,
+            ctx.persona.effective_canary_prefix(),
+        );
         headers.push((
             "set-cookie".into(),
             format!("{c}={ctok}; Path=/; HttpOnly; SameSite=Lax"),
@@ -447,6 +525,7 @@ pub fn render_near_miss_reply_with_ctx(
     canary_cookie: Option<&str>,
 ) -> DecoyReply {
     let key = gossip::derive_subkey(cluster_key, b"rgnix:defense:nearmiss:v1");
+    let host_lc = ctx.host.to_ascii_lowercase();
     let extract_nonce = || -> Option<String> {
         if let Some(b) = ctx.req_body {
             if let Ok(v) = serde_json::from_slice::<Value>(b)
@@ -457,9 +536,15 @@ pub fn render_near_miss_reply_with_ctx(
             {
                 return Some(n.to_owned());
             }
-            if let Some((_, v)) = url::form_urlencoded::parse(b).find(|(k, _)| {
-                k.eq_ignore_ascii_case("nonce") || k.eq_ignore_ascii_case("next_nonce")
-            }) && !v.is_empty()
+            let trimmed = b.trim_ascii_start();
+            if trimmed.contains(&b'=')
+                && !trimmed.starts_with(b"{")
+                && !trimmed.starts_with(b"[")
+                && !trimmed.starts_with(b"<")
+                && let Some((_, v)) = url::form_urlencoded::parse(b).find(|(k, _)| {
+                    k.eq_ignore_ascii_case("nonce") || k.eq_ignore_ascii_case("next_nonce")
+                })
+                && !v.is_empty()
             {
                 return Some(v.into_owned());
             }
@@ -474,14 +559,15 @@ pub fn render_near_miss_reply_with_ctx(
             let (s_hex, m_hex) = rest.split_once('_')?;
             let idx = usize::from_str_radix(s_hex, 16).ok()?;
             let got = u64::from_str_radix(m_hex, 16).ok()?;
-            let expected = gossip::hmac_sha256(&key, format!("step:{idx}").as_bytes());
+            let expected =
+                gossip::hmac_sha256(&key, format!("step:{idx}|host:{host_lc}").as_bytes());
             gossip::ct_eq(&got.to_be_bytes(), &expected[..8]).then_some(idx)
         })
         .unwrap_or(0);
 
     let step_idx = current_step % steps.len().max(1);
     let next_step = (step_idx + 1) % steps.len().max(1);
-    let mac = gossip::hmac_sha256(&key, format!("step:{next_step}").as_bytes());
+    let mac = gossip::hmac_sha256(&key, format!("step:{next_step}|host:{host_lc}").as_bytes());
     let mac_u64 = u64::from_be_bytes(mac[..8].try_into().unwrap());
     let next_nonce = format!("nm_{next_step:02x}_{mac_u64:016x}");
 
@@ -514,7 +600,12 @@ pub fn render_near_miss_reply_with_ctx(
         ("Cache-Control".into(), "no-store".into(), false),
     ];
     if let Some(c) = canary_cookie {
-        let ctok = gossip::sign_canary_token(cluster_key, c, ctx.now_unix);
+        let ctok = gossip::sign_canary_token_with_prefix(
+            cluster_key,
+            c,
+            ctx.now_unix,
+            ctx.persona.effective_canary_prefix(),
+        );
         headers.push((
             "set-cookie".into(),
             format!("{c}={ctok}; Path=/; HttpOnly; SameSite=Lax"),
@@ -637,7 +728,7 @@ impl ShadowWriteRule {
                 !tmpl.is_empty() && tmpl.len() <= MAX_TEMPLATE_BYTES,
                 "invalid shadowWrite responseTemplate length"
             );
-            let probe = tmpl.replace("{{timestamp}}", "0");
+            let probe = tmpl.replace("{{timestamp}}", "0").replace("{{data}}", "{}");
             let parsed: Value = serde_json::from_str(&probe)
                 .map_err(|e| anyhow::anyhow!("invalid shadowWrite responseTemplate JSON: {e}"))?;
             ensure!(
@@ -660,6 +751,76 @@ impl ShadowWriteRule {
 
     pub fn matches_path(&self, path: &str) -> bool {
         self.match_paths.iter().any(|p| decoy_path_matches(p, path))
+    }
+
+    fn matches_exact_collection(&self, path: &str) -> bool {
+        self.match_paths.iter().any(|pat| {
+            if pat.ends_with('*') {
+                return false;
+            }
+            let p_trimmed = pat.trim_end_matches('/');
+            let p_norm = if p_trimmed.is_empty() { "/" } else { p_trimmed };
+            if p_norm.contains('*') {
+                // Segment-aware wildcard match with identical segment count.
+                let p_cnt = p_norm.trim_start_matches('/').split('/').count();
+                let h_cnt = path.trim_start_matches('/').split('/').count();
+                p_cnt == h_cnt && decoy_path_matches(p_norm, path)
+            } else {
+                p_norm.eq_ignore_ascii_case(path)
+            }
+        })
+    }
+
+    /// Splits a request path into `(collection_path, optional_item_id)` so REST item endpoints
+    /// like `/api/v1/users/7/orders/ORD-1a2b3c4d` map onto the parent collection bucket
+    /// `/api/v1/users/7/orders` for `GET`/`PUT`/`PATCH`/`DELETE` read-back and mutation.
+    pub fn split_collection_and_item<'a>(
+        &self,
+        path: &'a str,
+    ) -> Option<(&'a str, Option<&'a str>)> {
+        let trimmed = path.trim_end_matches('/');
+        let norm = if trimmed.is_empty() { "/" } else { trimmed };
+        if self.matches_exact_collection(norm) {
+            return Some((norm, None));
+        }
+        if let Some((parent, item_id)) = norm.rsplit_once('/')
+            && !parent.is_empty()
+            && !item_id.is_empty()
+        {
+            if self.matches_exact_collection(parent) {
+                return Some((parent, Some(item_id)));
+            }
+            // Handle trailing `/*` item-only patterns (e.g. `/api/v1/profiles/*`) so
+            // PUT/PATCH/DELETE/GET on `/api/v1/profiles/42` share the `/api/v1/profiles` bucket.
+            let matches_trailing_item_pat = self.match_paths.iter().any(|pat| {
+                if let Some(prefix) = pat.strip_suffix("/*") {
+                    let p_norm = prefix.trim_end_matches('/');
+                    if p_norm.is_empty() {
+                        return false;
+                    }
+                    if p_norm.contains('*') {
+                        let p_cnt = p_norm.trim_start_matches('/').split('/').count();
+                        let h_cnt = parent.trim_start_matches('/').split('/').count();
+                        p_cnt == h_cnt && decoy_path_matches(p_norm, parent)
+                    } else {
+                        p_norm.eq_ignore_ascii_case(parent)
+                    }
+                } else {
+                    false
+                }
+            });
+            if matches_trailing_item_pat {
+                return Some((parent, Some(item_id)));
+            }
+        }
+        if self.matches_path(norm) {
+            return Some((norm, None));
+        }
+        None
+    }
+
+    pub fn matches_path_or_item(&self, path: &str) -> bool {
+        self.split_collection_and_item(path).is_some()
     }
 
     pub fn matches_write_method(&self, method: &str) -> bool {
@@ -802,13 +963,20 @@ impl ShadowWriteStore {
             }
             return out;
         }
-        for (k, v) in url::form_urlencoded::parse(raw) {
-            if let Some(f) = rule
-                .persist_fields
-                .iter()
-                .find(|pf| pf.eq_ignore_ascii_case(&k))
-            {
-                out.insert(f.clone(), Value::String(trunc(&v)));
+        let trimmed = raw.trim_ascii_start();
+        if trimmed.contains(&b'=')
+            && !trimmed.starts_with(b"{")
+            && !trimmed.starts_with(b"[")
+            && !trimmed.starts_with(b"<")
+        {
+            for (k, v) in url::form_urlencoded::parse(raw) {
+                if let Some(f) = rule
+                    .persist_fields
+                    .iter()
+                    .find(|pf| pf.eq_ignore_ascii_case(&k))
+                {
+                    out.insert(f.clone(), Value::String(trunc(&v)));
+                }
             }
         }
         out
@@ -859,29 +1027,137 @@ impl ShadowWriteStore {
         now: Instant,
         now_unix: u64,
     ) -> DecoyReply {
-        let shard_idx = Self::shard_index(route_id, actor, path);
+        let (collection_path, item_id) =
+            rule.split_collection_and_item(path).unwrap_or((path, None));
+        let shard_idx = Self::shard_index(route_id, actor, collection_path);
         let bucket_key = ShadowBucketKey {
             route_id: route_id.to_owned(),
             actor: actor.to_owned(),
-            path: path.to_owned(),
+            path: collection_path.to_owned(),
         };
+        let mut headers = vec![
+            (
+                "Content-Type".into(),
+                "application/json; charset=utf-8".into(),
+                false,
+            ),
+            ("Cache-Control".into(), "no-store".into(), false),
+        ];
+        for (k, v) in &rule.extra_headers {
+            headers.push((k.clone(), v.clone(), false));
+        }
+
+        // Real DELETE semantics: remove matching item (or latest record) rather than appending a row.
+        if method.eq_ignore_ascii_case("DELETE") {
+            let deleted_id = {
+                let mut map = self.shards[shard_idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(bucket) = map.get_mut(&bucket_key) {
+                    if bucket.expires_at <= now {
+                        map.remove(&bucket_key);
+                        None
+                    } else {
+                        bucket.expires_at = now + self.ttl;
+                        bucket.last_seen = now;
+                        if let Some(target_id) = item_id {
+                            bucket
+                                .records
+                                .iter()
+                                .position(|r| r.id == target_id)
+                                .and_then(|pos| bucket.records.remove(pos))
+                                .map(|r| r.id)
+                        } else {
+                            bucket.records.pop_back().map(|r| r.id)
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            return match deleted_id {
+                Some(id) => {
+                    let del_status = if rule.success_status == 204 {
+                        204
+                    } else if rule.success_status != 201 {
+                        rule.success_status
+                    } else {
+                        200
+                    };
+                    if del_status == 204 {
+                        return DecoyReply {
+                            status: 204,
+                            headers,
+                            body: Vec::new(),
+                        };
+                    }
+                    let body_val = if let Some(tmpl) = &rule.response_template {
+                        let ctx = persona::DecoyRenderContext {
+                            host,
+                            seed: actor,
+                            method,
+                            query: "",
+                            req_body: body,
+                            persona: persona_cfg,
+                            labyrinth_paths: &[],
+                            now_unix,
+                        };
+                        let expanded = tmpl
+                            .replace("{{id}}", &json_escape_inner(&id))
+                            .replace("{{status}}", "deleted")
+                            .replace("{{message}}", &json_escape_inner(&rule.success_message))
+                            .replace("{{timestamp}}", &now_unix.to_string())
+                            .replace("{{method}}", "DELETE")
+                            .replace("{{path}}", &json_escape_inner(path))
+                            .replace("{{data}}", "{}");
+                        let rendered =
+                            persona::render_decoy_template_with_ctx(&expanded, cluster_key, &ctx);
+                        serde_json::from_str::<Value>(&rendered).unwrap_or_else(|_| {
+                            json!({
+                                "deleted": true,
+                                "id": id,
+                                "timestamp": now_unix,
+                            })
+                        })
+                    } else {
+                        json!({
+                            "deleted": true,
+                            "id": id,
+                            "timestamp": now_unix,
+                        })
+                    };
+                    DecoyReply {
+                        status: del_status,
+                        headers,
+                        body: serde_json::to_vec(&body_val).unwrap_or_default(),
+                    }
+                }
+                None => DecoyReply {
+                    status: 404,
+                    headers,
+                    body: serde_json::to_vec(&json!({
+                        "error": "not_found",
+                        "message": "Resource not found",
+                    }))
+                    .unwrap_or_default(),
+                },
+            };
+        }
+
         let fields = Self::extract_fields(rule, body);
+        let shadow_key = gossip::derive_subkey(cluster_key, b"rgnix:defense:shadow:v1");
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let mac = gossip::hmac_sha256(
-            cluster_key,
-            format!("{actor}|{path}|{now_unix}|{seq}").as_bytes(),
+            &shadow_key,
+            format!("{actor}|{collection_path}|{now_unix}|{seq}").as_bytes(),
         );
-        let conf_id = format!(
+        let generated_id = format!(
             "{}{:02x}{:02x}{:02x}{:02x}",
             rule.confirmation_prefix, mac[0], mac[1], mac[2], mac[3]
         );
-        let rec = ShadowRecord {
-            id: conf_id.clone(),
-            method: method.to_ascii_uppercase(),
-            fields: fields.clone(),
-            created_unix: now_unix,
-        };
-        {
+        let is_put = method.eq_ignore_ascii_case("PUT");
+        let is_patch = method.eq_ignore_ascii_case("PATCH");
+        let (conf_id, final_fields) = {
             let mut map = self.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -906,12 +1182,43 @@ impl ShadowWriteStore {
             }
             bucket.expires_at = now + self.ttl;
             bucket.last_seen = now;
-            while bucket.records.len() >= MAX_RECORDS_PER_ACTOR_PATH {
-                bucket.records.pop_front();
+            if (is_put || is_patch)
+                && let Some(target_id) = item_id
+                && let Some(existing) = bucket.records.iter_mut().find(|r| r.id == target_id)
+            {
+                existing.method = method.to_ascii_uppercase();
+                if is_put {
+                    existing.fields = fields.clone();
+                } else {
+                    for (k, v) in &fields {
+                        existing.fields.insert(k.clone(), v.clone());
+                    }
+                }
+                (existing.id.clone(), existing.fields.clone())
+            } else {
+                let effective_id = if (is_put || is_patch)
+                    && let Some(tid) = item_id
+                    && tid.len() <= 64
+                    && !tid.chars().any(char::is_control)
+                {
+                    tid.to_owned()
+                } else {
+                    generated_id
+                };
+                while bucket.records.len() >= MAX_RECORDS_PER_ACTOR_PATH {
+                    bucket.records.pop_front();
+                }
+                bucket.records.push_back(ShadowRecord {
+                    id: effective_id.clone(),
+                    method: method.to_ascii_uppercase(),
+                    fields: fields.clone(),
+                    created_unix: now_unix,
+                });
+                (effective_id, fields)
             }
-            bucket.records.push_back(rec);
-        }
+        };
 
+        let nested_data = fields_to_nested_object(&final_fields);
         let resp_val = if let Some(tmpl) = &rule.response_template {
             let ctx = persona::DecoyRenderContext {
                 host,
@@ -923,38 +1230,31 @@ impl ShadowWriteStore {
                 labyrinth_paths: &[],
                 now_unix,
             };
+            let has_data_placeholder = tmpl.contains("{{data}}");
+            let data_json = serde_json::to_string(&Value::Object(nested_data.clone()))
+                .unwrap_or_else(|_| "{}".into());
             let expanded = tmpl
-                .replace("{{id}}", &conf_id)
+                .replace("{{id}}", &json_escape_inner(&conf_id))
                 .replace("{{status}}", "accepted")
-                .replace("{{message}}", &rule.success_message)
+                .replace("{{message}}", &json_escape_inner(&rule.success_message))
                 .replace("{{timestamp}}", &now_unix.to_string())
                 .replace("{{method}}", &method.to_ascii_uppercase())
-                .replace("{{path}}", path);
+                .replace("{{path}}", &json_escape_inner(path))
+                .replace("{{data}}", &data_json);
             let rendered = persona::render_decoy_template_with_ctx(&expanded, cluster_key, &ctx);
             match serde_json::from_str::<Value>(&rendered) {
                 Ok(Value::Object(mut obj)) => {
-                    if !fields.is_empty() && !obj.contains_key("data") {
-                        obj.insert("data".into(), Value::Object(fields.into_iter().collect()));
+                    if !has_data_placeholder && !nested_data.is_empty() && !obj.contains_key("data")
+                    {
+                        obj.insert("data".into(), Value::Object(nested_data));
                     }
                     Value::Object(obj)
                 }
-                _ => default_shadow_receipt(conf_id, &rule.success_message, now_unix, fields),
+                _ => default_shadow_receipt(conf_id, &rule.success_message, now_unix, nested_data),
             }
         } else {
-            default_shadow_receipt(conf_id, &rule.success_message, now_unix, fields)
+            default_shadow_receipt(conf_id, &rule.success_message, now_unix, nested_data)
         };
-
-        let mut headers = vec![
-            (
-                "Content-Type".into(),
-                "application/json; charset=utf-8".into(),
-                false,
-            ),
-            ("Cache-Control".into(), "no-store".into(), false),
-        ];
-        for (k, v) in &rule.extra_headers {
-            headers.push((k.clone(), v.clone(), false));
-        }
 
         DecoyReply {
             status: rule.success_status,
@@ -982,13 +1282,25 @@ impl ShadowWriteStore {
         path: &str,
         now: Instant,
     ) -> Option<DecoyReply> {
-        let shard_idx = Self::shard_index(route_id, actor, path);
+        let (collection_path, item_id) = rule
+            .and_then(|r| r.split_collection_and_item(path))
+            .unwrap_or((path, None));
+        let shard_idx = Self::shard_index(route_id, actor, collection_path);
         let bucket_key = ShadowBucketKey {
             route_id: route_id.to_owned(),
             actor: actor.to_owned(),
-            path: path.to_owned(),
+            path: collection_path.to_owned(),
         };
-        let items: Vec<Value> = {
+        let format_record = |r: &ShadowRecord| -> Value {
+            let mut m = Map::new();
+            m.insert("id".into(), Value::String(r.id.clone()));
+            m.insert("created_at".into(), Value::from(r.created_unix));
+            for (k, v) in fields_to_nested_object(&r.fields) {
+                m.insert(k, v);
+            }
+            Value::Object(m)
+        };
+        let payload: Value = {
             let mut map = self.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -998,27 +1310,20 @@ impl ShadowWriteStore {
                 return None;
             }
             bucket.last_seen = now;
-            bucket
-                .records
-                .iter()
-                .map(|r| {
-                    let mut m = Map::new();
-                    m.insert("id".into(), Value::String(r.id.clone()));
-                    m.insert("method".into(), Value::String(r.method.clone()));
-                    m.insert("created_at".into(), Value::from(r.created_unix));
-                    for (k, v) in &r.fields {
-                        m.insert(k.clone(), v.clone());
-                    }
-                    Value::Object(m)
-                })
-                .collect()
+            if let Some(target_id) = item_id {
+                let rec = bucket.records.iter().find(|r| r.id == target_id)?;
+                format_record(rec)
+            } else {
+                let items: Vec<Value> = bucket.records.iter().map(format_record).collect();
+                let items_field = rule
+                    .map(|r| r.readback_items_field.as_str())
+                    .unwrap_or("items");
+                let mut resp = Map::new();
+                resp.insert("count".into(), Value::from(items.len()));
+                resp.insert(items_field.into(), Value::Array(items));
+                Value::Object(resp)
+            }
         };
-        let items_field = rule
-            .map(|r| r.readback_items_field.as_str())
-            .unwrap_or("items");
-        let mut resp = Map::new();
-        resp.insert("count".into(), Value::from(items.len()));
-        resp.insert(items_field.into(), Value::Array(items));
 
         let mut headers = vec![
             (
@@ -1036,24 +1341,63 @@ impl ShadowWriteStore {
         Some(DecoyReply {
             status: 200,
             headers,
-            body: serde_json::to_vec(&Value::Object(resp)).unwrap_or_default(),
+            body: serde_json::to_vec(&payload).unwrap_or_default(),
         })
     }
+}
+
+fn json_escape_inner(s: &str) -> String {
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    quoted
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn insert_dot_path(map: &mut Map<String, Value>, path: &str, val: Value) {
+    if !path.contains('.') {
+        map.insert(path.to_owned(), val);
+        return;
+    }
+    let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let mut cur = map;
+    for &seg in &parts[..parts.len() - 1] {
+        let entry = cur
+            .entry(seg.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        cur = entry.as_object_mut().unwrap();
+    }
+    cur.insert(parts[parts.len() - 1].to_owned(), val);
+}
+
+fn fields_to_nested_object(fields: &BTreeMap<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in fields {
+        insert_dot_path(&mut out, k, v.clone());
+    }
+    out
 }
 
 fn default_shadow_receipt(
     conf_id: String,
     success_message: &str,
     now_unix: u64,
-    fields: BTreeMap<String, Value>,
+    nested_data: Map<String, Value>,
 ) -> Value {
     let mut resp = Map::new();
     resp.insert("id".into(), Value::String(conf_id));
     resp.insert("status".into(), Value::String("accepted".into()));
     resp.insert("message".into(), Value::String(success_message.to_owned()));
     resp.insert("timestamp".into(), Value::from(now_unix));
-    if !fields.is_empty() {
-        resp.insert("data".into(), Value::Object(fields.into_iter().collect()));
+    if !nested_data.is_empty() {
+        resp.insert("data".into(), Value::Object(nested_data));
     }
     Value::Object(resp)
 }

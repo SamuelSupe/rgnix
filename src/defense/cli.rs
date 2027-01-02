@@ -32,7 +32,6 @@ use std::{
 
 const MAX_POLICY_FILE_BYTES: usize = 512 * 1024;
 const MAX_MANIFEST_DOCS: usize = 64;
-const MAX_ADMIN_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_REVISIONS: usize = 20;
 
 fn max_history_revisions() -> usize {
@@ -407,7 +406,24 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         });
     for (flag, msg) in [
         (b.locked && !a.locked, "locked true -> false"),
+        (
+            !b.allow_route_exclusions && a.allow_route_exclusions,
+            "allowRouteExclusions false -> true",
+        ),
+        (
+            !b.allow_route_taint_isolation && a.allow_route_taint_isolation,
+            "allowRouteTaintIsolation false -> true",
+        ),
         (bt.enabled && !at.enabled, "taint disabled"),
+        (
+            bt.scope == super::taint::TaintScope::Gateway
+                && at.scope == super::taint::TaintScope::Route,
+            "taint.scope narrowed gateway -> route",
+        ),
+        (
+            bt.inherit_gateway_taint && !at.inherit_gateway_taint,
+            "taint.inheritGatewayTaint disabled",
+        ),
         (
             bt.xdp_ban.enabled && !at.xdp_ban.enabled,
             "taint.xdpBan disabled",
@@ -417,15 +433,50 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
             "paranoiaLevel lowered",
         ),
         (bi_weak, "bodyInspect weakened"),
+        (
+            b.deception.watermark_credentials && !a.deception.watermark_credentials,
+            "deception.watermarkCredentials disabled",
+        ),
+        (
+            b.deception.timing.is_enabled() && !a.deception.timing.is_enabled(),
+            "deception.timing disabled",
+        ),
+        (
+            b.deception.labyrinth.enabled && !a.deception.labyrinth.enabled,
+            "deception.labyrinth disabled",
+        ),
+        (
+            b.deception.tarpit.enabled && !a.deception.tarpit.enabled,
+            "deception.tarpit disabled",
+        ),
+        (
+            b.freshness.on_stale == super::policy::StaleAction::FailClosed
+                && a.freshness.on_stale != super::policy::StaleAction::FailClosed,
+            "freshness.onStale weakened from failClosed",
+        ),
     ] {
         if flag {
             down(msg.into());
         }
     }
+    if b.freshness.on_stale == super::policy::StaleAction::FailClosed
+        && a.freshness.on_stale == super::policy::StaleAction::FailClosed
+        && a.freshness.max_stale_seconds > b.freshness.max_stale_seconds
+    {
+        down(format!(
+            "freshness.maxStaleSeconds extended ({} -> {})",
+            b.freshness.max_stale_seconds, a.freshness.max_stale_seconds
+        ));
+    }
     let (bth, ath) = (&bw.thresholds, &aw.thresholds);
     for (lbl, x, y) in [
         ("taint.trapScore", bt.trap_score, at.trap_score),
         ("taint.banScore", bt.ban_score, at.ban_score),
+        (
+            "taint.multiClassTrapThreshold",
+            u32::from(bt.multi_class_trap_threshold),
+            u32::from(at.multi_class_trap_threshold),
+        ),
         (
             "thresholds.forensicMirror",
             bth.forensic_mirror,
@@ -436,6 +487,73 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
     ] {
         if x > 0 && (y == 0 || y > x) {
             down(format!("{lbl} weakened ({x} -> {y})"));
+        }
+    }
+    // KYA bypass expansion / weakening.
+    if !b.kya.enabled && a.kya.enabled {
+        down("kya enabled (adds signed-agent bypass)".into());
+    }
+    if a.kya.enabled {
+        if b.kya.require_body_sha256 && !a.kya.require_body_sha256 {
+            down("kya.requireBodySha256 weakened true -> false".into());
+        }
+        if b.kya.enabled && a.kya.max_skew_secs > b.kya.max_skew_secs {
+            down(format!(
+                "kya.maxSkewSecs extended ({} -> {})",
+                b.kya.max_skew_secs, a.kya.max_skew_secs
+            ));
+        }
+        for ak in &a.kya.keys {
+            match b.kya.keys.iter().find(|bk| bk.key_id == ak.key_id) {
+                None => down(format!("kya key {:?} added", ak.key_id)),
+                Some(bk) => {
+                    let scopes_loosened = !bk.allowed_scopes.is_empty()
+                        && (ak.allowed_scopes.is_empty()
+                            || ak.allowed_scopes.iter().any(|s| {
+                                s == "*" && !bk.allowed_scopes.iter().any(|bs| bs == "*")
+                            })
+                            || ak
+                                .allowed_scopes
+                                .iter()
+                                .any(|s| !bk.allowed_scopes.contains(s)));
+                    if scopes_loosened {
+                        down(format!("kya key {:?} allowedScopes loosened", ak.key_id));
+                    }
+                    let hosts_loosened = !bk.allowed_hosts.is_empty()
+                        && (ak.allowed_hosts.is_empty()
+                            || ak
+                                .allowed_hosts
+                                .iter()
+                                .any(|h| !bk.allowed_hosts.contains(h)));
+                    if hosts_loosened {
+                        down(format!("kya key {:?} allowedHosts loosened", ak.key_id));
+                    }
+                }
+            }
+        }
+    }
+    // Scanner allowlist bypass expansion.
+    for cidr in &a.scanner_allowlist.cidrs {
+        if !b.scanner_allowlist.cidrs.contains(cidr) {
+            down(format!("scannerAllowlist.cidr {cidr:?} added"));
+        }
+    }
+    for tok in &a.scanner_allowlist.tokens {
+        if !b.scanner_allowlist.tokens.contains(tok) {
+            down("scannerAllowlist.token added".into());
+        }
+    }
+    for ev in &a.scanner_allowlist.token_envs {
+        if !b.scanner_allowlist.token_envs.contains(ev) {
+            down(format!("scannerAllowlist.tokenEnv {ev:?} added"));
+        }
+    }
+    for sr in &a.scanner_allowlist.token_secret_refs {
+        if !b.scanner_allowlist.token_secret_refs.contains(sr) {
+            down(format!(
+                "scannerAllowlist.tokenSecretRef {:?} added",
+                sr.name
+            ));
         }
     }
     for ct in &aw.body_inspect.skip_content_types {
@@ -503,6 +621,12 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
             {
                 down("taint.responseFeedback.authFailThreshold weakened".into());
             }
+            if brf.validation_error_threshold > 0
+                && (arf.validation_error_threshold == 0
+                    || arf.validation_error_threshold > brf.validation_error_threshold)
+            {
+                down("taint.responseFeedback.validationErrorThreshold weakened".into());
+            }
             if arf.taint_points < brf.taint_points {
                 down("taint.responseFeedback.taintPoints lowered".into());
             }
@@ -557,24 +681,50 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
                     .is_some_and(|(pt, nt)| nt < pt),
                 _ => false,
             };
+            let targets_shrunk = {
+                let p_all = p.targets.is_empty() || p.targets.iter().any(|t| t == "all");
+                let n_all = n.targets.is_empty() || n.targets.iter().any(|t| t == "all");
+                if n_all {
+                    false
+                } else if p_all {
+                    true
+                } else {
+                    !p.targets
+                        .iter()
+                        .all(|pt| n.targets.iter().any(|nt| nt.eq_ignore_ascii_case(pt)))
+                }
+            };
             n.score < p.score
                 || n_mode < p_mode
                 || act_rank(n.action.as_deref()) < act_rank(p.action.as_deref())
                 || n.sample_percent < p.sample_percent
                 || exp_shortened
+                || targets_shrunk
+                || (p.case_insensitive && !n.case_insensitive)
+                || p.pattern != n.pattern
         },
         &mut down,
     );
+    let b_eff_decoys = b.deception.effective_decoys();
+    let a_eff_decoys = a.deception.effective_decoys();
     (d.added_decoys, d.removed_decoys, _) = diff_named(
-        &b.deception.decoys,
-        &a.deception.decoys,
+        &b_eff_decoys,
+        &a_eff_decoys,
         "decoy",
         |x| &x.name,
         |p, n| {
             n.action < p.action
                 || n.taint_points < p.taint_points
+                || n.kind != p.kind
                 || (p.canary_cookie.is_some() && n.canary_cookie.is_none())
                 || (p.capture_credentials && !n.capture_credentials)
+                || !p.match_paths.iter().all(|mp| n.match_paths.contains(mp))
+                || !p.match_args.iter().all(|ma| n.match_args.contains(ma))
+                || !p
+                    .match_cookies
+                    .iter()
+                    .all(|mc| n.match_cookies.contains(mc))
+                || n.near_miss_steps.len() < p.near_miss_steps.len()
         },
         &mut down,
     );
@@ -582,6 +732,82 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
         if !a.deception.decoy_packs.contains(pack) {
             down(format!("decoyPack {pack:?} removed"));
         }
+    }
+    if b.deception.labyrinth.enabled && a.deception.labyrinth.enabled {
+        let (bl, al) = (&b.deception.labyrinth, &a.deception.labyrinth);
+        if al.max_pages < bl.max_pages {
+            down(format!(
+                "deception.labyrinth.maxPages shrunk ({} -> {})",
+                bl.max_pages, al.max_pages
+            ));
+        }
+        if al.taint_points < bl.taint_points {
+            down(format!(
+                "deception.labyrinth.taintPoints lowered ({} -> {})",
+                bl.taint_points, al.taint_points
+            ));
+        }
+        if bl.tarpit_start_page > 0
+            && (al.tarpit_start_page == 0 || al.tarpit_start_page > bl.tarpit_start_page)
+        {
+            down(format!(
+                "deception.labyrinth.tarpitStartPage weakened ({} -> {})",
+                bl.tarpit_start_page, al.tarpit_start_page
+            ));
+        }
+        if bl.canary_cookie.is_some() && al.canary_cookie.is_none() {
+            down("deception.labyrinth.canaryCookie removed".into());
+        }
+        let al_paths = al.effective_paths();
+        for p in bl.effective_paths() {
+            if !al_paths.contains(&p) {
+                down(format!("deception.labyrinth path {p:?} removed"));
+            }
+        }
+    }
+    let _ = diff_named(
+        &b.deception.shadow_writes,
+        &a.deception.shadow_writes,
+        "shadowWrite",
+        |s| &s.name,
+        |p, n| {
+            !p.match_paths.iter().all(|mp| n.match_paths.contains(mp))
+                || !p.methods.iter().all(|m| n.methods.contains(m))
+        },
+        &mut down,
+    );
+    let _ = diff_named(
+        &b.deception.response_breadcrumbs,
+        &a.deception.response_breadcrumbs,
+        "responseBreadcrumb",
+        |r| &r.name,
+        |p, n| !p.match_paths.iter().all(|mp| n.match_paths.contains(mp)),
+        &mut down,
+    );
+    if b.deception.timing.is_enabled()
+        && a.deception.timing.is_enabled()
+        && (a.deception.timing.min_ms < b.deception.timing.min_ms
+            || a.deception.timing.max_ms < b.deception.timing.max_ms)
+    {
+        down("deception.timing window shortened".into());
+    }
+    if b.deception.tarpit.enabled && a.deception.tarpit.enabled {
+        let (btp, atp) = (&b.deception.tarpit, &a.deception.tarpit);
+        if atp.delay_ms < btp.delay_ms
+            || atp.max_duration_ms < btp.max_duration_ms
+            || atp.drip_interval_ms < btp.drip_interval_ms
+            || atp.jitter_ms < btp.jitter_ms
+            || atp.max_per_ip > btp.max_per_ip
+        {
+            down("deception.tarpit parameters weakened".into());
+        }
+    }
+    let b_has_hp =
+        b.deception.honeypot_backend.is_some() || b.deception.honeypot_backend_ref.is_some();
+    let a_has_hp =
+        a.deception.honeypot_backend.is_some() || a.deception.honeypot_backend_ref.is_some();
+    if b_has_hp && !a_has_hp {
+        down("deception.honeypotBackend removed".into());
     }
     for h in &bw.extra_headers {
         if !aw.extra_headers.iter().any(|x| x.eq_ignore_ascii_case(h)) {
@@ -607,10 +833,37 @@ pub fn diff_policies(b: &DefensePolicy, a: &DefensePolicy) -> DefenseDiff {
             b.forensic.max_body_preview_bytes, a.forensic.max_body_preview_bytes
         ));
     }
-    if b.deception.on_honeypot_unavailable == super::deception::HoneypotFallback::Block
-        && a.deception.on_honeypot_unavailable != super::deception::HoneypotFallback::Block
-    {
-        down("deception.onHoneypotUnavailable weakened from block".into());
+    if a.forensic.max_events_per_second < b.forensic.max_events_per_second {
+        down(format!(
+            "forensic.maxEventsPerSecond shrunk ({} -> {})",
+            b.forensic.max_events_per_second, a.forensic.max_events_per_second
+        ));
+    }
+    for h in &b.forensic.extra_redact_headers {
+        if !a
+            .forensic
+            .extra_redact_headers
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(h))
+        {
+            down(format!("forensic.extraRedactHeaders {h:?} removed"));
+        }
+    }
+    let b_has_fm = b.forensic.mirror_backend.is_some() || b.forensic.mirror_backend_ref.is_some();
+    let a_has_fm = a.forensic.mirror_backend.is_some() || a.forensic.mirror_backend_ref.is_some();
+    if b_has_fm && !a_has_fm {
+        down("forensic.mirrorBackend removed".into());
+    }
+    let fb_rank = |f: super::deception::HoneypotFallback| match f {
+        super::deception::HoneypotFallback::Block => 3u8,
+        super::deception::HoneypotFallback::Tarpit => 2,
+        super::deception::HoneypotFallback::Decoy => 1,
+    };
+    if fb_rank(a.deception.on_honeypot_unavailable) < fb_rank(b.deception.on_honeypot_unavailable) {
+        down(format!(
+            "deception.onHoneypotUnavailable weakened ({:?} -> {:?})",
+            b.deception.on_honeypot_unavailable, a.deception.on_honeypot_unavailable
+        ));
     }
     d.added_exclusions = aw
         .exclusions
@@ -795,7 +1048,7 @@ pub fn verify_policy(
                 &TaintTable::new(64),
                 Instant::now(),
             );
-            if !is_atk && v.action.is_intervening() {
+            if !is_atk && (v.action.is_intervening() || v.action == DefenseAction::ForensicMirror) {
                 fps += 1;
                 diags.push(format!(
                     "false positive #{i} ({:?}): {}, rules={}",
@@ -859,7 +1112,13 @@ pub fn verify_policy(
     }
 }
 
-fn reference_grant_allows(grants: &[Value], from_ns: &str, to_ns: &str, svc_name: &str) -> bool {
+fn reference_grant_allows(
+    grants: &[Value],
+    from_ns: &str,
+    to_ns: &str,
+    target_kind: &str,
+    target_name: &str,
+) -> bool {
     grants.iter().any(|g| {
         if g["metadata"]["namespace"].as_str() != Some(to_ns) {
             return false;
@@ -873,7 +1132,7 @@ fn reference_grant_allows(grants: &[Value], from_ns: &str, to_ns: &str, svc_name
             let grp = t["group"].as_str().unwrap_or("");
             let kind = t["kind"].as_str().unwrap_or("");
             let nm = t["name"].as_str();
-            grp.is_empty() && kind == "Service" && nm.is_none_or(|n| n == svc_name)
+            grp.is_empty() && kind == target_kind && nm.is_none_or(|n| n == target_name)
         });
         from_ok && to_ok
     })
@@ -889,6 +1148,7 @@ pub fn verify_manifest(
 ) -> VerifyReport {
     if manifest.policies.len() == 1 {
         let mut rep = verify_policy(&manifest.policies[0].policy, explicit_gw, benign, attacks);
+        check_manifest_k8s_target_refs(&manifest.policies[0], &mut rep.diagnostics);
         check_manifest_ref_grants(
             &manifest.policies[0],
             &manifest.reference_grants,
@@ -928,6 +1188,7 @@ pub fn verify_manifest(
             benign,
             attacks,
         );
+        check_manifest_k8s_target_refs(entry, &mut sub.diagnostics);
         check_manifest_ref_grants(entry, &manifest.reference_grants, &mut sub.diagnostics);
         sub.ok = sub.diagnostics.is_empty();
         if is_gw && agg.sha256.is_none() {
@@ -966,6 +1227,52 @@ pub fn verify_manifest(
     agg
 }
 
+fn check_manifest_k8s_target_refs(entry: &ParsedPolicyEntry, diags: &mut Vec<String>) {
+    let Some(doc) = &entry.k8s_doc else {
+        return;
+    };
+    let Some(refs) = doc["spec"]["targetRefs"].as_array() else {
+        diags.push("invalid SecurityPolicy: spec.targetRefs must be a non-empty array".into());
+        return;
+    };
+    if refs.is_empty() || refs.len() > 16 {
+        diags.push(format!(
+            "invalid SecurityPolicy: spec.targetRefs must contain 1..=16 entries (found {})",
+            refs.len()
+        ));
+        return;
+    }
+    for (idx, tref) in refs.iter().enumerate() {
+        let group = tref["group"].as_str().unwrap_or(crate::gateway::GROUP);
+        let kind = tref["kind"].as_str().unwrap_or("");
+        let name = tref["name"].as_str().unwrap_or("");
+        if !group.is_empty() && group != crate::gateway::GROUP {
+            diags.push(format!(
+                "invalid SecurityPolicy: spec.targetRefs[{idx}].group {group:?} must be {:?}",
+                crate::gateway::GROUP
+            ));
+        }
+        if !matches!(kind, "Gateway" | "HTTPRoute" | "GRPCRoute") {
+            diags.push(format!(
+                "invalid SecurityPolicy: spec.targetRefs[{idx}].kind {kind:?} must be Gateway, HTTPRoute, or GRPCRoute"
+            ));
+        }
+        if !crate::tenancy::dns_subdomain_name(name) {
+            diags.push(format!(
+                "invalid SecurityPolicy: spec.targetRefs[{idx}].name {name:?} is not a valid DNS subdomain name"
+            ));
+        }
+        if let Some(ns) = tref["namespace"].as_str()
+            && entry.namespace.as_deref().is_some_and(|ens| ens != ns)
+        {
+            diags.push(format!(
+                "invalid SecurityPolicy: spec.targetRefs[{idx}].namespace {ns:?} must match policy namespace {:?}",
+                entry.namespace
+            ));
+        }
+    }
+}
+
 fn check_manifest_ref_grants(entry: &ParsedPolicyEntry, grants: &[Value], diags: &mut Vec<String>) {
     if grants.is_empty() {
         return;
@@ -987,11 +1294,34 @@ fn check_manifest_ref_grants(entry: &ParsedPolicyEntry, grants: &[Value], diags:
         if let Some(b) = bref
             && let Some(to_ns) = b.namespace.as_deref()
             && to_ns != from_ns
-            && !reference_grant_allows(grants, from_ns, to_ns, &b.name)
+            && !reference_grant_allows(grants, from_ns, to_ns, "Service", &b.name)
         {
             diags.push(format!(
                 "RefNotPermitted: {lbl} {to_ns}/{} is not authorized by bundled ReferenceGrant from {from_ns}",
                 b.name
+            ));
+        }
+    }
+    for key in &entry.policy.kya.keys {
+        if let Some(sref) = &key.secret_ref
+            && let Some(to_ns) = sref.namespace.as_deref()
+            && to_ns != from_ns
+            && !reference_grant_allows(grants, from_ns, to_ns, "Secret", &sref.name)
+        {
+            diags.push(format!(
+                "RefNotPermitted: kya key {:?} secretRef {to_ns}/{} is not authorized by bundled ReferenceGrant from {from_ns}",
+                key.key_id, sref.name
+            ));
+        }
+    }
+    for sref in &entry.policy.scanner_allowlist.token_secret_refs {
+        if let Some(to_ns) = sref.namespace.as_deref()
+            && to_ns != from_ns
+            && !reference_grant_allows(grants, from_ns, to_ns, "Secret", &sref.name)
+        {
+            diags.push(format!(
+                "RefNotPermitted: scannerAllowlist.tokenSecretRefs {to_ns}/{} is not authorized by bundled ReferenceGrant from {from_ns}",
+                sref.name
             ));
         }
     }
@@ -1017,6 +1347,10 @@ pub enum PatchOp {
         path_prefix: Option<String>,
         #[serde(default)]
         target: Option<String>,
+        #[serde(default)]
+        rule_ids: Option<Vec<String>>,
+        #[serde(default)]
+        rulesets: Option<Vec<String>>,
     },
     UpsertDecoy {
         decoy: DecoySpec,
@@ -1032,15 +1366,27 @@ pub enum PatchOp {
         #[serde(default)]
         inherit_gateway_taint: Option<bool>,
         #[serde(default)]
+        key_mode: Option<super::taint::TaintKeyMode>,
+        #[serde(default)]
+        key_header: Option<String>,
+        #[serde(default)]
+        key_cookie: Option<String>,
+        #[serde(default)]
         ttl: Option<String>,
         #[serde(default)]
         trap_score: Option<u32>,
         #[serde(default)]
         ban_score: Option<u32>,
         #[serde(default)]
+        multi_class_trap_threshold: Option<u8>,
+        #[serde(default)]
+        no_xdp_ban_cidrs: Option<Vec<String>>,
+        #[serde(default)]
         xdp_ban_enabled: Option<bool>,
         #[serde(default)]
         xdp_ban_ttl: Option<String>,
+        #[serde(default)]
+        response_feedback: Option<super::policy::ResponseFeedbackPolicy>,
     },
     SetThresholds {
         #[serde(default)]
@@ -1100,9 +1446,16 @@ pub fn apply_patch_ops(p: &mut DefensePolicy, ops: &[PatchOp]) -> Result<()> {
             PatchOp::RemoveExclusion {
                 path_prefix,
                 target,
+                rule_ids,
+                rulesets,
             } => remove_by(
                 &mut p.waf.exclusions,
-                |e| e.path_prefix == *path_prefix && e.target == *target,
+                |e| {
+                    e.path_prefix == *path_prefix
+                        && e.target == *target
+                        && rule_ids.as_ref().is_none_or(|ids| e.rule_ids == *ids)
+                        && rulesets.as_ref().is_none_or(|rs| e.rulesets == *rs)
+                },
                 "matching exclusion not found",
             )?,
             PatchOp::UpsertDecoy { decoy } => {
@@ -1118,16 +1471,32 @@ pub fn apply_patch_ops(p: &mut DefensePolicy, ops: &[PatchOp]) -> Result<()> {
                 enabled,
                 scope,
                 inherit_gateway_taint,
+                key_mode,
+                key_header,
+                key_cookie,
                 ttl,
                 trap_score,
                 ban_score,
+                multi_class_trap_threshold,
+                no_xdp_ban_cidrs,
                 xdp_ban_enabled,
                 xdp_ban_ttl,
+                response_feedback,
             } => {
                 set_opt! {
                     p.taint.enabled => enabled; p.taint.scope => scope; p.taint.inherit_gateway_taint => inherit_gateway_taint;
+                    p.taint.key_mode => key_mode;
                     p.taint.ttl => ttl; p.taint.trap_score => trap_score; p.taint.ban_score => ban_score;
+                    p.taint.multi_class_trap_threshold => multi_class_trap_threshold;
+                    p.taint.no_xdp_ban_cidrs => no_xdp_ban_cidrs;
                     p.taint.xdp_ban.enabled => xdp_ban_enabled; p.taint.xdp_ban.ttl => xdp_ban_ttl;
+                    p.taint.response_feedback => response_feedback;
+                }
+                if let Some(h) = key_header {
+                    p.taint.key_header = (!h.trim().is_empty()).then(|| h.clone());
+                }
+                if let Some(c) = key_cookie {
+                    p.taint.key_cookie = (!c.trim().is_empty()).then(|| c.clone());
                 }
             }
             PatchOp::SetThresholds {
@@ -1484,7 +1853,7 @@ async fn k8s_api(ns: &str) -> Result<Api<DynamicObject>> {
 }
 fn k8s_get(ns: &str, name: &str) -> Result<DynamicObject> {
     ensure!(
-        crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
+        crate::tenancy::namespace_name(ns) && crate::tenancy::dns_subdomain_name(name),
         "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
     );
     run_k8s_blocking(async move {
@@ -1618,7 +1987,7 @@ pub fn apply_to_k8s(
         "audit reason and single targetRef required"
     );
     ensure!(
-        crate::tenancy::namespace_name(name),
+        crate::tenancy::dns_subdomain_name(name),
         "invalid Kubernetes SecurityPolicy name {name:?}"
     );
     guard.check_k8s_target(ns, spec.target_refs[0].kind.as_deref().unwrap_or(""))?;
@@ -1741,7 +2110,7 @@ pub fn patch_k8s(
 ) -> Result<WriteResult> {
     guard.check_k8s_target(ns, "")?;
     ensure!(
-        crate::tenancy::namespace_name(name),
+        crate::tenancy::dns_subdomain_name(name),
         "invalid Kubernetes SecurityPolicy name {name:?}"
     );
     let spec = k8s_spec(&k8s_get(ns, name)?)?;
@@ -1771,7 +2140,7 @@ pub fn rollback_k8s(
     );
     guard.check_k8s_target(ns, "")?;
     ensure!(
-        crate::tenancy::namespace_name(name),
+        crate::tenancy::dns_subdomain_name(name),
         "invalid Kubernetes SecurityPolicy name {name:?}"
     );
     let existing = k8s_get(ns, name)?;
@@ -1976,7 +2345,7 @@ fn wait_for_policy(
     controller_name: &str,
 ) -> Result<Value> {
     ensure!(
-        crate::tenancy::namespace_name(ns) && crate::tenancy::namespace_name(name),
+        crate::tenancy::namespace_name(ns) && crate::tenancy::dns_subdomain_name(name),
         "invalid Kubernetes SecurityPolicy {ns:?}/{name:?}"
     );
     ensure!(
@@ -2156,7 +2525,7 @@ fn admin_http_json_with_reason(
         crate::runtime::env_parse_clamped("RGNIX_ADMIN_CLIENT_TIMEOUT_SECS", 15u64, 1, 300);
     let max_resp = crate::runtime::env_parse_clamped(
         "RGNIX_ADMIN_MAX_RESPONSE_BYTES",
-        MAX_ADMIN_RESPONSE_BYTES,
+        crate::diagnostics::DEFAULT_ADMIN_MAX_RESPONSE_BYTES,
         256 * 1024,
         128 * 1024 * 1024,
     );
@@ -2207,6 +2576,20 @@ pub fn admin_taint_list(
     admin_http_json(reqwest::Method::GET, admin_url, &q, token_file, ca_file)
 }
 
+pub fn parse_discriminator_hash(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        s.parse::<u64>()
+    }
+    .with_context(|| {
+        format!("invalid discriminator hash {raw:?} (expected decimal u64 or 0x hex)")
+    })?;
+    ensure!(parsed != 0, "discriminator hash must be non-zero");
+    Ok(parsed)
+}
+
 pub fn admin_taint_clear(
     admin_url: &str,
     token_file: Option<&Path>,
@@ -2215,7 +2598,9 @@ pub fn admin_taint_clear(
     route_hash: Option<u64>,
     all: bool,
 ) -> Result<Value> {
-    admin_taint_clear_with_reason(admin_url, token_file, ca_file, ip, route_hash, all, None)
+    admin_taint_clear_full(
+        admin_url, token_file, ca_file, ip, None, route_hash, all, None,
+    )
 }
 
 pub fn admin_taint_clear_with_reason(
@@ -2227,13 +2612,38 @@ pub fn admin_taint_clear_with_reason(
     all: bool,
     reason: Option<&str>,
 ) -> Result<Value> {
+    admin_taint_clear_full(
+        admin_url, token_file, ca_file, ip, None, route_hash, all, reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_taint_clear_full(
+    admin_url: &str,
+    token_file: Option<&Path>,
+    ca_file: Option<&Path>,
+    ip: Option<&str>,
+    disc: Option<u64>,
+    route_hash: Option<u64>,
+    all: bool,
+    reason: Option<&str>,
+) -> Result<Value> {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     if all {
         ser.append_pair("all", "true");
     } else {
-        let raw_ip = ip.context("specify --ip <addr> or --all")?;
-        let parsed: std::net::IpAddr = raw_ip.trim().parse().context("invalid IP address")?;
-        ser.append_pair("ip", &parsed.to_string());
+        ensure!(
+            ip.is_some() || disc.is_some(),
+            "specify --ip <addr>, --disc <hash>, or --all"
+        );
+        if let Some(raw_ip) = ip {
+            let parsed: std::net::IpAddr = raw_ip.trim().parse().context("invalid IP address")?;
+            ser.append_pair("ip", &parsed.to_string());
+        }
+        if let Some(d) = disc {
+            ensure!(d != 0, "disc must be non-zero");
+            ser.append_pair("disc", &d.to_string());
+        }
         if let Some(rh) = route_hash {
             ser.append_pair("route_hash", &rh.to_string());
         }
@@ -2267,33 +2677,54 @@ pub fn verify_manifest_with_cutoff(
         .find(|e| e.target_kind.as_deref() == Some("Gateway"))
         .map(|e| &e.policy);
     let gw = explicit_gw.or(bundled_gw);
-    let candidate = manifest
+    let mut last_cut: Option<super::intel::CutoffCheckReport> = None;
+    let multi = manifest.policies.len() > 1;
+    let has_non_gw = manifest
         .policies
         .iter()
-        .find(|e| e.target_kind.as_deref() != Some("Gateway"))
-        .map(|e| &e.policy)
-        .unwrap_or(&manifest.policies[0].policy);
-    let eff = match gw {
-        Some(g) if !std::ptr::eq(g, candidate) => {
-            DefensePolicy::merge_gateway_and_route(g, candidate)
+        .any(|e| e.target_kind.as_deref() != Some("Gateway"));
+    for (idx, entry) in manifest.policies.iter().enumerate() {
+        let is_gw = entry.target_kind.as_deref() == Some("Gateway");
+        if multi && is_gw && has_non_gw {
+            continue;
         }
-        _ => Ok(candidate.clone()),
-    };
-    match eff.and_then(|p| super::intel::verify_cutoff(&p)) {
-        Ok(cut) => {
-            if !cut.ok {
-                for d in &cut.diagnostics {
-                    rep.diagnostics.push(format!("cutoff: {d}"));
+        let label = entry
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("policy-{idx}"));
+        let eff = match gw {
+            Some(g) if !is_gw && !std::ptr::eq(g, &entry.policy) => {
+                DefensePolicy::merge_gateway_and_route(g, &entry.policy)
+            }
+            _ => Ok(entry.policy.clone()),
+        };
+        match eff.and_then(|p| super::intel::verify_cutoff(&p)) {
+            Ok(cut) => {
+                if !cut.ok {
+                    for d in &cut.diagnostics {
+                        if multi {
+                            rep.diagnostics.push(format!("[{label}] cutoff: {d}"));
+                        } else {
+                            rep.diagnostics.push(format!("cutoff: {d}"));
+                        }
+                    }
+                    rep.ok = false;
+                }
+                if last_cut.as_ref().is_none_or(|prev| prev.ok) {
+                    last_cut = Some(cut);
+                }
+            }
+            Err(e) => {
+                if multi {
+                    rep.diagnostics.push(format!("[{label}] cutoff: {e:#}"));
+                } else {
+                    rep.diagnostics.push(format!("cutoff: {e:#}"));
                 }
                 rep.ok = false;
             }
-            rep.cutoff = Some(cut);
-        }
-        Err(e) => {
-            rep.diagnostics.push(format!("cutoff: {e:#}"));
-            rep.ok = false;
         }
     }
+    rep.cutoff = last_cut;
     rep
 }
 

@@ -85,6 +85,9 @@ impl Reporter {
             telemetry,
         }
     }
+    pub(super) fn field_manager(&self) -> Option<&str> {
+        self.options.field_manager.as_deref()
+    }
     async fn events(&self, diagnostics: Vec<Diagnostic>, published: &mut BTreeSet<EventKey>) {
         let mut active = BTreeMap::new();
         for d in diagnostics {
@@ -338,7 +341,7 @@ fn ingress_lease_name(class: &str) -> String {
         .chars()
         .take(prefix_len)
         .collect::<String>()
-        .trim_end_matches('-')
+        .trim_end_matches(['.', '-'])
         .to_owned();
     let prefix = if prefix.is_empty() {
         "rgnix".to_owned()

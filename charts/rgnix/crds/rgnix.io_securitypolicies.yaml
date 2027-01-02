@@ -163,6 +163,24 @@ spec:
                       maxItems: 32
                       items:
                         type: string
+                    tokenEnvs:
+                      type: array
+                      maxItems: 32
+                      items:
+                        type: string
+                    tokenSecretRefs:
+                      type: array
+                      maxItems: 32
+                      items:
+                        type: object
+                        required: [name, key]
+                        properties:
+                          name:
+                            type: string
+                          namespace:
+                            type: string
+                          key:
+                            type: string
                 taint:
                   type: object
                   properties:
@@ -263,7 +281,7 @@ spec:
                         maxBytes:
                           type: integer
                           minimum: 1
-                          maximum: 262144
+                          maximum: 16777216
                           default: 65536
                         skipContentTypes:
                           type: array
@@ -461,6 +479,10 @@ spec:
                           type: string
                           minLength: 2
                           maxLength: 16
+                        canaryPrefix:
+                          type: string
+                          minLength: 2
+                          maxLength: 24
                         customVars:
                           type: object
                           additionalProperties:
@@ -718,6 +740,13 @@ spec:
                           type: integer
                           minimum: 1
                           maximum: 65535
+                    extraRedactHeaders:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 128
                 freshness:
                   type: object
                   description: Optional bounded stale-configuration contract when SecurityPolicy/Secret watches are unhealthy.
@@ -756,7 +785,7 @@ spec:
                           minLength: 1
                         algorithm:
                           type: string
-                          enum: [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA]
+                          minLength: 1
                           default: RS256
                     defaultExternalAuth:
                       type: object
@@ -770,6 +799,19 @@ spec:
                         timeout:
                           type: string
                           default: 3s
+                        method:
+                          type: string
+                          enum: [GET, POST, HEAD]
+                          default: GET
+                        forwardHeaders:
+                          type: array
+                          maxItems: 16
+                          items:
+                            type: string
+                        caSecretRef:
+                          type: string
+                        serverName:
+                          type: string
                         responseHeaders:
                           type: array
                           maxItems: 16
@@ -872,11 +914,11 @@ spec:
                     maxBodyBytes:
                       type: integer
                       minimum: 0
-                      maximum: 1048576
+                      maximum: 16777216
                     maxTimeoutMs:
                       type: integer
                       minimum: 1
-                      maximum: 30000
+                      maximum: 60000
                     enforceOnGatewayApiMirrors:
                       type: boolean
                       default: true

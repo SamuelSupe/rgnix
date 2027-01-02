@@ -56,7 +56,8 @@ pub enum Command {
         #[arg(long, default_value = "clang", env = "RGNIX_XDP_CLANG")]
         clang: PathBuf,
     },
-    /// Own one interface attachment until exit; SIGHUP atomically replaces this policy.
+    /// Own one or more interface attachments until exit; SIGHUP atomically replaces this policy.
+    /// Accepts `auto` (default-route NIC) or comma-separated interface names (e.g. `eth0,eth1`).
     Run {
         source: PathBuf,
         #[arg(long)]
@@ -307,20 +308,84 @@ pub fn run_with_extensions(
             mode,
             pin_dir,
             lock_dir,
-        } => lifecycle::Pins::open_with_options(
-            &interface,
-            mode,
-            pin_dir,
-            lock_dir.as_deref(),
-            true,
-            true,
-        )?
-        .detach(),
+        } => {
+            let ifaces = resolve_interfaces(&interface)?;
+            let multi = ifaces.len() > 1;
+            for iface in ifaces {
+                let per_pin = if multi {
+                    pin_dir.as_ref().map(|d| d.join(&iface))
+                } else {
+                    pin_dir.clone()
+                };
+                lifecycle::Pins::open_with_options(
+                    &iface,
+                    mode,
+                    per_pin,
+                    lock_dir.as_deref(),
+                    true,
+                    true,
+                )?
+                .detach()?;
+            }
+            Ok(())
+        }
         #[cfg(not(target_os = "linux"))]
         _ => anyhow::bail!(
             "XDP execution requires Linux with BPF links and atomics (kernel 5.12+); compilation can run wherever Clang supports bpfel"
         ),
     }
+}
+
+/// Parses Linux `/proc/net/route` content and picks the non-loopback default-route interface
+/// (`Destination == 00000000` and `Mask == 00000000`) with the lowest metric.
+pub(crate) fn parse_default_interface_from_route_table(table: &str) -> Result<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        let mask = cols[7];
+        if iface != "lo" && dest == "00000000" && mask == "00000000" {
+            let replace = best.as_ref().is_none_or(|(m, _)| metric < *m);
+            if replace {
+                best = Some((metric, iface.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, iface)| iface).context(
+        "could not auto-detect default-route network interface from /proc/net/route; pass --interface <nic> explicitly",
+    )
+}
+
+/// Resolves `--interface` supporting `auto` (default-route NIC) and comma-separated multi-NIC lists.
+pub(crate) fn resolve_interfaces(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = if trimmed.eq_ignore_ascii_case("auto") {
+            let table = std::fs::read_to_string("/proc/net/route")
+                .context("read /proc/net/route to resolve --interface auto")?;
+            parse_default_interface_from_route_table(&table)?
+        } else {
+            ensure!(
+                trimmed.len() < 16 && !trimmed.chars().any(char::is_control),
+                "invalid interface name {trimmed:?}"
+            );
+            trimmed.to_owned()
+        };
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    ensure!(!out.is_empty(), "at least one --interface is required");
+    Ok(out)
 }
 
 fn read_object(path: &Path) -> Result<Vec<u8>> {
@@ -338,5 +403,30 @@ fn verify(candidate: artifact::Candidate) -> Result<()> {
     {
         let _ = candidate;
         anyhow::bail!("kernel verification requires Linux")
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+
+    #[test]
+    fn parse_default_interface_selects_lowest_metric_non_loopback_route() {
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+lo\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
+ens5\t00000000\t010010AC\t0003\t0\t0\t200\t00000000\t0\t0\t0
+eth0\t00000000\t010010AC\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eth0\t000010AC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            parse_default_interface_from_route_table(table).unwrap(),
+            "eth0"
+        );
+        assert!(parse_default_interface_from_route_table("Iface\tDestination\n").is_err());
+        assert_eq!(
+            resolve_interfaces("eth0, eth1, eth0").unwrap(),
+            vec!["eth0".to_owned(), "eth1".to_owned()]
+        );
     }
 }

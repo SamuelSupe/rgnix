@@ -475,9 +475,27 @@ pub(crate) enum ServerAcceptor {
     Rustls(Arc<rustls::ServerConfig>),
 }
 
+fn build_rustls_certified_key(
+    certificate: &crate::model::Certificate,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<Arc<rustls::sign::CertifiedKey>> {
+    let chain = std::iter::once(&certificate.leaf)
+        .chain(&certificate.chain)
+        .map(|cert| cert.to_der().map(rustls::pki_types::CertificateDer::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        certificate.key.private_key_to_pkcs8()?,
+    ));
+    let signing = provider.key_provider.load_private_key(key)?;
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, signing)))
+}
+
 struct RustlsCertResolver {
     certificates: Arc<TlsHosts>,
     keys: Vec<Option<Arc<rustls::sign::CertifiedKey>>>,
+    acme: Option<Arc<crate::acme::AcmeState>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    acme_cache: std::sync::Mutex<std::collections::HashMap<usize, Arc<rustls::sign::CertifiedKey>>>,
 }
 
 impl std::fmt::Debug for RustlsCertResolver {
@@ -491,9 +509,33 @@ impl rustls::server::ResolvesServerCert for RustlsCertResolver {
         &self,
         hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let (index, host) = self
-            .certificates
-            .select(hello.server_name().unwrap_or(""))?;
+        let sni = hello.server_name().unwrap_or("");
+        let (index, host) = self.certificates.select(sni)?;
+        if !host.name.is_empty()
+            && host.name != "_"
+            && let Some(acme) = &self.acme
+            && let Some(live) = acme.lookup_issued(sni)
+            && live.valid_time().is_ok()
+            && live.matches_name(&host.name)
+        {
+            let ptr = Arc::as_ptr(&live) as usize;
+            if let Some(cached) = self
+                .acme_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ptr)
+            {
+                return Some(cached.clone());
+            }
+            if let Ok(built) = build_rustls_certified_key(&live, &self.provider) {
+                let mut map = self.acme_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if map.len() >= 128 {
+                    map.clear();
+                }
+                map.insert(ptr, built.clone());
+                return Some(built);
+            }
+        }
         host.certificate.as_ref()?.valid_time().ok()?;
         self.keys[index].clone()
     }
@@ -502,8 +544,10 @@ impl rustls::server::ResolvesServerCert for RustlsCertResolver {
 fn try_rustls_server_config(
     certificates: Arc<TlsHosts>,
     listener: &ListenerConfig,
+    acme: Option<Arc<crate::acme::AcmeState>>,
 ) -> Result<Option<Arc<rustls::ServerConfig>>> {
     if certificates.hosts.is_empty()
+        || listener.tls_policy.ciphers.is_some()
         || certificates
             .hosts
             .iter()
@@ -530,19 +574,7 @@ fn try_rustls_server_config(
         .map(|host| {
             host.certificate
                 .as_ref()
-                .map(|certificate| -> Result<_> {
-                    let chain = std::iter::once(&certificate.leaf)
-                        .chain(&certificate.chain)
-                        .map(|cert| cert.to_der().map(rustls::pki_types::CertificateDer::from))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-                        rustls::pki_types::PrivatePkcs8KeyDer::from(
-                            certificate.key.private_key_to_pkcs8()?,
-                        ),
-                    );
-                    let signing = provider.key_provider.load_private_key(key)?;
-                    Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, signing)))
-                })
+                .map(|certificate| build_rustls_certified_key(certificate, &provider))
                 .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -551,12 +583,15 @@ fn try_rustls_server_config(
     } else {
         &[&rustls::version::TLS13, &rustls::version::TLS12]
     };
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(RustlsCertResolver {
             certificates: certificates.clone(),
             keys,
+            acme,
+            provider,
+            acme_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }));
     // rustls enforces RFC 6066 / RFC 8446 SNI binding on resumed TLS 1.2 and TLS 1.3 sessions
     // (`resumedata.sni == client_hello.sni`), each certificate publication owns a fresh
@@ -587,17 +622,20 @@ pub(super) fn server_acceptor(
     acme: Option<Arc<crate::acme::AcmeState>>,
 ) -> Result<ServerAcceptor> {
     let mode = tls_backend_mode();
-    if mode == "rustls" && acme.is_some() {
+    let needs_acme_alpn = acme
+        .as_ref()
+        .is_some_and(|a| a.uses_tls_alpn01() || a.has_active_alpn01());
+    if mode == "rustls" && needs_acme_alpn {
         anyhow::bail!(
-            "RGNIX_TLS_BACKEND=rustls is incompatible with ACME listeners; use auto or openssl"
+            "RGNIX_TLS_BACKEND=rustls is incompatible with ACME tls-alpn-01 listeners; use auto or openssl"
         );
     }
-    if mode != "openssl" && acme.is_none() {
-        match try_rustls_server_config(certificates.clone(), listener) {
+    if mode != "openssl" && !needs_acme_alpn {
+        match try_rustls_server_config(certificates.clone(), listener, acme.clone()) {
             Ok(Some(cfg)) => return Ok(ServerAcceptor::Rustls(cfg)),
             Ok(None) if mode == "rustls" => {
                 anyhow::bail!(
-                    "RGNIX_TLS_BACKEND=rustls cannot serve this listener (mTLS or unsupported PQC group); use auto or openssl"
+                    "RGNIX_TLS_BACKEND=rustls cannot serve this listener (mTLS, custom ssl_ciphers, or unsupported PQC group); use auto or openssl"
                 );
             }
             Ok(None) => {}
@@ -682,13 +720,39 @@ pub(crate) async fn connect(
     socket: TcpStream,
     require_h2: bool,
 ) -> Result<Stream> {
+    connect_with_sans(connector, name, socket, require_h2, &[]).await
+}
+
+pub(crate) async fn connect_with_sans(
+    connector: &SslConnector,
+    name: &str,
+    socket: TcpStream,
+    require_h2: bool,
+    subject_alt_names: &[crate::upstream::SubjectAltName],
+) -> Result<Stream> {
     ensure!(
         !name.is_empty() && !name.contains('\0'),
         "invalid upstream TLS server name"
     );
-    let ssl = connector.configure()?.into_ssl(name)?;
+    let mut cfg = connector.configure()?;
+    if !subject_alt_names.is_empty() {
+        // Keep full X.509 CA chain verification active (SslVerifyMode::PEER) and SNI = `name`,
+        // but validate leaf SANs explicitly against BackendTLSPolicy.spec.validation.subjectAltNames.
+        cfg.set_verify_hostname(false);
+    }
+    let ssl = cfg.into_ssl(name)?;
     let mut stream = SslStream::new(ssl, socket)?;
     futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_connect(cx)).await?;
+    if !subject_alt_names.is_empty() {
+        let peer = stream
+            .ssl()
+            .peer_certificate()
+            .ok_or_else(|| anyhow::anyhow!("upstream presented no TLS certificate"))?;
+        ensure!(
+            crate::upstream::SubjectAltName::matches_any_x509(subject_alt_names, &peer),
+            "upstream TLS certificate does not match BackendTLSPolicy subjectAltNames"
+        );
+    }
     ensure!(
         !require_h2 || stream.ssl().selected_alpn_protocol() == Some(b"h2"),
         "upstream did not negotiate required HTTP/2"
@@ -1882,6 +1946,7 @@ mod tests {
             TlsPolicy {
                 pqc: PqcMode::Preferred,
                 groups: None,
+                ..Default::default()
             },
             "X25519MLKEM768:X25519",
             None,
@@ -1895,6 +1960,7 @@ mod tests {
             TlsPolicy {
                 pqc: PqcMode::Preferred,
                 groups: None,
+                ..Default::default()
             },
             "X25519",
             None,
@@ -1909,6 +1975,7 @@ mod tests {
                 TlsPolicy {
                     pqc: PqcMode::Required,
                     groups: None,
+                    ..Default::default()
                 },
                 "X25519",
                 None,
@@ -1921,6 +1988,7 @@ mod tests {
                 TlsPolicy {
                     pqc: PqcMode::Required,
                     groups: None,
+                    ..Default::default()
                 },
                 "X25519MLKEM768:X25519",
                 Some(SslVersion::TLS1_2),
@@ -1934,6 +2002,7 @@ mod tests {
             TlsPolicy {
                 pqc: PqcMode::Disabled,
                 groups: None,
+                ..Default::default()
             },
             "X25519MLKEM768:X25519",
             None,
@@ -2638,7 +2707,7 @@ mod tests {
             client_auth: crate::security::mtls::Policy::default(),
         });
         snap.reindex();
-        let cfg = try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener)
+        let cfg = try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener, None)
             .unwrap()
             .expect("rustls server config");
 
@@ -2735,7 +2804,7 @@ mod tests {
                 client_auth: Default::default(),
             });
             snap.reindex();
-            try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener)
+            try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener, None)
                 .unwrap()
                 .expect("multi-SNI rustls server config")
         };

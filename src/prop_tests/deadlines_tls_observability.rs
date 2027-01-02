@@ -804,6 +804,8 @@ fn prop_formal_access_log_render_json_filtered_bitmask_parity() {
                 pair_id: "pair-1",
                 script_decision: "route",
                 script_reason: "ok\"\\\n",
+                git_commit: "abc123",
+                warmup: c.sampled,
             };
             let fast = policy.render_json(&f);
             let slow = policy.render(json!({
@@ -836,6 +838,8 @@ fn prop_formal_access_log_render_json_filtered_bitmask_parity() {
                 "pair_id": f.pair_id,
                 "script_decision": f.script_decision,
                 "script_reason": f.script_reason,
+                "git_commit": f.git_commit,
+                "warmup": f.warmup,
             }));
             if fast != slow {
                 return Err(format!("render_json != render:\nfast={fast}\nslow={slow}"));

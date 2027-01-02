@@ -120,8 +120,8 @@ pub(super) fn load(n: &Directive) -> Result<Backend> {
                 }
                 "rgnix_health_check" => {
                     ensure!(
-                        (1..=8).contains(&node.args.len()),
-                        "health check expects path [interval=10s] [timeout=1s] [status=200] [rise=1] [fall=1] [method=GET] [tcp=off]"
+                        (1..=24).contains(&node.args.len()),
+                        "health check expects path [interval=10s] [timeout=1s] [status=200] [rise=1] [fall=1] [method=GET] [tcp=off] [header=Name:Value]..."
                     );
                     let mut check = HealthCheck {
                         path: node.args[0].clone(),
@@ -149,6 +149,14 @@ pub(super) fn load(n: &Directive) -> Result<Backend> {
                                 "off" | "false" => false,
                                 _ => bail!("tcp must be on or off"),
                             };
+                        } else if let Some(v) = option.strip_prefix("header=") {
+                            let (hk, hv) = v
+                                .split_once(':')
+                                .context("health check header must be header=Name:Value")?;
+                            let hk = hk.trim();
+                            let hv = hv.trim();
+                            ensure!(!hk.is_empty(), "health check header name cannot be empty");
+                            check.headers.insert(hk.to_owned(), hv.to_owned());
                         } else {
                             bail!("unknown health option {option}");
                         }

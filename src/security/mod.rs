@@ -39,6 +39,68 @@ pub struct External {
     /// Additional client request headers forwarded to the external auth service (beyond `Authorization`/`Cookie`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_headers: Vec<String>,
+    /// Optional TLS SNI / certificate DNS hostname when connecting to HTTPS pod endpoints directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Optional PEM CA certificate bundle trusted for HTTPS external auth connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+}
+
+fn auth_tls_client(
+    resolve: Option<(&str, std::net::SocketAddr)>,
+    ca_pem: Option<&str>,
+) -> std::result::Result<reqwest::Client, u16> {
+    use sha2::Digest;
+    type CacheKey = (
+        Option<String>,
+        Option<std::net::SocketAddr>,
+        Option<[u8; 32]>,
+    );
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<CacheKey, reqwest::Client>>> =
+        OnceLock::new();
+    let ca_digest = ca_pem.map(|p| -> [u8; 32] { sha2::Sha256::digest(p.as_bytes()).into() });
+    let key: CacheKey = (
+        resolve.map(|(h, _)| h.to_owned()),
+        resolve.map(|(_, a)| a),
+        ca_digest,
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(existing.clone());
+    }
+    crate::tls_policy::init_crypto_provider();
+    let connect_secs =
+        crate::runtime::env_parse_clamped("RGNIX_AUTH_CONNECT_TIMEOUT_SECS", 3u64, 1, 30);
+    let request_secs =
+        crate::runtime::env_parse_clamped("RGNIX_AUTH_REQUEST_TIMEOUT_SECS", 30u64, 1, 300);
+    let idle_per_host =
+        crate::runtime::env_parse_clamped("RGNIX_AUTH_POOL_IDLE_PER_HOST", 8usize, 1, 256);
+    let respect_proxy = std::env::var("RGNIX_AUTH_RESPECT_PROXY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    let tls_cfg = crate::tls_policy::TlsPolicy::default()
+        .rustls_client_config(ca_pem, None)
+        .map_err(|_| 503u16)?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(request_secs))
+        .pool_max_idle_per_host(idle_per_host)
+        .use_preconfigured_tls(tls_cfg);
+    if !respect_proxy {
+        builder = builder.no_proxy();
+    }
+    if let Some((host, addr)) = resolve {
+        builder = builder.resolve(host, addr);
+    }
+    let client = builder.build().map_err(|_| 503u16)?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(key, client.clone());
+    Ok(client)
 }
 fn auth_max_forward_header_bytes() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -152,6 +214,14 @@ impl External {
                 "auth identity header `{header}` is security-restricted"
             );
         }
+        if let Some(sn) = &self.server_name {
+            crate::upstream::validate_server_name(sn)?;
+        }
+        if let Some(pem) = &self.ca_pem {
+            ensure!(pem.len() <= 1024 * 1024, "auth CA bundle exceeds 1 MiB");
+            let certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())?;
+            ensure!(!certs.is_empty(), "empty auth CA bundle");
+        }
         Ok(())
     }
     pub async fn authorize(
@@ -162,19 +232,56 @@ impl External {
         trace: Option<&crate::otlp::trace::Trace>,
         exporter: Option<&crate::otlp::Exporter>,
     ) -> std::result::Result<BTreeMap<String, String>, u16> {
-        let attempts = self.endpoints.len().clamp(1, 3);
+        let attempts = self
+            .pool
+            .as_ref()
+            .map_or_else(|| self.endpoints.len(), |p| p.endpoint_count())
+            .clamp(1, 3);
         let deadline = tokio::time::Instant::now() + self.timeout;
+        let mut tried: Vec<std::net::SocketAddr> = Vec::with_capacity(attempts);
         for attempt in 0..attempts {
             let lease = match &self.pool {
-                Some(pool) => Some(pool.select("").ok_or(503u16)?),
+                Some(pool) => Some(pool.select_excluding("", &tried).ok_or(503u16)?),
                 None => None,
             };
-            let mut url = url::Url::parse(&self.url).map_err(|_| 503u16)?;
-            if let Some(lease) = &lease {
-                url.set_ip_host(lease.address.ip()).map_err(|_| 503u16)?;
-                url.set_port(Some(lease.address.port()))
-                    .map_err(|_| 503u16)?;
+            if let Some(l) = &lease {
+                tried.push(l.address);
             }
+            let mut url = url::Url::parse(&self.url).map_err(|_| 503u16)?;
+            let is_https = url.scheme() == "https";
+            let resolved_dns = if is_https {
+                self.server_name.as_deref().or_else(|| {
+                    url.host_str()
+                        .filter(|h| h.parse::<std::net::IpAddr>().is_err())
+                })
+            } else {
+                None
+            }
+            .map(str::to_owned);
+            let active_client: std::borrow::Cow<'_, reqwest::Client> = if let Some(lease) = &lease {
+                if let Some(dns_host) = resolved_dns.as_deref() {
+                    url.set_host(Some(dns_host)).map_err(|_| 503u16)?;
+                    url.set_port(Some(lease.address.port()))
+                        .map_err(|_| 503u16)?;
+                    std::borrow::Cow::Owned(auth_tls_client(
+                        Some((dns_host, lease.address)),
+                        self.ca_pem.as_deref(),
+                    )?)
+                } else {
+                    url.set_ip_host(lease.address.ip()).map_err(|_| 503u16)?;
+                    url.set_port(Some(lease.address.port()))
+                        .map_err(|_| 503u16)?;
+                    if is_https && self.ca_pem.is_some() {
+                        std::borrow::Cow::Owned(auth_tls_client(None, self.ca_pem.as_deref())?)
+                    } else {
+                        std::borrow::Cow::Borrowed(client)
+                    }
+                }
+            } else if is_https && self.ca_pem.is_some() {
+                std::borrow::Cow::Owned(auth_tls_client(None, self.ca_pem.as_deref())?)
+            } else {
+                std::borrow::Cow::Borrowed(client)
+            };
             let method_str = self.method.as_deref().unwrap_or("GET");
             let req_method = match method_str.to_ascii_uppercase().as_str() {
                 "POST" => reqwest::Method::POST,
@@ -188,7 +295,7 @@ impl External {
                     "auth",
                 )
             });
-            let mut check = client
+            let mut check = active_client
                 .request(req_method, url)
                 .timeout(self.timeout)
                 .header("X-Original-Method", &request.method)
@@ -231,8 +338,10 @@ impl External {
                 if request.headers.has_non_utf8(&lower) {
                     return Err(400);
                 }
-                if let Some(val) = request.headers.get(&lower) {
-                    if val.len() > max_fwd {
+                let mut total_bytes = 0usize;
+                for val in request.headers.iter_all(&lower) {
+                    total_bytes = total_bytes.saturating_add(val.len());
+                    if total_bytes > max_fwd {
                         return Err(400);
                     }
                     check = check.header(fwd.as_str(), val);

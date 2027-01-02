@@ -3,6 +3,13 @@ use anyhow::{Context, Result, ensure};
 use std::{net::SocketAddr, path::Path, time::Duration};
 
 pub fn doctor(interface: &str) -> Result<()> {
+    let resolved = super::resolve_interfaces(interface)?;
+    ensure!(
+        resolved.len() == 1,
+        "xdp doctor expects a single interface (got {})",
+        resolved.join(",")
+    );
+    let interface = resolved[0].as_str();
     ensure!(
         !interface.is_empty() && interface.len() < libc::IFNAMSIZ,
         "invalid interface"
@@ -90,8 +97,6 @@ pub fn status(
     };
     if ready || health {
         let _ = get(if ready { "readyz" } else { "healthz" })?;
-    }
-    if health {
         println!("ok");
         return Ok(());
     }

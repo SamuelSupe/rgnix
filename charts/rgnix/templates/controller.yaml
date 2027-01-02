@@ -241,6 +241,36 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
+{{- if and $splitNamedSecrets (ne .Values.mode "operator") (not (has .Release.Namespace $watchNamespaces)) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-secrets
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames:
+      {{- range $allowedSecretNames }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-secrets
+  namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}
 {{- if eq .Values.mode "operator" }}
 {{- if $rbacCreate }}
@@ -367,9 +397,17 @@ roleRef:
   kind: Role
   name: {{ $.Release.Name }}-dataplane-secrets
 subjects:
+  {{- if $operatorCrossNs }}
+  {{- range $dpNamespaces }}
   - kind: ServiceAccount
     name: {{ $dpServiceAccount }}
     namespace: {{ . | quote }}
+  {{- end }}
+  {{- else }}
+  - kind: ServiceAccount
+    name: {{ $dpServiceAccount }}
+    namespace: {{ . | quote }}
+  {{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -436,6 +474,36 @@ subjects:
     name: {{ $dpServiceAccount }}
     namespace: {{ . | quote }}
   {{- end }}
+{{- end }}
+{{- if and $splitNamedSecrets (ne .Values.mode "operator") (not (has .Release.Namespace $watchNamespaces)) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-secrets
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames:
+      {{- range $allowedSecretNames }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-secrets
+  namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -639,7 +707,7 @@ metadata:
   name: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  minReadySeconds: {{ default 2 .Values.minReadySeconds }}
+  minReadySeconds: {{ if ne .Values.minReadySeconds nil }}{{ .Values.minReadySeconds }}{{ else }}2{{ end }}
   {{- if .Values.strategy }}
   strategy:
     {{- toYaml .Values.strategy | nindent 4 }}
@@ -767,6 +835,9 @@ spec:
             {{- end }}
             {{- if ne $binaryName "rgnix" }}
             - {{ printf "--data-plane-binary-name=%s" $binaryName | quote }}
+            {{- end }}
+            {{- if $xdpBan.enabled }}
+            - {{ printf "--data-plane-ebpf-ban-socket=%s/%s" (trimSuffix "/" $xdpBan.hostPath) $xdpBan.filename | quote }}
             {{- end }}
             {{- range $watchNamespaces }}
             - {{ printf "--watch-namespace=%s" . | quote }}
@@ -999,7 +1070,7 @@ spec:
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
               value: {{ $otlpTraces.endpoint | quote }}
             - name: RGNIX_TRACE_SAMPLE_RATIO
-              value: {{ default "0.01" $otlpTraces.sampleRatio | quote }}
+              value: {{ if ne $otlpTraces.sampleRatio nil }}{{ $otlpTraces.sampleRatio | quote }}{{ else }}"0.1"{{ end }}
             {{- if $otlpTracesHeadersSecret.name }}
             - name: OTEL_EXPORTER_OTLP_TRACES_HEADERS
               valueFrom:
@@ -1165,6 +1236,9 @@ spec:
               mountPath: /etc/rgnix/admin
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: drain
           emptyDir: {}
@@ -1280,6 +1354,18 @@ spec:
             path: {{ $xdpBan.hostPath | quote }}
             type: DirectoryOrCreate
         {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+          {{- else }}
+          {{- with .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.extraVolumes }}
+      volumes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
           {{- end }}
 {{- if ne .Values.mode "operator" }}
 ---
@@ -1302,13 +1388,30 @@ spec:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- if or (eq $svcType "LoadBalancer") (eq $svcType "NodePort") }}
-  externalTrafficPolicy: {{ default "Local" $service.externalTrafficPolicy | quote }}
+  externalTrafficPolicy: {{ default "Cluster" $service.externalTrafficPolicy | quote }}
+  {{- end }}
+  {{- with $service.internalTrafficPolicy }}
+  internalTrafficPolicy: {{ . | quote }}
+  {{- end }}
+  {{- with $service.sessionAffinity }}
+  sessionAffinity: {{ . | quote }}
+  {{- end }}
+  {{- if and (eq $svcType "LoadBalancer") (eq (default "Cluster" $service.externalTrafficPolicy) "Local") $service.healthCheckNodePort }}
+  healthCheckNodePort: {{ $service.healthCheckNodePort }}
   {{- end }}
   {{- if eq $svcType "LoadBalancer" }}
   allocateLoadBalancerNodePorts: {{ ternary $service.allocateLoadBalancerNodePorts true (hasKey $service "allocateLoadBalancerNodePorts") }}
   {{- if $service.loadBalancerClass }}
   loadBalancerClass: {{ $service.loadBalancerClass | quote }}
   {{- end }}
+  {{- with $service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+  {{- with $service.externalIPs }}
+  externalIPs:
+    {{- toYaml . | nindent 4 }}
   {{- end }}
   selector:
     app.kubernetes.io/name: rgnix

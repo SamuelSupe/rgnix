@@ -168,7 +168,7 @@ impl Listener {
             let mut builder =
                 openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
             builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
-            crate::tls_policy::TlsPolicy::default().apply_openssl(
+            crate::tls_policy::control_tls_policy().apply_openssl(
                 &mut builder,
                 false,
                 crate::tls_policy::CryptoCapabilities::detect(),
@@ -430,7 +430,7 @@ impl ControlTlsAcceptor {
         let mut builder =
             openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
         builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
-        crate::tls_policy::TlsPolicy::default().apply_openssl(
+        crate::tls_policy::control_tls_policy().apply_openssl(
             &mut builder,
             false,
             crate::tls_policy::CryptoCapabilities::detect(),

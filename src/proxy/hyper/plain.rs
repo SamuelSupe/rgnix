@@ -1675,14 +1675,17 @@ fn eval_plain_script<'a>(
     fast_plan: Option<&'a crate::script::fast::FastRequestPlan>,
 ) -> std::result::Result<PlainScriptOutcome<'a>, Box<crate::error::Error>> {
     let plugin = route.script.as_ref().unwrap();
+    let tel = &listener.shared.telemetry;
+    let rlbl = tel.label("route", &route.id);
     if let Some(fast) = fast_plan.or(plugin.fast_request.as_deref()) {
-        listener
-            .shared
-            .telemetry
-            .plugin_calls
-            .inc_at(listener.worker);
+        tel.plugin_calls.inc_at(listener.worker);
         let result = fast.eval_request_detailed(request).map_err(|e| {
-            listener.shared.telemetry.plugin_errors.inc();
+            tel.plugin_errors.inc();
+            tel.plugin_error_reasons
+                .with_label_values(&[rlbl, "runtime"])
+                .inc();
+            tel.plugin_evaluations
+                .inc_with_label_values(&[rlbl, "error"]);
             log::error!("plugin {}: {e}", route.id);
             error(500, "plugin execution failed")
         })?;
@@ -1697,7 +1700,12 @@ fn eval_plain_script<'a>(
                 .capabilities
                 .is_header_protected(name)
             {
-                listener.shared.telemetry.plugin_errors.inc();
+                tel.plugin_errors.inc();
+                tel.plugin_error_reasons
+                    .with_label_values(&[rlbl, "capability"])
+                    .inc();
+                tel.plugin_evaluations
+                    .inc_with_label_values(&[rlbl, "error"]);
                 log::error!(
                     "plugin {}: capability: modifying protected header {name} forbidden",
                     route.id
@@ -1711,14 +1719,33 @@ fn eval_plain_script<'a>(
             PlainScriptHeaderOps::Fast(result.header_ops)
         };
         return match result.decision {
-            crate::script::fast::FastDecisionRef::Pass => Ok(PlainScriptOutcome::Pass {
-                rewritten_path: result.rewritten_path,
-                header_ops,
-            }),
+            crate::script::fast::FastDecisionRef::Pass => {
+                tel.plugin_evaluations
+                    .inc_with_label_values(&[rlbl, "allow"]);
+                Ok(PlainScriptOutcome::Pass {
+                    rewritten_path: result.rewritten_path,
+                    header_ops,
+                })
+            }
             crate::script::fast::FastDecisionRef::Proxy(name) => {
-                script_proxy_outcome(listener, route, name, header_ops)
+                let out = script_proxy_outcome(listener, route, name, header_ops);
+                match &out {
+                    Ok(_) => tel
+                        .plugin_evaluations
+                        .inc_with_label_values(&[rlbl, "proxy"]),
+                    Err(_) => {
+                        tel.plugin_error_reasons
+                            .with_label_values(&[rlbl, "capability"])
+                            .inc();
+                        tel.plugin_evaluations
+                            .inc_with_label_values(&[rlbl, "error"]);
+                    }
+                }
+                out
             }
             crate::script::fast::FastDecisionRef::Reply { status, body } => {
+                tel.plugin_evaluations
+                    .inc_with_label_values(&[rlbl, "reply"]);
                 Ok(PlainScriptOutcome::Reply(
                     super::responses::reply_structured(crate::proxy::policy::PluginReply {
                         status: status.as_u16(),
@@ -1734,7 +1761,15 @@ fn eval_plain_script<'a>(
         .plugins
         .clone()
         .try_acquire_owned()
-        .map_err(|_| error(503, "plugin instance budget exhausted"))?;
+        .map_err(|_| {
+            tel.rejected.with_label_values(&["plugin"]).inc();
+            tel.plugin_error_reasons
+                .with_label_values(&[rlbl, "budget"])
+                .inc();
+            tel.plugin_evaluations
+                .inc_with_label_values(&[rlbl, "error"]);
+            error(503, "plugin instance budget exhausted")
+        })?;
     let path_str = crate::proxy::normalized_path_view(request.uri().path())
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_else(|_| request.uri().path().to_owned());
@@ -1760,14 +1795,24 @@ fn eval_plain_script<'a>(
         backend_health: Default::default(),
         defense: Default::default(),
     });
-    listener.shared.telemetry.plugin_calls.inc();
+    tel.plugin_calls.inc();
     let outcome = {
-        let _timer = listener.shared.telemetry.plugin_duration.start_timer();
+        let _timer = tel.plugin_duration.start_timer();
         plugin.eval_request_fast(req_data, route.plugin_config.clone())
     };
     drop(permit);
     let outcome = outcome.map_err(|e| {
-        listener.shared.telemetry.plugin_errors.inc();
+        tel.plugin_errors.inc();
+        let reason = if format!("{e:#}").contains("fuel") {
+            "fuel"
+        } else {
+            "runtime"
+        };
+        tel.plugin_error_reasons
+            .with_label_values(&[rlbl, reason])
+            .inc();
+        tel.plugin_evaluations
+            .inc_with_label_values(&[rlbl, "error"]);
         log::error!("plugin {}: {e:#}", route.id);
         error(500, "plugin execution failed")
     })?;
@@ -1777,12 +1822,17 @@ fn eval_plain_script<'a>(
         .capabilities
         .validate_request_outcome(&outcome, |name| route.allowed_backends.contains_key(name))
     {
-        listener.shared.telemetry.plugin_errors.inc();
+        tel.plugin_errors.inc();
+        tel.plugin_error_reasons
+            .with_label_values(&[rlbl, "capability"])
+            .inc();
+        tel.plugin_evaluations
+            .inc_with_label_values(&[rlbl, "error"]);
         log::error!("plugin {}: {e:#}", route.id);
         return Err(error(500, "plugin violated capability policy"));
     }
     crate::proxy::policy::record_plugin_logs_and_metrics(
-        &listener.shared.telemetry,
+        tel,
         route,
         &outcome.logs,
         outcome.dropped_logs,
@@ -1820,25 +1870,46 @@ fn eval_plain_script<'a>(
         PlainScriptHeaderOps::Wasm(outcome.edits.headers)
     };
     match outcome.decision {
-        crate::script::Decision::Pass => Ok(PlainScriptOutcome::Pass {
-            rewritten_path,
-            header_ops,
-        }),
+        crate::script::Decision::Pass => {
+            tel.plugin_evaluations
+                .inc_with_label_values(&[rlbl, "allow"]);
+            Ok(PlainScriptOutcome::Pass {
+                rewritten_path,
+                header_ops,
+            })
+        }
         crate::script::Decision::Proxy(name) => {
-            script_proxy_outcome(listener, route, &name, header_ops)
+            let out = script_proxy_outcome(listener, route, &name, header_ops);
+            match &out {
+                Ok(_) => tel
+                    .plugin_evaluations
+                    .inc_with_label_values(&[rlbl, "proxy"]),
+                Err(_) => {
+                    tel.plugin_error_reasons
+                        .with_label_values(&[rlbl, "capability"])
+                        .inc();
+                    tel.plugin_evaluations
+                        .inc_with_label_values(&[rlbl, "error"]);
+                }
+            }
+            out
         }
         crate::script::Decision::Reply {
             status,
             headers,
             body,
             reason: _,
-        } => Ok(PlainScriptOutcome::Reply(
-            super::responses::reply_structured(crate::proxy::policy::PluginReply {
-                status,
-                headers,
-                body,
-            }),
-        )),
+        } => {
+            tel.plugin_evaluations
+                .inc_with_label_values(&[rlbl, "reply"]);
+            Ok(PlainScriptOutcome::Reply(
+                super::responses::reply_structured(crate::proxy::policy::PluginReply {
+                    status,
+                    headers,
+                    body,
+                }),
+            ))
+        }
     }
 }
 

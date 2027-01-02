@@ -371,6 +371,8 @@ mod tests {
                             timeout_secs: None,
                             max_bytes: None,
                             ca_file: None,
+                            client_cert_file: None,
+                            client_key_file: None,
                             method: None,
                             body: None,
                             headers: BTreeMap::new(),
@@ -657,6 +659,12 @@ pub struct Gate {
     pub max_bytes: Option<usize>,
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
+    /// Optional PEM client certificate file for mTLS metric endpoints (must be paired with `client_key_file`).
+    #[serde(default)]
+    pub client_cert_file: Option<PathBuf>,
+    /// Optional PEM private key file for mTLS metric endpoints (must be paired with `client_cert_file`).
+    #[serde(default)]
+    pub client_key_file: Option<PathBuf>,
     /// HTTP method (`GET` or `POST`, default `GET`).
     #[serde(default)]
     pub method: Option<String>,
@@ -670,23 +678,93 @@ pub struct Gate {
     custom_client: Option<reqwest::Client>,
 }
 
+fn metric_gate_respect_proxy() -> bool {
+    let parse = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    };
+    parse("RGNIX_METRIC_GATE_RESPECT_PROXY")
+        .or_else(|| parse("RGNIX_AUTH_RESPECT_PROXY"))
+        .unwrap_or(false)
+}
+
+fn proxy_env_configured() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
 fn build_ca_client(
     ca_path: Option<&Path>,
+    client_identity: Option<(&Path, &Path)>,
     pin: Option<(&str, &[std::net::SocketAddr])>,
 ) -> Result<reqwest::Client> {
+    type Key = (
+        Option<std::path::PathBuf>,
+        Option<(std::path::PathBuf, std::path::PathBuf)>,
+        Option<(String, Vec<std::net::SocketAddr>)>,
+        bool,
+    );
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Key, reqwest::Client>>,
+    > = std::sync::OnceLock::new();
+    let respect_proxy = metric_gate_respect_proxy();
+    let pin_key = pin.map(|(h, addrs)| {
+        let mut sorted = addrs.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        (h.to_owned(), sorted)
+    });
+    let id_key = client_identity.map(|(c, k)| (c.to_path_buf(), k.to_path_buf()));
+    let key: Key = (
+        ca_path.map(Path::to_path_buf),
+        id_key,
+        pin_key,
+        respect_proxy,
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(existing.clone());
+    }
     crate::tls_policy::init_crypto_provider();
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if !respect_proxy {
+        builder = builder.no_proxy();
+    }
     if let Some(path) = ca_path {
         for cert in crate::controls::load_ca_certs(path, "metric gate")? {
             builder = builder.add_root_certificate(cert);
         }
     }
+    if let Some((cert_path, key_path)) = client_identity {
+        let mut pem = crate::controls::read_bounded(cert_path, 512 * 1024)?;
+        if !pem.ends_with(b"\n") {
+            pem.push(b'\n');
+        }
+        let key_bytes = crate::controls::read_bounded(key_path, 512 * 1024)?;
+        pem.extend_from_slice(&key_bytes);
+        let identity = reqwest::Identity::from_pem(&pem)
+            .map_err(|e| anyhow::anyhow!("invalid metric gate mTLS client certificate/key: {e}"))?;
+        builder = builder.identity(identity);
+    }
     if let Some((host, addrs)) = pin {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    Ok(builder.build()?)
+    let client = builder.build()?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 128 {
+        map.clear();
+    }
+    map.insert(key, client.clone());
+    Ok(client)
 }
 
 fn is_cloud_imds_ip(ip: std::net::IpAddr) -> bool {
@@ -827,24 +905,45 @@ impl Metrics {
                 http::header::HeaderName::from_bytes(k.as_bytes())?;
                 http::header::HeaderValue::from_str(v)?;
             }
+            ensure!(
+                gate.client_cert_file.is_some() == gate.client_key_file.is_some(),
+                "metric gate client_cert_file and client_key_file must be configured together"
+            );
+            let resolve_rel = |p: &Path, label: &str| -> Result<PathBuf> {
+                ensure!(
+                    !p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                    "metric gate {label} must not contain parent directory traversal (`..`)"
+                );
+                Ok(if p.is_relative() {
+                    base_dir.map_or_else(|| p.to_path_buf(), |dir| dir.join(p))
+                } else {
+                    p.to_path_buf()
+                })
+            };
             if let Some(ca_path) = &gate.ca_file {
                 ensure!(
                     url.scheme() == "https",
                     "metric gate ca_file requires an https:// endpoint"
                 );
+                gate.ca_file = Some(resolve_rel(ca_path, "ca_file")?);
+            }
+            if let (Some(cert_path), Some(key_path)) =
+                (&gate.client_cert_file, &gate.client_key_file)
+            {
                 ensure!(
-                    !ca_path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir)),
-                    "metric gate ca_file must not contain parent directory traversal (`..`)"
+                    url.scheme() == "https",
+                    "metric gate client_cert_file/client_key_file require an https:// endpoint"
                 );
-                let resolved = if ca_path.is_relative() {
-                    base_dir.map_or_else(|| ca_path.clone(), |dir| dir.join(ca_path))
-                } else {
-                    ca_path.clone()
-                };
-                gate.custom_client = Some(build_ca_client(Some(&resolved), None)?);
-                gate.ca_file = Some(resolved);
+                gate.client_cert_file = Some(resolve_rel(cert_path, "client_cert_file")?);
+                gate.client_key_file = Some(resolve_rel(key_path, "client_key_file")?);
+            }
+            if gate.ca_file.is_some() || gate.client_cert_file.is_some() {
+                let id = gate
+                    .client_cert_file
+                    .as_deref()
+                    .zip(gate.client_key_file.as_deref());
+                gate.custom_client = Some(build_ca_client(gate.ca_file.as_deref(), id, None)?);
             }
         }
         Ok(metrics)
@@ -866,8 +965,15 @@ impl Metrics {
                 !is_forbidden_metric_gate_host(&parsed),
                 "metric gate SSRF blocked"
             );
+            let client_id = gate
+                .client_cert_file
+                .as_deref()
+                .zip(gate.client_key_file.as_deref());
+            let use_proxy = metric_gate_respect_proxy() && proxy_env_configured();
             let owned_client;
-            let http_client = if let Some(url::Host::Domain(host)) = parsed.host() {
+            let http_client = if let Some(url::Host::Domain(host)) = parsed.host()
+                && !use_proxy
+            {
                 let port = parsed
                     .port_or_known_default()
                     .ok_or_else(|| anyhow::anyhow!("metric gate missing port"))?;
@@ -881,12 +987,13 @@ impl Metrics {
                     addrs.iter().all(|a| !is_forbidden_metric_gate_ip(a.ip())),
                     "metric gate SSRF blocked: resolved to forbidden IP"
                 );
-                owned_client = build_ca_client(gate.ca_file.as_deref(), Some((host, &addrs)))?;
+                owned_client =
+                    build_ca_client(gate.ca_file.as_deref(), client_id, Some((host, &addrs)))?;
                 &owned_client
             } else if let Some(custom) = &gate.custom_client {
                 custom
-            } else if let Some(ca_path) = &gate.ca_file {
-                owned_client = build_ca_client(Some(ca_path), None)?;
+            } else if gate.ca_file.is_some() || client_id.is_some() || use_proxy {
+                owned_client = build_ca_client(gate.ca_file.as_deref(), client_id, None)?;
                 &owned_client
             } else {
                 client

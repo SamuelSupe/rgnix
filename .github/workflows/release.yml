@@ -205,6 +205,25 @@ jobs:
           python3 -c 'import os; assert 120 <= int(os.environ["SOAK_SECONDS"]) <= 3600'
           python3 scripts/image_smoke.py rgnix:gateway-ci --binary dist/linux-amd64/rgnix --arch amd64 --output image-results.json
           python3 scripts/gateway_e2e.py --context kind-rgnix --namespace gateway-release-qa --image rgnix:gateway-ci --engine hyper --require-multiple-nodes --soak-seconds "$SOAK_SECONDS" --scale-routes "$SCALE_ROUTES" --output gateway-results.json
+      - name: Deploy rgnix operator for Gateway API v1.6.1 Conformance Suite
+        if: inputs.run_conformance == true
+        run: |
+          for ns in gateway-conformance-infra gateway-conformance-app-backend gateway-conformance-web-backend; do
+            kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+          done
+          helm upgrade --install rgnix-conformance-operator charts/rgnix \
+            --namespace rgnix-conformance-system --create-namespace \
+            --set mode=operator \
+            --set replicaCount=1 \
+            --set image.repository=rgnix --set image.tag=gateway-ci --set image.pullPolicy=Never \
+            --set service.type=ClusterIP \
+            --set operator.dataPlane.replicas=1 \
+            --set operator.dataPlane.image=rgnix:gateway-ci \
+            --set operator.dataPlane.imagePullPolicy=Never \
+            --set 'operator.dataPlane.serviceAccountNamespaces={gateway-conformance-infra,gateway-conformance-app-backend,gateway-conformance-web-backend}' \
+            --set gateway.className=rgnix \
+            --set gateway.createClass=true \
+            --wait --timeout=120s
       - name: Setup Go for upstream Gateway API v1.6.1 Conformance Suite
         if: inputs.run_conformance == true
         uses: actions/setup-go@v5
@@ -214,7 +233,7 @@ jobs:
       - name: Upstream Gateway API v1.6.1 Conformance Suite
         if: inputs.run_conformance == true
         run: |
-          python3 scripts/gateway_conformance.py --context kind-rgnix --skip-install-crds --gateway-class rgnix --report-output gateway-conformance-report.yaml
+          python3 scripts/gateway_conformance.py --context kind-rgnix --skip-install-crds --gateway-class rgnix --version "$(python3 scripts/release_version.py)" --report-output gateway-conformance-report.yaml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

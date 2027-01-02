@@ -152,7 +152,10 @@ fn default_mirror_timeout() -> u64 {
 pub struct TrafficRollback {
     pub fallback: String,
     pub min_requests: usize,
+    #[serde(default)]
     pub error_percent: u32,
+    #[serde(default)]
+    pub error_basis_points: Option<u32>,
     pub window_seconds: u64,
     #[serde(default)]
     pub max_p95_ms: Option<u64>,
@@ -273,6 +276,14 @@ pub struct ExternalAuthSpec {
     pub timeout: String,
     #[serde(default)]
     pub response_headers: Vec<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub forward_headers: Vec<String>,
+    #[serde(default)]
+    pub ca_secret_ref: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
 }
 fn default_auth_timeout() -> String {
     "3s".into()
@@ -484,6 +495,7 @@ pub(super) fn validate_spec(spec: &Spec) -> Result<ValidatedPolicy> {
                 fallback: r.fallback.clone(),
                 min_requests: r.min_requests,
                 error_percent: r.error_percent,
+                error_basis_points: r.error_basis_points,
                 window_seconds: r.window_seconds,
                 max_p95_ms: r.max_p95_ms,
                 latency_percentile: r.latency_percentile,

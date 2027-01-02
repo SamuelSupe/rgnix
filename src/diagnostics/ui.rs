@@ -12,6 +12,15 @@ use std::{net::SocketAddr, sync::OnceLock};
 pub const UI_HTML: &str = include_str!("ui.html");
 pub const DEFAULT_TOPOLOGY_LIMIT: usize = 256;
 pub const MAX_TOPOLOGY_LIMIT: usize = 500;
+
+pub fn max_topology_limit() -> usize {
+    crate::runtime::env_parse_clamped(
+        "RGNIX_ADMIN_MAX_TOPOLOGY_LIMIT",
+        MAX_TOPOLOGY_LIMIT,
+        64,
+        10_000,
+    )
+}
 type OId<'a> = Option<Id<'a>>;
 type Ss<'a> = HashSet<&'a str>;
 type Out<'a> = (Vec<Node<'a>>, Vec<Edge<'a>>);
@@ -162,7 +171,7 @@ fns! {
     pub fn topology_payload(s: &Shared, sn: &Snap, p: &Principal) -> Value => topology_payload_paged(s, sn, p, 0, DEFAULT_TOPOLOGY_LIMIT);
     pub fn topology_payload_paged(s: &Shared, sn: &Snap, p: &Principal, o: usize, n: usize) -> Value => serde_json::from_slice(&topology_json_paged(s, sn, p, o, n)).unwrap();
     pub fn topology_json_paged(s: &Shared, sn: &Snap, p: &Principal, o: usize, n: usize) -> Vec<u8> => {
-        let (principal, cap, global) = (p, n.clamp(1, MAX_TOPOLOGY_LIMIT), p.global());
+        let (principal, cap, global) = (p, n.clamp(1, max_topology_limit()), p.global());
         let (mut lf, mut addrs) = (HashMap::<SocketAddr, (u16, u8)>::new(), Vec::new());
         let mut reg = |a, fl| _ = lf.entry(a).or_insert_with(|| { addrs.push(format!("{a}:")); (addrs.len() as u16 - 1, fl) });
         for l in &sn.listeners { reg(l.address, u8::from(l.tls) | (u8::from(l.http2) << 1)); }

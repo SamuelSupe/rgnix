@@ -1008,11 +1008,17 @@ fn mcp_and_cli_defense_write_guardrails_cas_patch_and_rollback() {
             enabled: None,
             scope: Some(TaintScope::Route),
             inherit_gateway_taint: None,
+            key_mode: None,
+            key_header: None,
+            key_cookie: None,
             ttl: None,
             trap_score: None,
             ban_score: None,
+            multi_class_trap_threshold: None,
+            no_xdp_ban_cidrs: None,
             xdp_ban_enabled: None,
             xdp_ban_ttl: None,
+            response_feedback: None,
         }],
         &guard,
         Some("0000000000000000000000000000000000000000000000000000000000000000"),
@@ -1069,7 +1075,7 @@ fn mcp_and_cli_defense_write_guardrails_cas_patch_and_rollback() {
                         ..Default::default()
                     }
                 },
-                { "op": "set_taint", "scope": "route" }
+                { "op": "set_taint", "ttl": "45m" }
             ]
         }),
     );

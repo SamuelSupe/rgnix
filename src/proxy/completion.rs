@@ -227,6 +227,8 @@ impl Proxy {
             }
         }
         if !ctx.defense_exempt
+            && !ctx.request.defense.tags.contains("kya_verified")
+            && !ctx.request.defense.tags.contains("scanner_allowlist")
             && matches!(status, 400 | 401 | 403 | 404 | 422)
             && let Some(route) = ctx.route.as_ref()
             && let Some(defense) = route.settings.defense.as_ref().filter(|d| d.is_active())
@@ -425,6 +427,8 @@ impl Proxy {
                     pair_id: ctx.staining.pair_id.as_deref().unwrap_or("-"),
                     script_decision: ctx.staining.script_decision.unwrap_or("-"),
                     script_reason: ctx.staining.script_reason.as_deref().unwrap_or("-"),
+                    git_commit: ctx.staining.commit.as_deref().unwrap_or("-"),
+                    warmup: ctx.staining.warmup,
                     ..empty_access_fields()
                 },
             );
@@ -442,7 +446,7 @@ pub(crate) fn record_defense_response_feedback(
     cookie_only: bool,
     status: u16,
 ) {
-    if ip_opt.is_some_and(|ip| defense.is_bypass_ip(ip)) {
+    if ip_opt.is_some_and(|ip| defense.is_bypass_ip(ip) || defense.is_scanner_allowlisted_ip(ip)) {
         return;
     }
     let rf = &defense.policy.taint.response_feedback;
@@ -505,9 +509,12 @@ pub(crate) fn record_defense_response_feedback(
             && !defense.is_no_xdp_ban_ip(ip)
         {
             let reason = format!("defense:{}", trigger.reason());
-            shared
-                .ban_client
-                .ban_ip(ip, defense.xdp_ban_ttl.as_secs(), &reason);
+            shared.ban_client.ban_ip_with_v6_prefix(
+                ip,
+                defense.xdp_ban_ttl.as_secs(),
+                &reason,
+                crate::defense::taint::taint_ipv6_prefix(),
+            );
             shared
                 .telemetry
                 .defense_xdp_bans
@@ -557,6 +564,8 @@ const fn empty_access_fields() -> AccessJsonFields<'static> {
         pair_id: "-",
         script_decision: "-",
         script_reason: "-",
+        git_commit: "-",
+        warmup: false,
     }
 }
 
@@ -733,7 +742,8 @@ mod tests {
             "traffic_type": f.traffic_type, "variant": f.variant,
             "service_version": f.service_version, "exp_id": f.exp_id,
             "pair_id": f.pair_id, "script_decision": f.script_decision,
-            "script_reason": f.script_reason,
+            "script_reason": f.script_reason, "git_commit": f.git_commit,
+            "warmup": f.warmup,
         })
     }
 
@@ -800,6 +810,8 @@ mod tests {
                     pair_id: "pair-99",
                     script_decision: "pass",
                     script_reason: "ok",
+                    git_commit: "deadbeef",
+                    warmup: true,
                 };
                 assert_eq!(
                     policy.render_json(&fields),

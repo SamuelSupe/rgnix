@@ -11,32 +11,44 @@ struct settings {
     u32 event_rate, ceiling_rate, ceiling_burst, rate_mode;
     u64 ceiling_id;
     u32 syncookie_enabled, syncookie_mss, dynamic_bans_enabled, encap_mode;
-    u16 vxlan_port, pad1;
+    u16 vxlan_port, geneve_port;
     u32 rate_divisor;
     u16 ports[32];
     u8 protocols[16];
 };
 struct owner { u64 magic, netns; u32 ifindex, mode, abi_version, hook_kind; };
 struct event { u64 timestamp; u32 length, rule, reason, observed; u8 src[16], dst[16]; u16 src_port, dst_port; u8 version, protocol; u16 pad; };
+#ifndef RGNIX_XDP_RATE_CAPACITY
+#define RGNIX_XDP_RATE_CAPACITY 65536
+#endif
+#ifndef RGNIX_XDP_SET_CAPACITY
+#define RGNIX_XDP_SET_CAPACITY 16416
+#endif
+#ifndef RGNIX_XDP_DYNAMIC_BAN_CAPACITY
+#define RGNIX_XDP_DYNAMIC_BAN_CAPACITY 65536
+#endif
+#ifndef RGNIX_XDP_EVENT_RING_BYTES
+#define RGNIX_XDP_EVENT_RING_BYTES 262144
+#endif
 MAP(rgnix_owner, 2, u32, struct owner, 1, 0);
 MAP(rgnix_config, 2, u32, struct settings, 1, 0);
 MAP(rgnix_rates, 1, u64, u64, 256, 0);
 #if defined(KEYED_RATES) && KEYED_RATES
-MAP(rgnix_keys, 9, struct rate_key, u64, 65536, 0);
+MAP(rgnix_keys, 9, struct rate_key, u64, RGNIX_XDP_RATE_CAPACITY, 0);
 #endif
 #if defined(PER_CPU_RATES) && PER_CPU_RATES
 MAP(rgnix_rates_pcpu, 5, u64, u64, 256, 0);
 #if defined(KEYED_RATES) && KEYED_RATES
-MAP(rgnix_keys_pcpu, 10, struct rate_key, u64, 65536, 0);
+MAP(rgnix_keys_pcpu, 10, struct rate_key, u64, RGNIX_XDP_RATE_CAPACITY, 0);
 #endif
 #endif
-MAP(rgnix_sets, 11, struct set_key, struct set_value, 16416, 1);
-MAP(rgnix_dynamic_bans, 11, struct ban_key, struct ban_value, 65536, 1);
+MAP(rgnix_sets, 11, struct set_key, struct set_value, RGNIX_XDP_SET_CAPACITY, 1);
+MAP(rgnix_dynamic_bans, 11, struct ban_key, struct ban_value, RGNIX_XDP_DYNAMIC_BAN_CAPACITY, 1);
 #ifdef SYNCOOKIE_ENABLED
 MAP(rgnix_syncookie_state, 2, u32, struct syncookie_state, 1, 0);
 #endif
 MAP(rgnix_rules, 6, u32, struct rule_count, 408, 0);
-struct { int (*type)[27]; int (*max_entries)[262144]; } rgnix_events SEC(".maps");
+struct { int (*type)[27]; int (*max_entries)[RGNIX_XDP_EVENT_RING_BYTES]; } rgnix_events SEC(".maps");
 static long (*map_update)(void *, const void *, const void *, u64) = (void *)2;
 static long (*ring_output)(void *, void *, u64, u64) = (void *)130;
 static u32 (*random_u32)(void) = (void *)7;
@@ -127,8 +139,26 @@ static __noinline int token_rate(struct packet *p, const struct settings *cfg, u
     struct rate_key key = { .id = id, .version = p->version };
     if (kind == 1 || kind == 3) {
         __builtin_memcpy(key.address, p->src, 16);
-        if (p->version == 4 && prefix4 == 24) key.address[3] = 0;
-        if (p->version == 6 && prefix6 == 64) __builtin_memset(key.address + 8, 0, 8);
+        if (p->version == 4 && prefix4 < 32) {
+            u32 mask = prefix4 == 0 ? 0U : (~0U << (32U - prefix4));
+            u32 ip4 = be32(key.address) & mask;
+            key.address[0] = (u8)(ip4 >> 24);
+            key.address[1] = (u8)(ip4 >> 16);
+            key.address[2] = (u8)(ip4 >> 8);
+            key.address[3] = (u8)(ip4 & 0xffU);
+        }
+        if (p->version == 6 && prefix6 < 128) {
+#pragma unroll
+            for (u32 b = 0; b < 16; b++) {
+                u32 bit_start = b * 8;
+                if (prefix6 <= bit_start) {
+                    key.address[b] = 0;
+                } else if (prefix6 < bit_start + 8) {
+                    u32 rem = prefix6 - bit_start;
+                    key.address[b] &= (u8)(0xffU << (8U - rem));
+                }
+            }
+        }
     }
     if (kind == 2 || kind == 3) key.port = p->dst_port;
     u64 *state = map_lookup(&rgnix_keys, &key);
@@ -177,6 +207,10 @@ static __always_inline int is_encap_outer_proto(const struct packet *p, const st
         u16 vport = cfg->vxlan_port ? cfg->vxlan_port : 4789;
         return p->protocol == 17 && p->ports && p->dst_port == vport;
     }
+    if (cfg->encap_mode == 4) {
+        u16 gport = cfg->geneve_port ? cfg->geneve_port : 6081;
+        return p->protocol == 17 && p->ports && p->dst_port == gport;
+    }
     return 0;
 }
 static __always_inline int is_encap_outer_tunnel_proto(const struct packet *p, const struct settings *cfg) {
@@ -184,7 +218,7 @@ static __always_inline int is_encap_outer_tunnel_proto(const struct packet *p, c
     if (p->version == 6 && is_ipv6_ext_hdr(p->protocol)) return 1;
     if (cfg->encap_mode == 1) return p->protocol == 4 || p->protocol == 41;
     if (cfg->encap_mode == 2) return p->protocol == 47;
-    if (cfg->encap_mode == 3) return p->protocol == 17;
+    if (cfg->encap_mode == 3 || cfg->encap_mode == 4) return p->protocol == 17;
     return 0;
 }
 static __always_inline int is_encap_outer_frag(const struct packet *p, const struct settings *cfg) {

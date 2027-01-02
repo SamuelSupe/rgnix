@@ -1,0 +1,117 @@
+name: Gateway API Conformance
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Gateway API v1.6.1 CRD channel (standard or experimental)'
+        type: choice
+        options:
+          - standard
+          - experimental
+        default: standard
+      profiles:
+        description: 'Comma-separated conformance profiles'
+        type: string
+        default: 'GATEWAY-HTTP,GATEWAY-GRPC'
+      run_test:
+        description: 'Optional specific conformance test name (blank = full declared suite)'
+        type: string
+        default: ''
+  schedule:
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl curl python3 clang
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-amd64
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --features http3,jemalloc,io-uring --bin rgnix -j 2
+          mkdir -p dist/linux-amd64
+          cp target/release/rgnix dist/linux-amd64/rgnix
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+        with:
+          version: v0.30.0
+          node_image: kindest/node:v1.34.0
+          cluster_name: rgnix-conf
+          config: examples/kind-production.yaml
+      - name: Build and load rgnix image into kind
+        run: |
+          docker build -f Dockerfile.release -t rgnix:conformance-ci .
+          kind load docker-image rgnix:conformance-ci --name rgnix-conf
+      - name: Install pinned Gateway API v1.6.1 CRDs & rgnix CRDs
+        env:
+          CHANNEL: ${{ inputs.channel || 'standard' }}
+        run: |
+          if [ "$CHANNEL" = "experimental" ]; then
+            URL="https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/experimental-install.yaml"
+            SHA="d7fa77650e4ef28fca0411536fcb5e237deb4d50301cfded3be49d9a1b7bbd02"
+          else
+            URL="https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml"
+            SHA="24d931f22abd8e40c973264319ead7cfa09d0fb7716b7ab1ee2ff174cb063a73"
+          fi
+          curl -fL "$URL" -o /tmp/gateway-api.yaml
+          echo "$SHA  /tmp/gateway-api.yaml" | sha256sum -c -
+          kubectl apply --server-side -f /tmp/gateway-api.yaml
+          kubectl apply --server-side -f charts/rgnix/crds/
+      - name: Deploy rgnix operator and GatewayClass
+        run: |
+          for ns in gateway-conformance-infra gateway-conformance-app-backend gateway-conformance-web-backend; do
+            kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+          done
+          helm upgrade --install rgnix-operator charts/rgnix \
+            --namespace rgnix-system --create-namespace \
+            --set mode=operator \
+            --set replicaCount=1 \
+            --set image.repository=rgnix --set image.tag=conformance-ci --set image.pullPolicy=Never \
+            --set service.type=ClusterIP \
+            --set operator.dataPlane.replicas=1 \
+            --set operator.dataPlane.image=rgnix:conformance-ci \
+            --set operator.dataPlane.imagePullPolicy=Never \
+            --set 'operator.dataPlane.serviceAccountNamespaces={gateway-conformance-infra,gateway-conformance-app-backend,gateway-conformance-web-backend}' \
+            --set gateway.className=rgnix \
+            --set gateway.createClass=true \
+            --wait --timeout=120s
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/gateway-conformance/go.mod
+          cache-dependency-path: tests/gateway-conformance/go.sum
+      - name: Run Gateway API v1.6.1 Conformance Suite
+        env:
+          PROFILES: ${{ inputs.profiles || 'GATEWAY-HTTP,GATEWAY-GRPC' }}
+          RUN_TEST: ${{ inputs.run_test || '' }}
+        run: |
+          extra=()
+          if [ -n "$RUN_TEST" ]; then extra+=(--run-test "$RUN_TEST"); fi
+          python3 scripts/gateway_conformance.py \
+            --context kind-rgnix-conf \
+            --skip-install-crds \
+            --gateway-class rgnix \
+            --profiles "$PROFILES" \
+            --version "$(python3 scripts/release_version.py)" \
+            --report-output .local/gateway-conformance-report.yaml \
+            "${extra[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gateway-conformance-report
+          include-hidden-files: true
+          path: .local/gateway-conformance-report.yaml

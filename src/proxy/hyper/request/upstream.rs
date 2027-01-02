@@ -275,19 +275,22 @@ async fn route_request(
         }
         if let Some(resp) = pre_resp {
             if let Some(defense) = settings.defense.as_deref().filter(|d| d.is_active()) {
-                let v = crate::defense::evaluate(
-                    defense,
-                    &route.id,
-                    &ctx.request,
-                    Some(&ctx.original_uri),
-                    &listener.shared.taint,
-                    Instant::now(),
-                );
-                if v.effective_action == crate::defense::DefenseAction::Block {
-                    return Err(error(403, "Forbidden"));
+                let snapshot = guard.ctx.snapshot.clone().unwrap();
+                match super::inspect::run_defense_no_body(
+                    listener, guard, &snapshot, &route, defense,
+                )
+                .await?
+                {
+                    super::inspect::DefenseStep::Continue => {}
+                    super::inspect::DefenseStep::Respond(def_resp) => {
+                        return Ok(*def_resp);
+                    }
+                    super::inspect::DefenseStep::DivertHoneypot => {
+                        return Err(error(403, "Forbidden"));
+                    }
                 }
             }
-            ctx.cors_origin = None;
+            guard.ctx.cors_origin = None;
             return Ok(resp);
         }
     }

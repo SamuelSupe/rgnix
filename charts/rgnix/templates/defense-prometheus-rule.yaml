@@ -108,7 +108,7 @@ spec:
             summary: "Distributed rate-limit gossip mesh degraded to local enforcement"
             description: "Configured gossip peers are unreachable (rgnix_gossip_peers_healthy == 0); shared rate limits are operating locally until peer reachability recovers."
         - alert: RgnixFleetNotConverged
-          expr: rgnix_fleet_converged == 0
+          expr: rgnix_fleet_reporting_active == 1 and rgnix_fleet_converged == 0
           for: 2m
           labels:
             severity: warning

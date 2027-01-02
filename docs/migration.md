@@ -47,7 +47,7 @@ rgnix migrate modsec -f crs-custom.conf \
 rgnix defense verify -f security-policy.yaml --corpus benign.json --attacks attacks.json
 ```
 
-Parses `SecRuleEngine`, `SecAction` (`paranoia_level` / `inbound_anomaly_score_threshold`), `SecRule` (`@rx`, `@pm`, `@contains`, `@streq`, `@beginsWith`, `@endsWith`, `@detectSQLi`, `@detectXSS`, `@ipMatch`), `SecRuleRemoveById`, and `SecRuleUpdateTargetById`. Emits schema-verified `rgnix.io/v1beta1` `SecurityPolicy` YAML and flags unsupported PCRE backtracking or response-phase (`phase:3/4`) rules in the JSON report.
+Parses `SecRuleEngine`, `SecAction` (`paranoia_level` / `inbound_anomaly_score_threshold`), `SecRule` (`@rx`, `@pm`, `@contains`, `@streq`, `@beginsWith`, `@endsWith`, `@detectSQLi`, `@detectXSS`, `@ipMatch`), `SecRuleRemoveById`, and `SecRuleUpdateTargetById`. Emits schema-verified `rgnix.io/v1beta1` `SecurityPolicy` YAML and flags unresolved `Include`, unclosed quotes (blocker), unsupported PCRE backtracking, or response-phase (`phase:3/4`) rules in the JSON report; pass `--allow-partial` to write the converted policy alongside blocker findings for incremental review.
 
 Review the candidate against the source deployment before cutover. The converter handles the listed annotations and reports the rest according to its compatibility rules. Conflicting source routes and overlapping default/hostless fallback rules block conversion because creation order and fallback priority cannot be copied reliably to new resources. Generated route names include a source-identity digest to prevent truncation collisions.
 

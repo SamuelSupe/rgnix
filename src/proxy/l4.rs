@@ -451,10 +451,11 @@ impl BackgroundService for Listener {
                                 continue;
                             };
                             let _ = s.set_nodelay(true);
+                            let client_ip = crate::identity::canonical_ip(peer.ip());
                             let (sh, a, m, st) = (self.shared.clone(), self.addr, self.mode, stop.clone());
                             tasks.spawn(async move {
                                 let _lease = lease;
-                                handle(sh, a, m, s, st, &_lease, drain_timeout).await;
+                                handle(sh, a, m, s, client_ip, st, &_lease, drain_timeout).await;
                             });
                         }
                         Err(err) => {
@@ -494,11 +495,13 @@ async fn relay(mut r: ReadHalf<'_>, mut w: WriteHalf<'_>, act: &AtomicBool) -> R
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     sh: Arc<Shared>,
     a: Sa,
     m: L4Mode,
     mut ds: TcpStream,
+    client_ip: std::net::IpAddr,
     mut s: Sw,
     admission: &crate::proxy::hyper::admission::Lease,
     drain_timeout: Duration,
@@ -540,12 +543,13 @@ async fn handle(
     let (pri, mut conn) = (rt.select_backend()?, None);
     let alt = |x: &&(Option<String>, u32)| x.1 > 0 && x.0.as_deref() != Some(&pri);
     let rest = rt.backends.iter().filter(alt);
+    let client_key = client_ip.to_string();
     'dial: for k in std::iter::once(pri.as_str()).chain(rest.filter_map(|(b, _)| b.as_deref())) {
         let b_opt = snap.backends.get(k);
         if let Some(be) = b_opt.filter(|b| k == pri || b.is_healthy_for_routing()) {
-            let (mut tried, max) = (vec![], be.endpoints.len().clamp(1, max_connect_tries()));
+            let (mut tried, max) = (vec![], be.endpoint_count().clamp(1, max_connect_tries()));
             while tried.len() < max
-                && let Some(lease) = be.select_excluding("", &tried)
+                && let Some(lease) = be.select_excluding(&client_key, &tried)
             {
                 let res = tokio::select! {
                     _ = s.changed() => return None,

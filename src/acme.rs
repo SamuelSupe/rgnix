@@ -362,16 +362,25 @@ fns! {
     };
     pub(crate) fn key_authorization(tok: &str, k: &Key) -> Result<String> => { validate_acme_token(tok)?; Ok(format!("{tok}.{}", base64url(&Sha256::digest(jwk_p256(k)?.as_bytes())))) };
     pub(crate) fn dns01_txt_value(ka: &str) -> String => base64url(&Sha256::digest(ka.as_bytes()));
-    fn cn(d: &str) -> Result<x509::X509Name> => { let mut n = x509::X509NameBuilder::new()?; n.append_entry_by_text("CN", d)?; Ok(n.build()) };
+    fn cn(d: &str) -> Result<x509::X509Name> => {
+        let mut n = x509::X509NameBuilder::new()?;
+        // RFC 5280 ub-common-name is 64 chars; omit CN for longer domains and rely on DNS SAN.
+        if d.len() <= 64 {
+            n.append_entry_by_text("CN", d)?;
+        }
+        Ok(n.build())
+    };
     pub(crate) fn build_tls_alpn01_certificate(d: &str, ka: &str) -> Result<Cert> => self_signed(d, 3600, Some(Sha256::digest(ka.as_bytes()).into()), CertKeyType::EcdsaP256);
     pub fn build_bootstrap_certificate(d: &str) -> Result<Cert> => self_signed(d, 86_400, None, CertKeyType::EcdsaP256);
     pub fn build_bootstrap_certificate_with_key_type(d: &str, kt: CertKeyType) -> Result<Cert> => self_signed(d, 86_400, None, kt);
     pub(crate) fn cert_needs_renewal_at_with_window(nb: i64, na: i64, now: i64, renew_before: Option<u64>) -> bool => {
         let l = na.saturating_sub(nb);
-        let target = renew_before
-            .or_else(acme_renew_before_env)
-            .unwrap_or(30 * 86_400) as i64;
-        l <= 0 || now < nb || now >= na || na.saturating_sub(now) < target.min(l / 3).max(60.min(l / 2))
+        let explicit = renew_before.or_else(acme_renew_before_env);
+        let target = explicit.unwrap_or(30 * 86_400) as i64;
+        // Default 30-day target caps at 1/3 lifetime for short-lived certs; explicit operator
+        // `renew_before` overrides are respected up to 2/3 of certificate lifetime.
+        let cap = if explicit.is_some() { (l * 2) / 3 } else { l / 3 };
+        l <= 0 || now < nb || now >= na || na.saturating_sub(now) < target.min(cap).max(60.min(l / 2))
     };
     pub(crate) fn validate_acme_url(dir: &url::Url, target: &str) -> Result<url::Url> => {
         let u = http_url(target)?;
@@ -462,10 +471,18 @@ impl<V> FastMap<V> {
 }
 /// Runtime ACME store with lock-serialized `AtomicUsize` fast-skip counters.
 #[derive(Default)]
-pub struct AcmeState(FastMap<H01>, FastMap<Cert>, FastMap<Cert>, AtomicUsize);
+pub struct AcmeState(
+    FastMap<H01>,
+    FastMap<Cert>,
+    FastMap<Cert>,
+    AtomicUsize,
+    std::sync::atomic::AtomicBool,
+);
 impl AcmeState {
     fns! {
         pub fn new() -> Arc<Self> => Arc::new(Self::default());
+        pub(crate) fn set_uses_tls_alpn01(&self, enabled: bool) => self.4.store(enabled, Release);
+        pub fn uses_tls_alpn01(&self) -> bool => self.4.load(Acquire);
         pub(crate) fn record_retry_after(&self, secs: u64) => {
             let clamped = secs.min(86_400) as usize;
             let _ = self.3.fetch_max(clamped, Release);
@@ -780,6 +797,9 @@ impl AcmeClient {
         };
         pub fn new_with_storage(config: AcmeConfig, state: Arc<AcmeState>, storage: Arc<dyn AcmeStorage>) -> Result<Self> => {
             config.validate()?;
+            if config.challenge == ChallengeType::TlsAlpn01 {
+                state.set_uses_tls_alpn01(true);
+            }
             let dir = url::Url::parse(&config.directory)?;
             let client = build_acme_http_client(config.ca_pem.as_deref(), None)?;
             let key_pem = storage.load_or_create_account_key()?;
@@ -1398,5 +1418,43 @@ http {{
         let mem = Arc::new(MemoryAcmeStorage(Mutex::new(None)));
         let _cli = AcmeClient::new_with_storage(valid_cfg, AcmeState::new(), mem.clone()).unwrap();
         assert!(mem.0.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn acme_long_domain_omits_cn_and_explicit_renew_before_honors_two_thirds_lifetime() {
+        let long_domain = format!("{}.{}.example.test", "a".repeat(30), "b".repeat(30));
+        assert!(long_domain.len() > 64);
+        let cert = build_bootstrap_certificate(&long_domain).unwrap();
+        assert!(cert.matches_name(&long_domain));
+        // Subject CN must be omitted for >64-char domains per RFC 5280.
+        assert!(
+            cert.leaf
+                .subject_name()
+                .entries_by_nid(Nid::COMMONNAME)
+                .next()
+                .is_none(),
+            "bootstrap cert for >64-char domain must omit CN and rely on SAN"
+        );
+
+        // 90-day cert with 50 days remaining: explicit renew_before of 55d (<= 2/3 * 90 = 60d)
+        // must trigger renewal instead of being clamped to 45d (1/2 lifetime).
+        let now = 1_700_000_000i64;
+        let nb = now - 40 * 86_400;
+        let na = now + 50 * 86_400;
+        assert!(cert_needs_renewal_at_with_window(
+            nb,
+            na,
+            now,
+            Some(55 * 86_400)
+        ));
+        // Clamped at 2/3 lifetime (60d): 65 days remaining does NOT renew even if renew_before is 80d.
+        let nb_fresh = now - 25 * 86_400;
+        let na_fresh = now + 65 * 86_400;
+        assert!(!cert_needs_renewal_at_with_window(
+            nb_fresh,
+            na_fresh,
+            now,
+            Some(80 * 86_400)
+        ));
     }
 }

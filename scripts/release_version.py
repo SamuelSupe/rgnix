@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Keep release tags, package metadata and chart images on the same version."""
+"""Keep release tags, package metadata, plugins, and chart images on the same version."""
+import json
 import os
 import pathlib
 import re
@@ -17,11 +18,24 @@ for key in ("version", "appVersion"):
 values = (root / "charts/rgnix/values.yaml").read_text()
 if not re.search(rf'^  tag: ["\']?{re.escape(version)}["\']?$', values, re.M):
     raise SystemExit(f"Chart image tag must equal Cargo version {version}")
+plugins_root = root / ".agents/plugins"
+if plugins_root.is_dir():
+    for plugin_dir in sorted(p for p in plugins_root.iterdir() if p.is_dir()):
+        for rel in ("plugin.json", ".claude-plugin/plugin.json"):
+            manifest_path = plugin_dir / rel
+            if manifest_path.is_file():
+                manifest_ver = json.loads(manifest_path.read_text()).get("version")
+                if manifest_ver != version:
+                    raise SystemExit(
+                        f"{manifest_path.relative_to(root)} version {manifest_ver!r} must equal Cargo version {version!r}"
+                    )
 if os.environ.get("RELEASE_REF_TYPE") == "tag" and os.environ.get("RELEASE_REF") != "v" + version:
     raise SystemExit("release tag must match Cargo and Chart versions")
 if sys.argv[1:2] == ["--prepare-chart"]:
     image, requested_version = sys.argv[2:]
-    if requested_version != version or not re.fullmatch(r"ghcr.io/[a-z0-9_./-]+", image):
+    if requested_version != version or not re.fullmatch(
+        r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?/[a-z0-9_./-]+", image
+    ):
         raise SystemExit("invalid chart image or version")
     path = root / "charts/rgnix/values.yaml"
     values = path.read_text()
