@@ -4,9 +4,12 @@ use super::{
     BackgroundService, Engine, EngineOptions, Limits, Shared, ShutdownWatch, Source, drain, host,
     http, max_admission_concurrency,
 };
-use crate::{config, ingress, model::RuntimeSnapshot, script::Compiler, telemetry::Telemetry};
+#[cfg(feature = "kubernetes")]
+use crate::ingress;
+use crate::{config, model::RuntimeSnapshot, script::Compiler, telemetry::Telemetry};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+#[cfg(feature = "kubernetes")]
 use futures::FutureExt;
 use std::{
     net::SocketAddr,
@@ -166,6 +169,7 @@ impl BackgroundService for Control {
                     }
                 }
             }
+            #[cfg(feature = "kubernetes")]
             Source::Ingress(_) | Source::Gateway(_) => {
                 let (name, result) = match &self.source {
                     Source::Ingress(options) => (
@@ -481,12 +485,13 @@ pub fn serve_with_extensions(
             .canonicalize()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+        #[cfg(feature = "kubernetes")]
         _ => None,
     };
     if file_mode {
         telemetry
             .config_updated
-            .set(k8s_openapi::chrono::Utc::now().timestamp() as f64);
+            .set(chrono::Utc::now().timestamp() as f64);
     }
     let mut publication = Publication::default();
     if let (Some(directory), Source::File(path)) = (&diagnostics.history_dir, &source) {
@@ -609,14 +614,14 @@ pub fn serve_with_extensions(
         }
     }
     let admin_cert = if let Some(source) = extensions.admin_tls_source {
-        Some(crate::admission::tls::ReloadingCertificate::from_source(
+        Some(crate::runtime::tls::ReloadingCertificate::from_source(
             source,
             &shared.telemetry.registry,
             "admin",
         )?)
     } else {
         match (&diagnostics.admin_tls_cert, &diagnostics.admin_tls_key) {
-            (Some(cert), Some(key)) => Some(crate::admission::tls::ReloadingCertificate::new_for(
+            (Some(cert), Some(key)) => Some(crate::runtime::tls::ReloadingCertificate::new_for(
                 cert.clone(),
                 key.clone(),
                 &shared.telemetry.registry,
@@ -643,15 +648,16 @@ pub fn serve_with_extensions(
         control_group.push("admin-certificates", cert);
     }
     server.add_service(admin_service);
+    #[cfg(feature = "kubernetes")]
     if let Some(address) = diagnostics.admission_listen {
         let certificate = if let Some(source) = extensions.admission_tls_source {
-            crate::admission::tls::ReloadingCertificate::from_source(
+            crate::runtime::tls::ReloadingCertificate::from_source(
                 source,
                 &shared.telemetry.registry,
                 "admission",
             )?
         } else {
-            crate::admission::tls::ReloadingCertificate::new(
+            crate::runtime::tls::ReloadingCertificate::new(
                 diagnostics.admission_tls_cert.clone().unwrap(),
                 diagnostics.admission_tls_key.clone().unwrap(),
                 &shared.telemetry.registry,
@@ -674,6 +680,10 @@ pub fn serve_with_extensions(
         admission.threads = Some(1);
         control_group.push("admission-certificates", certificate);
         server.add_service(admission);
+    }
+    #[cfg(not(feature = "kubernetes"))]
+    if diagnostics.admission_listen.is_some() {
+        anyhow::bail!("--admission-listen requires building rgnix with `--features kubernetes`");
     }
     control_group.push(
         "upstream-maintenance",

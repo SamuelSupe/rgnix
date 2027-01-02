@@ -625,7 +625,21 @@ fn prop_acme_fast_skip_linearizable_concurrent() {
 
 #[test]
 fn prop_acme_es256_jws_fixed_64b_padding() {
-    use openssl::{bn::BigNum, ecdsa::EcdsaSig};
+    fn der_int(bytes: &[u8]) -> Vec<u8> {
+        let first_nz = bytes
+            .iter()
+            .position(|&b| b != 0)
+            .unwrap_or(bytes.len() - 1);
+        let trimmed = &bytes[first_nz..];
+        let mut body = Vec::with_capacity(trimmed.len() + 1);
+        if trimmed[0] & 0x80 != 0 {
+            body.push(0x00);
+        }
+        body.extend_from_slice(trimmed);
+        let mut out = vec![0x02, body.len() as u8];
+        out.extend_from_slice(&body);
+        out
+    }
     forall(
         "acme_es256_jws_rs_64b",
         cases(256),
@@ -640,12 +654,11 @@ fn prop_acme_es256_jws_fixed_64b_padding() {
             (r, s)
         },
         |(r_bytes, s_bytes)| {
-            let r_bn = BigNum::from_slice(r_bytes).unwrap();
-            let s_bn = BigNum::from_slice(s_bytes).unwrap();
-            let der = EcdsaSig::from_private_components(r_bn, s_bn)
-                .unwrap()
-                .to_der()
-                .unwrap();
+            let ri = der_int(r_bytes);
+            let si = der_int(s_bytes);
+            let mut der = vec![0x30, (ri.len() + si.len()) as u8];
+            der.extend_from_slice(&ri);
+            der.extend_from_slice(&si);
             let raw = ecdsa_der_to_jws_rs(&der).map_err(|e| format!("{e:#}"))?;
             let mut expected = [0u8; 64];
             expected[32 - r_bytes.len()..32].copy_from_slice(r_bytes);
@@ -699,7 +712,7 @@ fn prop_acme_renewal_threshold_and_private_key_mode() {
     // Private account key permissions (0600) & non-P256 key rejection + dns_webhook validation
     let dir = tempfile::tempdir().unwrap();
     let key = load_or_create_account_key(dir.path()).unwrap();
-    assert!(key.ec_key().is_ok());
+    assert_eq!(key.algorithm(), crate::crypto::KeyAlgorithm::EcdsaP256);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1256,15 +1269,7 @@ async fn prop_r2_cors_standalone_errors_gateway_vary_and_preflight_security() {
 
     // Build an in-memory ES256 JWKS so JWT auth requires a valid Bearer token without disk/network I/O.
     let jwt_key = crate::acme::generate_p256_key().unwrap();
-    let ec = jwt_key.ec_key().unwrap();
-    let (mut bn_ctx, mut bx, mut by) = (
-        openssl::bn::BigNumContext::new().unwrap(),
-        openssl::bn::BigNum::new().unwrap(),
-        openssl::bn::BigNum::new().unwrap(),
-    );
-    ec.public_key()
-        .affine_coordinates_gfp(ec.group(), &mut bx, &mut by, &mut bn_ctx)
-        .unwrap();
+    let (bx, by) = jwt_key.p256_jwk_xy().unwrap();
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "EC",
@@ -1272,8 +1277,8 @@ async fn prop_r2_cors_standalone_errors_gateway_vary_and_preflight_security() {
             "alg": "ES256",
             "use": "sig",
             "kid": "k1",
-            "x": crate::acme::base64url(&bx.to_vec_padded(32).unwrap()),
-            "y": crate::acme::base64url(&by.to_vec_padded(32).unwrap()),
+            "x": crate::acme::base64url(&bx),
+            "y": crate::acme::base64url(&by),
         }]
     });
     let jwt = Jwt::from_bytes(
@@ -1779,35 +1784,21 @@ async fn prop_r2_acme_dns01_webhook_retry_redaction_and_p256_jwk_validation() {
     // 3. RFC 7638 JWK thumbprint verification & non-P-256 key rejection
     for _ in 0..8 {
         let k = generate_p256_key().unwrap();
-        let ec = k.ec_key().unwrap();
-        let (mut ctx, mut x, mut y) = (
-            openssl::bn::BigNumContext::new().unwrap(),
-            openssl::bn::BigNum::new().unwrap(),
-            openssl::bn::BigNum::new().unwrap(),
-        );
-        ec.public_key()
-            .affine_coordinates_gfp(ec.group(), &mut x, &mut y, &mut ctx)
-            .unwrap();
+        let (x, y) = k.p256_jwk_xy().unwrap();
         let jwk = format!(
             r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
-            base64url(&x.to_vec_padded(32).unwrap()),
-            base64url(&y.to_vec_padded(32).unwrap())
+            base64url(&x),
+            base64url(&y)
         );
         let want = format!("tok_abc.{}", base64url(&Sha256::digest(jwk.as_bytes())));
         assert_eq!(key_authorization("tok_abc", &k).unwrap(), want);
     }
-    let rsa = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+    let rsa = crate::crypto::SigningKey::generate_rsa(2048).unwrap();
     assert!(key_authorization("tok_abc", &rsa).is_err());
-    let g384 = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::SECP384R1).unwrap();
-    let p384 =
-        openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&g384).unwrap()).unwrap();
+    let p384 = crate::crypto::SigningKey::generate_p384().unwrap();
     assert!(key_authorization("tok_abc", &p384).is_err());
     let bad_dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        bad_dir.path().join("account.pem"),
-        p384.private_key_to_pem_pkcs8().unwrap(),
-    )
-    .unwrap();
+    std::fs::write(bad_dir.path().join("account.pem"), p384.to_pkcs8_pem()).unwrap();
     assert!(
         load_or_create_account_key(bad_dir.path()).is_err(),
         "non-P-256 account.pem must be rejected"

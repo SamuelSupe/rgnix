@@ -6,7 +6,7 @@
 
 ## 发布门禁与产物
 
-1. 在原生 Linux amd64 和 arm64 运行器上，使用 Rust 1.100.1 / Debian 13（Trixie）容器构建。安装包和运行镜像采用相同的 Debian 基线，动态链接 OpenSSL 3.5。
+1. 在原生 Linux amd64 和 arm64 运行器上，使用 Rust 1.100.1 / Debian 13（Trixie）容器构建，采用静态链接的纯 `rustls + aws-lc-rs` 单栈（零 OpenSSL 动态库依赖）并内嵌预编译 CO-RE XDP 矩阵（`RGNIX_XDP_REQUIRE_BUILTIN=1`）。发行二进制剥离符号表（`strip = "symbols"`），并同时通过 `[profile.profiling]` 发布独立的 `rgnix-VERSION-linux-<arch>.debug.tar.gz` 调试符号归档。
 2. 两个平台均锁定依赖，以非特权用户执行格式检查、Clippy、单元测试和套接字、控制器、日志与迁移回归测试，确保文件权限故障测试覆盖非 root 运行场景。
 3. 在 kind 中使用通过 SHA256 校验的 v1.6.1 CRD，对 amd64 二进制执行 Gateway API 的 Kubernetes、TLS 和 gRPC 行为测试。测试使用两个工作节点，先检查副本分布，再在配置发布和 Pod 替换期间验证大规模路由与混合负载。
 4. 上述检查全部通过后，将原生二进制组装为 amd64/arm64 镜像。使用 BuildKit 生成软件物料清单（SBOM）和来源证明，通过 Sigstore OIDC 为发布的摘要签名，打包指向对应版本 GHCR 镜像的 Chart，并生成安装包的 SHA256 校验文件。

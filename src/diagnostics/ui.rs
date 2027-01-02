@@ -9,7 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::{net::SocketAddr, sync::OnceLock};
 
+#[cfg(feature = "admin-ui")]
 pub const UI_HTML: &str = include_str!("ui.html");
+#[cfg(not(feature = "admin-ui"))]
+pub const UI_HTML: &str = "";
 pub const DEFAULT_TOPOLOGY_LIMIT: usize = 256;
 pub const MAX_TOPOLOGY_LIMIT: usize = 500;
 
@@ -149,7 +152,7 @@ fns! {
             });
             if !has_src {
                 let body = &html[content_start..content_end];
-                let h = openssl::base64::encode_block(&Sha256::digest(body.as_bytes()));
+                let h = crate::crypto::base64_encode(&Sha256::digest(body.as_bytes()));
                 hashes.push(format!("'sha256-{h}'"));
             }
             cursor = content_end + "</script>".len();
@@ -261,7 +264,7 @@ mod tests {
             .and_then(|(_, r)| r.split_once("</script>"))
             .unwrap()
             .0;
-        let expected_hash = openssl::base64::encode_block(&Sha256::digest(script_body.as_bytes()));
+        let expected_hash = crate::crypto::base64_encode(&Sha256::digest(script_body.as_bytes()));
         assert!(
             csp.contains(&format!("script-src 'sha256-{expected_hash}'"))
                 && csp.contains("connect-src 'self'")
@@ -302,8 +305,8 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap();
-        let h1 = openssl::base64::encode_block(&Sha256::digest(s1.as_bytes()));
-        let h2 = openssl::base64::encode_block(&Sha256::digest(s2.as_bytes()));
+        let h1 = crate::crypto::base64_encode(&Sha256::digest(s1.as_bytes()));
+        let h2 = crate::crypto::base64_encode(&Sha256::digest(s2.as_bytes()));
         assert!(
             csp.contains(&format!("script-src 'sha256-{h1}' 'sha256-{h2}'")),
             "expected both inline script hashes in CSP: {csp}"

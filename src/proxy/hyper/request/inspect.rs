@@ -13,6 +13,8 @@ pub(super) enum DefenseStep {
     Respond(Box<Response<Payload>>),
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_defense_no_body(
     listener: &Listener,
@@ -24,6 +26,8 @@ pub(super) async fn run_defense_no_body(
     run_defense_inner(listener, None, guard, snapshot, route, defense, false, None).await
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_defense(
     listener: &Listener,
@@ -192,6 +196,7 @@ async fn run_defense_inner(
             &defense.policy.forensic,
         );
         listener.shared.forensic_ring.push(event);
+        #[cfg(feature = "otlp")]
         if defense.policy.forensic.otlp_enabled {
             if defense
                 .forensic_limiter

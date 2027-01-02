@@ -161,6 +161,90 @@ pub struct SetEntry {
     #[serde(default)]
     pub expires_at: u64,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinAction {
+    #[default]
+    Drop,
+    Pass,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinRateKey {
+    #[default]
+    Global,
+    SrcIp,
+    DstPort,
+    SrcIpDstPort,
+}
+fn default_prefix4() -> u8 {
+    32
+}
+fn default_prefix6() -> u8 {
+    128
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuiltinRateLimit {
+    pub name: String,
+    #[serde(default)]
+    pub key: BuiltinRateKey,
+    pub rate: u32,
+    pub burst: u32,
+    #[serde(default)]
+    pub bytes: bool,
+    #[serde(default = "default_prefix4")]
+    pub prefix4: u8,
+    #[serde(default = "default_prefix6")]
+    pub prefix6: u8,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuiltinRule {
+    pub name: String,
+    #[serde(default)]
+    pub action: BuiltinAction,
+    #[serde(default)]
+    pub ip_version: Option<u8>,
+    #[serde(default)]
+    pub protocol: Option<u8>,
+    #[serde(default)]
+    pub src_port: Option<u16>,
+    #[serde(default)]
+    pub src_port_range: Option<[u16; 2]>,
+    #[serde(default)]
+    pub dst_port: Option<u16>,
+    #[serde(default)]
+    pub dst_port_range: Option<[u16; 2]>,
+    #[serde(default)]
+    pub has_ports: Option<bool>,
+    #[serde(default)]
+    pub tcp_flags_mask: Option<u8>,
+    #[serde(default)]
+    pub tcp_flags_value: Option<u8>,
+    #[serde(default)]
+    pub tcp_invalid_flags: bool,
+    #[serde(default)]
+    pub icmp_type: Option<u8>,
+    #[serde(default)]
+    pub icmp_code: Option<u8>,
+    #[serde(default)]
+    pub fragmented: Option<bool>,
+    #[serde(default)]
+    pub src_set: Option<String>,
+    #[serde(default)]
+    pub dst_set: Option<String>,
+    #[serde(default)]
+    pub rate_limit: Option<BuiltinRateLimit>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MapCapacities {
+    pub rate_entries: Option<u32>,
+    pub set_entries: Option<u32>,
+    pub dynamic_ban_entries: Option<u32>,
+    pub event_ring_bytes: Option<u32>,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -181,6 +265,9 @@ pub struct Config {
     pub rate_mode: RateMode,
     pub syncookie: SyncookieConfig,
     pub dynamic_bans: DynamicBanConfig,
+    pub default_action: BuiltinAction,
+    pub rules: Vec<BuiltinRule>,
+    pub map_capacities: MapCapacities,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -202,6 +289,9 @@ impl Default for Config {
             rate_mode: RateMode::Exact,
             syncookie: SyncookieConfig::default(),
             dynamic_bans: DynamicBanConfig::default(),
+            default_action: BuiltinAction::Pass,
+            rules: Vec::new(),
+            map_capacities: MapCapacities::default(),
         }
     }
 }
@@ -294,6 +384,93 @@ impl Config {
                 "policy_sha256 must be 64 hex digits"
             );
         }
+        ensure!(
+            value.rules.len() <= super::builtin::MAX_BUILTIN_RULES,
+            "builtin rules exceed max count ({})",
+            super::builtin::MAX_BUILTIN_RULES
+        );
+        let mut seen_rule_names = std::collections::BTreeSet::new();
+        for rule in &value.rules {
+            valid_name(&rule.name)?;
+            ensure!(
+                !SYSTEM_RULES.contains(&rule.name.as_str()),
+                "reserved system rule name {}",
+                rule.name
+            );
+            ensure!(
+                seen_rule_names.insert(rule.name.as_str()),
+                "duplicate rule name {}",
+                rule.name
+            );
+            if let Some(ver) = rule.ip_version {
+                ensure!(ver == 4 || ver == 6, "rule ip_version must be 4 or 6");
+            }
+            ensure!(
+                !(rule.src_port.is_some() && rule.src_port_range.is_some()),
+                "rule {} cannot set both src_port and src_port_range",
+                rule.name
+            );
+            if let Some([min, max]) = rule.src_port_range {
+                ensure!(min <= max, "rule {} src_port_range min > max", rule.name);
+            }
+            ensure!(
+                !(rule.dst_port.is_some() && rule.dst_port_range.is_some()),
+                "rule {} cannot set both dst_port and dst_port_range",
+                rule.name
+            );
+            if let Some([min, max]) = rule.dst_port_range {
+                ensure!(min <= max, "rule {} dst_port_range min > max", rule.name);
+            }
+            ensure!(
+                rule.tcp_flags_mask.is_some() == rule.tcp_flags_value.is_some(),
+                "rule {} must set both tcp_flags_mask and tcp_flags_value",
+                rule.name
+            );
+            if let Some(s) = &rule.src_set {
+                valid_name(s)?;
+            }
+            if let Some(s) = &rule.dst_set {
+                valid_name(s)?;
+            }
+            if let Some(rl) = &rule.rate_limit {
+                valid_name(&rl.name)?;
+                ensure!(
+                    (1..=1_000_000_000).contains(&rl.rate)
+                        && (1..=1_000_000_000).contains(&rl.burst),
+                    "rule {} rate_limit rate and burst must be 1..=1_000_000_000",
+                    rule.name
+                );
+                ensure!(
+                    rl.prefix4 <= 32 && rl.prefix6 <= 128,
+                    "rule {} rate_limit prefix4/prefix6 out of range",
+                    rule.name
+                );
+            }
+        }
+        if let Some(cap) = value.map_capacities.rate_entries {
+            ensure!(
+                (64..=1_048_576).contains(&cap),
+                "map_capacities.rate_entries must be 64..=1_048_576"
+            );
+        }
+        if let Some(cap) = value.map_capacities.set_entries {
+            ensure!(
+                (64..=1_048_576).contains(&cap),
+                "map_capacities.set_entries must be 64..=1_048_576"
+            );
+        }
+        if let Some(cap) = value.map_capacities.dynamic_ban_entries {
+            ensure!(
+                (64..=1_048_576).contains(&cap),
+                "map_capacities.dynamic_ban_entries must be 64..=1_048_576"
+            );
+        }
+        if let Some(bytes) = value.map_capacities.event_ring_bytes {
+            ensure!(
+                (4096..=16_777_216).contains(&bytes) && bytes.is_power_of_two(),
+                "map_capacities.event_ring_bytes must be a power of two in 4096..=16_777_216"
+            );
+        }
         Ok(())
     }
     pub fn ceiling_id(&self) -> u64 {
@@ -333,6 +510,8 @@ pub struct Metadata {
     pub hook: HookKind,
     #[serde(default)]
     pub dispatcher_config: Option<Config>,
+    #[serde(default)]
+    pub builtin: bool,
 }
 pub fn valid_name(name: &str) -> Result<()> {
     ensure!(

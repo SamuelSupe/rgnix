@@ -163,7 +163,7 @@ fn transport(resources: &Resources, namespace: &str, spec: &Spec) -> Result<Tran
                     if let Some(s) = object.data["data"]["ca.crt"].as_str() {
                         s.to_owned()
                     } else if let Some(b64_raw) = object.data["binaryData"]["ca.crt"].as_str() {
-                        let decoded = openssl::base64::decode_block(b64_raw.trim())
+                        let decoded = crate::crypto::base64_decode(b64_raw.trim())
                             .context("InvalidCACertificateRef: binaryData ca.crt base64")?;
                         String::from_utf8(decoded)
                             .context("InvalidCACertificateRef: binaryData ca.crt must be UTF-8")?
@@ -550,13 +550,6 @@ mod tests {
     #[test]
     fn backend_tls_policy_subject_alt_names_validation_matching_and_scope() {
         use crate::upstream::SubjectAltName;
-        use openssl::{
-            asn1::Asn1Time,
-            hash::MessageDigest,
-            pkey::PKey,
-            rsa::Rsa,
-            x509::{X509Builder, X509NameBuilder, extension::SubjectAlternativeName},
-        };
 
         let mut resources = Resources::new();
         resources.insert(
@@ -681,47 +674,46 @@ mod tests {
         );
 
         // Real X.509 SAN matching: wildcard single-label DNS & exact URI matching.
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "api.svc.internal").unwrap();
-        let name = name.build();
-        let mut b = X509Builder::new().unwrap();
-        b.set_version(2).unwrap();
-        b.set_subject_name(&name).unwrap();
-        b.set_issuer_name(&name).unwrap();
-        b.set_pubkey(&key).unwrap();
-        b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        let san_ext = SubjectAlternativeName::new()
-            .dns("*.svc.internal")
-            .uri("spiffe://cluster.local/ns/app/sa/api")
-            .build(&b.x509v3_context(None, None))
-            .unwrap();
-        b.append_extension(san_ext).unwrap();
-        b.sign(&key, MessageDigest::sha256()).unwrap();
-        let cert = b.build();
+        let key = crate::crypto::SigningKey::generate_p256().unwrap();
+        let now = crate::controls::now_unix_secs();
+        let der = crate::crypto::build_self_signed_cert_der(
+            &crate::crypto::CertBuildParams {
+                common_name: Some("api.svc.internal"),
+                dns_sans: &["*.svc.internal"],
+                ip_sans: &[],
+                uri_sans: &["spiffe://cluster.local/ns/app/sa/api"],
+                not_before_unix: now - 60,
+                not_after_unix: now + 86_400,
+                is_ca: false,
+                server_auth: true,
+                client_auth: false,
+                acme_identifier_sha256: None,
+                serial: None,
+            },
+            &key,
+        )
+        .unwrap();
+        let cert = crate::crypto::parse_x509_der(&der).unwrap();
 
-        assert!(SubjectAltName::matches_any_x509(
+        assert!(SubjectAltName::matches_any_parsed(
             &[SubjectAltName::Hostname {
                 hostname: "api.svc.internal".into()
             }],
             &cert
         ));
-        assert!(!SubjectAltName::matches_any_x509(
+        assert!(!SubjectAltName::matches_any_parsed(
             &[SubjectAltName::Hostname {
                 hostname: "deep.sub.svc.internal".into()
             }],
             &cert
         ));
-        assert!(SubjectAltName::matches_any_x509(
+        assert!(SubjectAltName::matches_any_parsed(
             &[SubjectAltName::Uri {
                 uri: "spiffe://cluster.local/ns/app/sa/api".into()
             }],
             &cert
         ));
-        assert!(!SubjectAltName::matches_any_x509(
+        assert!(!SubjectAltName::matches_any_parsed(
             &[SubjectAltName::Uri {
                 uri: "spiffe://cluster.local/ns/other/sa/api".into()
             }],

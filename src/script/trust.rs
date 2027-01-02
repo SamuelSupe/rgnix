@@ -4,7 +4,6 @@
 use super::{PluginFormat, artifact, decode_base64};
 use crate::model::ScriptCapabilities;
 use anyhow::{Context, Result, bail, ensure};
-use openssl::pkey::PKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
@@ -27,7 +26,7 @@ impl PublisherPolicy {
             !self.public_key_pem.trim().is_empty() && self.public_key_pem.len() <= 16 * 1024,
             "publisher {name:?} public_key_pem must be non-empty and <= 16 KiB"
         );
-        PKey::public_key_from_pem(self.public_key_pem.as_bytes())
+        crate::crypto::parse_public_key_pem(self.public_key_pem.as_bytes())
             .with_context(|| format!("publisher {name:?} has invalid PEM public key"))?;
         ensure!(
             self.allowed_namespaces.len() <= 256,
@@ -281,17 +280,15 @@ impl PluginTrustPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openssl::sign::Signer;
 
-    fn gen_ed25519() -> (PKey<openssl::pkey::Private>, String) {
-        let priv_key = PKey::generate_ed25519().unwrap();
-        let pub_pem = String::from_utf8(priv_key.public_key_to_pem().unwrap()).unwrap();
+    fn gen_ed25519() -> (crate::crypto::SigningKey, String) {
+        let priv_key = crate::crypto::SigningKey::generate_ed25519().unwrap();
+        let pub_pem = String::from_utf8(priv_key.to_public_key_pem()).unwrap();
         (priv_key, pub_pem)
     }
 
-    fn sign_ed25519(priv_key: &PKey<openssl::pkey::Private>, payload: &[u8]) -> String {
-        let mut signer = Signer::new_without_digest(priv_key).unwrap();
-        let sig = signer.sign_oneshot_to_vec(payload).unwrap();
+    fn sign_ed25519(priv_key: &crate::crypto::SigningKey, payload: &[u8]) -> String {
+        let sig = priv_key.sign_artifact(payload).unwrap();
         crate::script::encode_base64(&sig)
     }
 

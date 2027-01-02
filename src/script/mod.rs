@@ -1,41 +1,62 @@
+#[cfg(feature = "cli-tools")]
 pub mod agent;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "cli-tools",
+    feature = "wasm-jit",
+    feature = "kubernetes"
+))]
 mod agent_tests;
 pub mod artifact;
+#[cfg(feature = "wasm-jit")]
 pub(crate) mod budget;
+#[cfg(feature = "wasm-jit")]
 mod codegen;
 pub mod config;
 pub use config::PluginConfig;
+#[cfg(feature = "wasm-jit")]
+mod engine;
+#[cfg(not(feature = "wasm-jit"))]
+#[path = "engine_stub.rs"]
 mod engine;
 pub(crate) mod fast;
 mod headers;
 pub use headers::RequestHeaders;
 mod host;
 pub(crate) mod json;
+#[cfg(feature = "wasm-jit")]
 mod queue;
 pub(crate) mod rcu;
 pub(crate) mod syntax;
-#[cfg(test)]
+#[cfg(all(test, feature = "wasm-jit"))]
 mod tests;
+#[cfg(feature = "cli-tools")]
 pub mod tools;
 pub mod trust;
+#[cfg(feature = "wasm-jit")]
 pub(crate) mod v2;
 
+#[cfg(feature = "wasm-jit")]
 pub use codegen::{
     CompileDiagnostic, CompileError, CompileOptions, compile, compile_with_options,
     extract_diagnostic,
 };
 pub use engine::{CompiledScript, Compiler, Execution, read_source};
+#[cfg(feature = "wasm-jit")]
 pub use host::Host;
+#[cfg(feature = "wasm-jit")]
 pub(crate) use host::{
     effective_cookie_find, effective_header_count, effective_header_nth_bytes,
-    effective_resp_header_count, effective_resp_header_nth_bytes, validate_and_normalize_path,
-    validate_header_edit, validate_header_edit_for, validate_rewrite_uri,
+    effective_resp_header_count, effective_resp_header_nth_bytes,
 };
 #[cfg(test)]
 pub(crate) use host::{
     effective_header_nth, effective_header_values, effective_resp_header_last,
     effective_resp_header_nth, effective_resp_header_values,
+};
+pub(crate) use host::{
+    validate_and_normalize_path, validate_header_edit, validate_header_edit_for,
+    validate_rewrite_uri,
 };
 
 use anyhow::{Result, ensure};
@@ -89,7 +110,7 @@ pub fn has_wasm_magic(bytes: &[u8]) -> bool {
 }
 
 pub fn encode_base64(bytes: &[u8]) -> String {
-    openssl::base64::encode_block(bytes)
+    crate::crypto::base64_encode(bytes)
 }
 
 pub fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
@@ -98,7 +119,7 @@ pub fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
     ensure!(!trimmed.is_empty(), "empty base64 payload");
-    Ok(openssl::base64::decode_block(&trimmed)?)
+    crate::crypto::base64_decode(&trimmed)
 }
 
 #[derive(Debug)]

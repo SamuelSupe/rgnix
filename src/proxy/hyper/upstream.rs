@@ -21,7 +21,7 @@ pub(crate) struct Connector {
     read: Duration,
     write: Duration,
     connect: Duration,
-    tls: Option<openssl::ssl::SslConnector>,
+    tls: Option<super::tls::TlsConnector>,
     hostname: String,
     subject_alt_names: std::sync::Arc<[crate::upstream::SubjectAltName]>,
     http2: bool,
@@ -67,9 +67,10 @@ impl Connector {
                         let stream =
                             super::tls::connect_with_sans(&tls, &hostname, stream, http2, &sans)
                                 .await?;
-                        if let (Some(tel), super::tls::Stream::Tls(s)) = (&telemetry, &stream) {
-                            let ssl = s.ssl();
-                            let proto = if ssl.selected_alpn_protocol() == Some(b"h2") {
+                        if let (Some(tel), super::tls::Stream::ClientTls(s)) = (&telemetry, &stream)
+                        {
+                            let c = s.conn();
+                            let proto = if c.alpn_protocol() == Some(b"h2") {
                                 "h2"
                             } else {
                                 "h1"
@@ -77,8 +78,9 @@ impl Connector {
                             tel.record_tls_handshake(
                                 "upstream",
                                 proto,
-                                crate::tls_policy::openssl_version_short(ssl),
-                                crate::tls_policy::openssl_negotiated_group(ssl),
+                                crate::tls_policy::rustls_version_short(c.protocol_version()),
+                                c.negotiated_key_exchange_group()
+                                    .map(|g| crate::tls_policy::rustls_group_label(g.name())),
                             );
                         }
                         stream

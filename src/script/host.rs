@@ -1,14 +1,23 @@
 //! Host state, rgnix_v1 host-call dispatcher, zero-alloc header overlays, and URI/header validators.
 
+#[cfg(feature = "wasm-jit")]
 use super::{
-    Decision, FORBIDDEN_TRANSPORT_HEADERS, HOST_LIMIT, HeaderOp, PluginAbi, PluginConfig,
-    ReplySpec, RequestData, RequestHeaders, RequestOutcome, cohort_bucket_u32, fast, headers, json,
+    Decision, HOST_LIMIT, PluginAbi, PluginConfig, ReplySpec, RequestData, RequestOutcome,
+    cohort_bucket_u32, fast, json,
 };
-use anyhow::{Context, Result, bail, ensure};
+use super::{FORBIDDEN_TRANSPORT_HEADERS, HeaderOp, RequestHeaders, headers};
+#[cfg(feature = "wasm-jit")]
+use anyhow::{Context, bail};
+use anyhow::{Result, ensure};
+#[cfg(feature = "wasm-jit")]
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+#[cfg(feature = "wasm-jit")]
+use std::sync::Arc;
+#[cfg(feature = "wasm-jit")]
 use wasmtime::{Caller, StoreLimits, StoreLimitsBuilder};
 
+#[cfg(feature = "wasm-jit")]
 pub struct Host {
     pub(crate) constants: Arc<str>,
     pub(crate) plugin_config: Option<Arc<PluginConfig>>,
@@ -427,6 +436,7 @@ fn validate_header_edit_inner(
     Ok((key, value))
 }
 
+#[cfg(feature = "wasm-jit")]
 impl Host {
     pub(crate) fn new_empty(constants: Arc<str>, abi: PluginAbi) -> Self {
         Self {
@@ -579,6 +589,7 @@ impl Host {
     }
 }
 
+#[cfg(feature = "wasm-jit")]
 pub(crate) fn host_call(caller: &mut Caller<'_, Host>, name: &str, args: &[i64]) -> Result<i64> {
     // Wasm instruction fuel does not account for host calls; charge every crossing as well.
     let fuel = caller.get_fuel()?;

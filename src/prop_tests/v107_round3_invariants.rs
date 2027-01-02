@@ -357,9 +357,9 @@ fn r3_c1_c2_c6_server_name_validation_sni_fail_closed_and_jwks_multi_alg() {
 
     // R3-C2: `tls_sni_matches_host` MUST fail closed (`false`) when `request_host` has no TlsHost.
     let addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
-    let (cert, key, _) =
+    let (_, _, model_cert) =
         crate::certificates::test_self_signed("a.example.com", &["a.example.com"], &[], 1);
-    let cert_arc = Arc::new(crate::model::Certificate::from_parts(cert, vec![], key));
+    let cert_arc = Arc::new(model_cert);
     let mut snap = RuntimeSnapshot::empty(vec![Listener {
         address: addr,
         tls: true,
@@ -394,25 +394,10 @@ fn r3_c1_c2_c6_server_name_validation_sni_fail_closed_and_jwks_multi_alg() {
     );
 
     // R3-C6: JWKS parser skips non-matching `alg` keys in multi-alg JWKS AND skips non-Verify `key_ops`.
-    let ec_group =
-        openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
-    let ec_key = openssl::ec::EcKey::generate(&ec_group).unwrap();
-    let mut bn_ctx = openssl::bn::BigNumContext::new().unwrap();
-    let mut x = openssl::bn::BigNum::new().unwrap();
-    let mut y = openssl::bn::BigNum::new().unwrap();
-    ec_key
-        .public_key()
-        .affine_coordinates(&ec_group, &mut x, &mut y, &mut bn_ctx)
-        .unwrap();
-    let b64url = |bytes: &[u8]| {
-        crate::script::encode_base64(bytes)
-            .replace('+', "-")
-            .replace('/', "_")
-            .trim_end_matches('=')
-            .to_owned()
-    };
-    let x_b64 = b64url(&x.to_vec_padded(32).unwrap());
-    let y_b64 = b64url(&y.to_vec_padded(32).unwrap());
+    let ec_key = crate::crypto::SigningKey::generate_p256().unwrap();
+    let (x, y) = ec_key.p256_jwk_xy().unwrap();
+    let x_b64 = crate::crypto::base64url_encode(&x);
+    let y_b64 = crate::crypto::base64url_encode(&y);
 
     let jwks_multi = json!({
         "keys": [

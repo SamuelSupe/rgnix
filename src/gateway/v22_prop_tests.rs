@@ -798,8 +798,8 @@ fn prop_v22_frontend_mtls_fail_closed_and_precedence() {
     );
     let (ca1, _, _) = crate::certificates::test_self_signed("ca1", &["ca1"], &[], 30);
     let (ca2, _, _) = crate::certificates::test_self_signed("ca2", &["ca2"], &[], 30);
-    let cert_b64 = openssl::base64::encode_block(&srv_cert.to_pem().unwrap());
-    let key_b64 = openssl::base64::encode_block(&srv_key.private_key_to_pem_pkcs8().unwrap());
+    let cert_b64 = crate::crypto::base64_encode(&srv_cert.to_pem().unwrap());
+    let key_b64 = crate::crypto::base64_encode(&srv_key.private_key_to_pem_pkcs8().unwrap());
     let ca1_pem = String::from_utf8(ca1.to_pem().unwrap()).unwrap();
     let ca2_pem = String::from_utf8(ca2.to_pem().unwrap()).unwrap();
 
@@ -1902,11 +1902,11 @@ fn prop_r2_frontend_mtls_binary_data_ca_rotation_and_fallback() {
         crate::certificates::test_self_signed("client-ca-1", &["client-ca-1"], &[], 30);
     let (ca2_cert, _, _) =
         crate::certificates::test_self_signed("client-ca-2", &["client-ca-2"], &[], 30);
-    let cert_b64 = openssl::base64::encode_block(&srv_cert.to_pem().unwrap());
-    let key_b64 = openssl::base64::encode_block(&srv_key.private_key_to_pem_pkcs8().unwrap());
+    let cert_b64 = crate::crypto::base64_encode(&srv_cert.to_pem().unwrap());
+    let key_b64 = crate::crypto::base64_encode(&srv_key.private_key_to_pem_pkcs8().unwrap());
     let ca1_pem_bytes = ca1_cert.to_pem().unwrap();
     let ca1_pem = String::from_utf8(ca1_pem_bytes.clone()).unwrap();
-    let ca1_b64 = openssl::base64::encode_block(&ca1_pem_bytes);
+    let ca1_b64 = crate::crypto::base64_encode(&ca1_pem_bytes);
     let ca2_pem = String::from_utf8(ca2_cert.to_pem().unwrap()).unwrap();
 
     let shared = Shared::for_test(RuntimeSnapshot::empty(vec![Listener::for_test(
@@ -1998,8 +1998,8 @@ fn prop_r2_frontend_mtls_binary_data_ca_rotation_and_fallback() {
     let fp2 = b_ca2.snapshot.fingerprint().unwrap();
     assert_ne!(fp1, fp2, "CA rotation must change snapshot fingerprint");
     assert_ne!(host1.client_auth.ca_pem, host2.client_auth.ca_pem);
-    let peer_ca1 = mtls::Peer::new(ca1_cert, openssl::stack::Stack::new().unwrap());
-    let peer_ca2 = mtls::Peer::new(ca2_cert, openssl::stack::Stack::new().unwrap());
+    let peer_ca1 = mtls::Peer::from_ders(ca1_cert.to_der().unwrap(), Vec::new()).unwrap();
+    let peer_ca2 = mtls::Peer::from_ders(ca2_cert.to_der().unwrap(), Vec::new()).unwrap();
     assert!(host1.client_auth.authorize(Some(&peer_ca1)));
     assert!(
         !host2.client_auth.authorize(Some(&peer_ca1)),
@@ -2202,8 +2202,8 @@ fn bench_v22_gateway_l4_and_mtls_build() {
     );
     let (ca_cert, _, _) =
         crate::certificates::test_self_signed("client-ca", &["client-ca"], &[], 30);
-    let cert_b64 = openssl::base64::encode_block(&srv_cert.to_pem().unwrap());
-    let key_b64 = openssl::base64::encode_block(&srv_key.private_key_to_pem_pkcs8().unwrap());
+    let cert_b64 = crate::crypto::base64_encode(&srv_cert.to_pem().unwrap());
+    let key_b64 = crate::crypto::base64_encode(&srv_key.private_key_to_pem_pkcs8().unwrap());
     let ca_pem = String::from_utf8(ca_cert.to_pem().unwrap()).unwrap();
 
     let mut initial = RuntimeSnapshot::empty(vec![

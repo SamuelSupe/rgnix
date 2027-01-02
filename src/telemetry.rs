@@ -417,9 +417,6 @@ impl Telemetry {
         )?;
         let caps = crate::tls_policy::CryptoCapabilities::detect();
         this.tls_pqc_capable
-            .with_label_values(&["openssl"])
-            .set(i64::from(caps.openssl_pqc_ready()));
-        this.tls_pqc_capable
             .with_label_values(&["rustls"])
             .set(i64::from(caps.rustls_pqc_ready()));
         Ok(Arc::new(this))

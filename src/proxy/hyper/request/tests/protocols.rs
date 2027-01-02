@@ -961,11 +961,12 @@ async fn plain_static_alias_uses_fast_path_and_invalidates_on_atomic_symlink_swi
 #[tokio::test]
 async fn host_level_mtls_disables_plain_fast_path_and_shared_cache() {
     let listen_addr = addr("127.0.0.1:18314");
-    let (cert, key, _) = crate::certificates::test_self_signed("mtls.test", &["mtls.test"], &[], 7);
+    let (_, _, model_cert) =
+        crate::certificates::test_self_signed("mtls.test", &["mtls.test"], &[], 7);
     let (ca_cert, _, _) =
         crate::certificates::test_self_signed("client-ca", &["client-ca"], &[], 7);
     let ca_pem = String::from_utf8(ca_cert.to_pem().unwrap()).unwrap();
-    let tls_cert = Arc::new(crate::model::Certificate::from_parts(cert, vec![], key));
+    let tls_cert = Arc::new(model_cert);
 
     for mode in [
         crate::security::mtls::Mode::Required,

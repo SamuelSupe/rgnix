@@ -1,14 +1,128 @@
-//! Unified Post-Quantum Cryptography (PQC) TLS policy, engine translation,
-//! startup capability probing, and telemetry normalization.
+//! Unified Post-Quantum Cryptography (PQC) TLS policy, single-stack `rustls + aws-lc-rs`
+//! engine translation, startup capability probing, and telemetry normalization.
 
 use anyhow::{Context, Result, bail, ensure};
-use openssl::ssl::{SslContextBuilder, SslMethod, SslRef, SslVersion};
-use rustls::NamedGroup;
-use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::crypto::{
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
+    aws_lc_rs,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, TrustAnchor};
+use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion, SupportedCipherSuite};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Once, OnceLock};
+
+// IANA codepoint for SecP384r1MLKEM1024 per draft-ietf-tls-ecdhe-mlkem.
+pub const NAMED_GROUP_SECP384R1_MLKEM1024: NamedGroup = NamedGroup::Unknown(0x11ed);
+
+const SECP384R1_LEN: usize = 97;
+const MLKEM1024_ENCAP_LEN: usize = 1568;
+const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
+
+#[derive(Debug)]
+struct SecP384r1MlKem1024Group;
+
+pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &SecP384r1MlKem1024Group;
+
+struct ActiveSecP384r1MlKem1024 {
+    classical: Box<dyn ActiveKeyExchange>,
+    post_quantum: Box<dyn ActiveKeyExchange>,
+    combined_pub_key: Vec<u8>,
+}
+
+impl SupportedKxGroup for SecP384r1MlKem1024Group {
+    fn start(&self) -> std::result::Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        let classical = aws_lc_rs::kx_group::SECP384R1.start()?;
+        let post_quantum = aws_lc_rs::kx_group::MLKEM1024.start()?;
+        let mut combined_pub_key =
+            Vec::with_capacity(classical.pub_key().len() + post_quantum.pub_key().len());
+        // draft-ietf-tls-ecdhe-mlkem: NIST-curve hybrids encode classical || post_quantum.
+        combined_pub_key.extend_from_slice(classical.pub_key());
+        combined_pub_key.extend_from_slice(post_quantum.pub_key());
+        Ok(Box::new(ActiveSecP384r1MlKem1024 {
+            classical,
+            post_quantum,
+            combined_pub_key,
+        }))
+    }
+
+    fn start_and_complete(
+        &self,
+        client_share: &[u8],
+    ) -> std::result::Result<CompletedKeyExchange, rustls::Error> {
+        if client_share.len() != SECP384R1_LEN + MLKEM1024_ENCAP_LEN {
+            return Err(rustls::Error::PeerMisbehaved(
+                PeerMisbehaved::InvalidKeyShare,
+            ));
+        }
+        let (classical_share, pq_share) = client_share.split_at(SECP384R1_LEN);
+        let cl = aws_lc_rs::kx_group::SECP384R1.start_and_complete(classical_share)?;
+        let pq = aws_lc_rs::kx_group::MLKEM1024.start_and_complete(pq_share)?;
+        let mut pub_key = Vec::with_capacity(cl.pub_key.len() + pq.pub_key.len());
+        pub_key.extend_from_slice(&cl.pub_key);
+        pub_key.extend_from_slice(&pq.pub_key);
+        let mut secret =
+            Vec::with_capacity(cl.secret.secret_bytes().len() + pq.secret.secret_bytes().len());
+        secret.extend_from_slice(cl.secret.secret_bytes());
+        secret.extend_from_slice(pq.secret.secret_bytes());
+        Ok(CompletedKeyExchange {
+            group: NAMED_GROUP_SECP384R1_MLKEM1024,
+            pub_key,
+            secret: SharedSecret::from(secret),
+        })
+    }
+
+    fn name(&self) -> NamedGroup {
+        NAMED_GROUP_SECP384R1_MLKEM1024
+    }
+
+    fn fips(&self) -> bool {
+        aws_lc_rs::kx_group::SECP384R1.fips()
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
+    }
+}
+
+impl ActiveKeyExchange for ActiveSecP384r1MlKem1024 {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> std::result::Result<SharedSecret, rustls::Error> {
+        if peer_pub_key.len() != SECP384R1_LEN + MLKEM1024_CIPHERTEXT_LEN {
+            return Err(rustls::Error::PeerMisbehaved(
+                PeerMisbehaved::InvalidKeyShare,
+            ));
+        }
+        let (classical_share, pq_share) = peer_pub_key.split_at(SECP384R1_LEN);
+        let cl = self.classical.complete(classical_share)?;
+        let pq = self.post_quantum.complete(pq_share)?;
+        let mut secret = Vec::with_capacity(cl.secret_bytes().len() + pq.secret_bytes().len());
+        secret.extend_from_slice(cl.secret_bytes());
+        secret.extend_from_slice(pq.secret_bytes());
+        Ok(SharedSecret::from(secret))
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((self.classical.group(), self.classical.pub_key()))
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> std::result::Result<SharedSecret, rustls::Error> {
+        self.classical.complete(peer_pub_key)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.combined_pub_key
+    }
+
+    fn group(&self) -> NamedGroup {
+        NAMED_GROUP_SECP384R1_MLKEM1024
+    }
+}
 
 fn cached_native_roots() -> &'static rustls::RootCertStore {
     static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
@@ -30,10 +144,7 @@ pub(crate) fn build_http_client_tls_config(
 ) -> Result<rustls::ClientConfig> {
     init_crypto_provider();
     let policy = TlsPolicy::default();
-    let kx_groups = policy.rustls_client_kx_groups()?;
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = kx_groups;
-    let provider = Arc::new(provider);
+    let provider = policy.rustls_provider()?;
 
     let mut roots = if use_native_roots {
         cached_native_roots().clone()
@@ -100,16 +211,13 @@ impl PqcMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum KxGroup {
-    // Supported by both OpenSSL >= 3.5 and rustls 0.23 aws-lc-rs:
     X25519MLKEM768,
     SecP256r1MLKEM768,
     X25519,
     SecP256r1,
     SecP384r1,
-    // Pure PQC (both OpenSSL >= 3.5 and rustls aws-lc-rs, opt-in):
     MLKEM768,
     MLKEM1024,
-    // Currently OpenSSL >= 3.5 only (not built into rustls 0.23.45):
     SecP384r1MLKEM1024,
 }
 
@@ -174,30 +282,116 @@ impl KxGroup {
         }
     }
 
-    pub const fn openssl_name(self) -> &'static str {
-        match self {
-            Self::X25519MLKEM768 => "X25519MLKEM768",
-            Self::SecP256r1MLKEM768 => "SecP256r1MLKEM768",
-            Self::SecP384r1MLKEM1024 => "SecP384r1MLKEM1024",
-            Self::MLKEM768 => "MLKEM768",
-            Self::MLKEM1024 => "MLKEM1024",
-            Self::X25519 => "X25519",
-            Self::SecP256r1 => "P-256",
-            Self::SecP384r1 => "P-384",
-        }
-    }
-
     pub const fn rustls_group(self) -> Option<&'static dyn SupportedKxGroup> {
         match self {
             Self::X25519MLKEM768 => Some(aws_lc_rs::kx_group::X25519MLKEM768),
             Self::SecP256r1MLKEM768 => Some(aws_lc_rs::kx_group::SECP256R1MLKEM768),
+            Self::SecP384r1MLKEM1024 => Some(SECP384R1MLKEM1024),
             Self::X25519 => Some(aws_lc_rs::kx_group::X25519),
             Self::SecP256r1 => Some(aws_lc_rs::kx_group::SECP256R1),
             Self::SecP384r1 => Some(aws_lc_rs::kx_group::SECP384R1),
             Self::MLKEM768 => Some(aws_lc_rs::kx_group::MLKEM768),
             Self::MLKEM1024 => Some(aws_lc_rs::kx_group::MLKEM1024),
-            Self::SecP384r1MLKEM1024 => None,
         }
+    }
+}
+
+/// Resolves a colon-separated IANA/OpenSSL cipher specification onto the AEAD cipher suites
+/// provided by `rustls + aws-lc-rs`, failing closed on unknown or legacy weak ciphers.
+pub fn resolve_rustls_cipher_suites(spec: &str) -> Result<Vec<SupportedCipherSuite>> {
+    use aws_lc_rs::cipher_suite::*;
+    let mut out: Vec<SupportedCipherSuite> = Vec::new();
+    let mut excluded: Vec<rustls::CipherSuite> = Vec::new();
+    let mut saw_positive = false;
+
+    let push_unique = |list: &mut Vec<SupportedCipherSuite>, suite: SupportedCipherSuite| {
+        if !list.iter().any(|s| s.suite() == suite.suite()) {
+            list.push(suite);
+        }
+    };
+
+    for raw in spec.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(neg) = raw.strip_prefix('!') {
+            match neg.to_ascii_uppercase().as_str() {
+                // Weak/legacy families are already absent from rustls; accept benign exclusions.
+                "ANULL" | "ENULL" | "NULL" | "MD5" | "RC4" | "DES" | "3DES" | "SHA" | "SHA1"
+                | "CBC" | "EXPORT" | "EXP" | "LOW" | "MEDIUM" | "DSS" | "PSK" | "SRP"
+                | "CAMELLIA" | "ARIA" | "SEED" | "IDEA" | "KRB5" | "KDH" | "EDH" | "ADH"
+                | "AECDH" | "RSA" | "KRSA" => continue,
+                other => {
+                    if let Some(suite) = map_single_cipher(other) {
+                        excluded.push(suite.suite());
+                    } else {
+                        bail!("unsupported TLS cipher exclusion `!{neg}`");
+                    }
+                }
+            }
+            continue;
+        }
+        saw_positive = true;
+        match raw.to_ascii_uppercase().as_str() {
+            "HIGH" | "DEFAULT" | "ALL" | "TLS_AEAD" => {
+                for &suite in aws_lc_rs::ALL_CIPHER_SUITES {
+                    push_unique(&mut out, suite);
+                }
+            }
+            "ECDHE" | "EECDH" => {
+                for suite in [
+                    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                    TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                    TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                ] {
+                    push_unique(&mut out, suite);
+                }
+            }
+            other => {
+                let suite = map_single_cipher(other)
+                    .ok_or_else(|| anyhow::anyhow!("unsupported or insecure TLS cipher `{raw}`"))?;
+                push_unique(&mut out, suite);
+            }
+        }
+    }
+
+    ensure!(
+        saw_positive,
+        "TLS cipher specification must include at least one allowed AEAD cipher suite"
+    );
+    out.retain(|s| !excluded.contains(&s.suite()));
+    ensure!(
+        !out.is_empty(),
+        "TLS cipher specification left no usable rustls AEAD cipher suites"
+    );
+    Ok(out)
+}
+
+fn map_single_cipher(upper: &str) -> Option<SupportedCipherSuite> {
+    use aws_lc_rs::cipher_suite::*;
+    match upper {
+        "TLS_AES_256_GCM_SHA384" => Some(TLS13_AES_256_GCM_SHA384),
+        "TLS_AES_128_GCM_SHA256" => Some(TLS13_AES_128_GCM_SHA256),
+        "TLS_CHACHA20_POLY1305_SHA256" => Some(TLS13_CHACHA20_POLY1305_SHA256),
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" | "ECDHE-ECDSA-AES256-GCM-SHA384" => {
+            Some(TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+        }
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" | "ECDHE-ECDSA-AES128-GCM-SHA256" => {
+            Some(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+        }
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-ECDSA-CHACHA20-POLY1305" => {
+            Some(TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+        }
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" | "ECDHE-RSA-AES256-GCM-SHA384" => {
+            Some(TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
+        }
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" | "ECDHE-RSA-AES128-GCM-SHA256" => {
+            Some(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+        }
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-RSA-CHACHA20-POLY1305" => {
+            Some(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+        }
+        _ => None,
     }
 }
 
@@ -272,7 +466,7 @@ pub struct TlsPolicy {
     /// Optional explicit minimum TLS protocol version (`TLSv1.2` or `TLSv1.3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<TlsMinVersion>,
-    /// Optional OpenSSL cipher string (TLS 1.2 cipher list and/or TLS 1.3 `TLS_*` ciphersuites).
+    /// Optional colon-separated TLS 1.2/1.3 cipher suite specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ciphers: Option<String>,
 }
@@ -330,7 +524,7 @@ impl TlsPolicy {
             || self.effective_groups().iter().all(|g| g.is_pqc())
     }
 
-    pub fn validate(&self, for_http3: bool) -> Result<()> {
+    pub fn validate(&self, _for_http3: bool) -> Result<()> {
         let groups = self.effective_groups();
         ensure!(
             !groups.is_empty() && groups.len() <= 16,
@@ -359,116 +553,15 @@ impl TlsPolicy {
                     && !trimmed.chars().any(char::is_control),
                 "invalid TLS cipher specification"
             );
+            resolve_rustls_cipher_suites(trimmed)?;
         }
-        if for_http3 {
-            for g in &groups {
-                ensure!(
-                    g.rustls_group().is_some(),
-                    "HTTP/3 listener does not support `{}` in rustls",
-                    g.canonical_name()
-                );
-            }
-        }
-        Ok(())
-    }
-
-    pub fn openssl_groups(&self, is_client: bool, caps: &CryptoCapabilities) -> Result<String> {
-        self.validate(false)?;
-        let requested = self.effective_groups();
-        let mut supported = Vec::with_capacity(requested.len());
-        let mut dropped_pqc = false;
-        for group in requested {
-            if caps.supports_openssl_group(group) {
-                supported.push(group);
-            } else if group.is_pqc() {
-                dropped_pqc = true;
-            }
-        }
-        if dropped_pqc {
-            if self.pqc == PqcMode::Required || supported.is_empty() {
-                bail!(
-                    "OpenSSL ({}) does not support required PQC key exchange groups; upgrade OpenSSL to >= 3.5 LTS",
-                    caps.openssl_version
-                );
-            }
-            warn_openssl_pqc_degraded(&caps.openssl_version);
-        } else if supported.is_empty() {
-            bail!(
-                "OpenSSL ({}) supports none of the configured TLS key exchange groups",
-                caps.openssl_version
+        for g in &groups {
+            ensure!(
+                g.rustls_group().is_some(),
+                "TLS group `{}` unsupported by rustls",
+                g.canonical_name()
             );
         }
-
-        if !is_client || !caps.openssl_multi_key_share {
-            return Ok(supported
-                .iter()
-                .map(|g| g.openssl_name())
-                .collect::<Vec<_>>()
-                .join(":"));
-        }
-
-        // Send dual key_shares (first PQC group + first classical group) when available
-        // so PQC and legacy upstreams both complete in 1-RTT without HelloRetryRequest.
-        let mut marked_pqc = false;
-        let mut marked_classic = false;
-        let mut parts = Vec::with_capacity(supported.len());
-        for group in supported {
-            let prefix = if group.is_pqc() && !marked_pqc {
-                marked_pqc = true;
-                "*"
-            } else if !group.is_pqc() && !marked_classic {
-                marked_classic = true;
-                "*"
-            } else {
-                ""
-            };
-            parts.push(format!("{prefix}{}", group.openssl_name()));
-        }
-        Ok(parts.join(":"))
-    }
-
-    pub fn apply_openssl(
-        &self,
-        builder: &mut SslContextBuilder,
-        is_client: bool,
-        caps: &CryptoCapabilities,
-    ) -> Result<()> {
-        let groups = self.openssl_groups(is_client, caps)?;
-        if self.requires_tls13() {
-            builder
-                .set_min_proto_version(Some(SslVersion::TLS1_3))
-                .context("set minimum TLS 1.3 for TLS policy")?;
-        }
-        if let Some(raw_ciphers) = &self.ciphers {
-            let mut tls12 = Vec::new();
-            let mut tls13 = Vec::new();
-            for item in raw_ciphers
-                .split(':')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if item.starts_with("TLS_") {
-                    tls13.push(item);
-                } else {
-                    tls12.push(item);
-                }
-            }
-            if !tls12.is_empty() {
-                let list = tls12.join(":");
-                builder
-                    .set_cipher_list(&list)
-                    .with_context(|| format!("apply OpenSSL TLS 1.2 cipher list `{list}`"))?;
-            }
-            if !tls13.is_empty() {
-                let suites = tls13.join(":");
-                builder
-                    .set_ciphersuites(&suites)
-                    .with_context(|| format!("apply OpenSSL TLS 1.3 ciphersuites `{suites}`"))?;
-            }
-        }
-        builder
-            .set_groups_list(&groups)
-            .with_context(|| format!("apply OpenSSL TLS groups `{groups}`"))?;
         Ok(())
     }
 
@@ -483,37 +576,29 @@ impl TlsPolicy {
             .collect()
     }
 
-    /// Key exchange groups for rustls-backed upstream clients (health probes, mirrors).
-    /// In `Preferred` mode, OpenSSL-only groups (such as `SecP384r1MLKEM1024`) degrade
-    /// gracefully to the remaining rustls-supported groups instead of silently failing
-    /// every probe; `Required` mode and empty intersections still fail closed.
     pub fn rustls_client_kx_groups(&self) -> Result<Vec<&'static dyn SupportedKxGroup>> {
-        self.validate(false)?;
-        let requested = self.effective_groups();
-        let mut supported = Vec::with_capacity(requested.len());
-        let mut dropped_pqc = false;
-        for g in requested {
-            if let Some(rg) = g.rustls_group() {
-                supported.push(rg);
-            } else if g.is_pqc() {
-                dropped_pqc = true;
-            }
-        }
-        if dropped_pqc && (self.pqc == PqcMode::Required || supported.is_empty()) {
-            bail!("configured PQC TLS key exchange group is unsupported by rustls client");
-        }
-        ensure!(
-            !supported.is_empty(),
-            "none of the configured TLS key exchange groups are supported by rustls client"
-        );
-        Ok(supported)
+        self.rustls_kx_groups()
     }
 
     pub fn rustls_provider(&self) -> Result<Arc<CryptoProvider>> {
         let kx_groups = self.rustls_kx_groups()?;
         let mut provider = aws_lc_rs::default_provider();
         provider.kx_groups = kx_groups;
+        if let Some(ciphers) = &self.ciphers {
+            provider.cipher_suites = resolve_rustls_cipher_suites(ciphers)?;
+        }
         Ok(Arc::new(provider))
+    }
+
+    pub fn rustls_protocol_versions(&self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        static TLS12_AND_13: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
+        if self.requires_tls13() {
+            TLS13_ONLY
+        } else {
+            TLS12_AND_13
+        }
     }
 
     pub fn rustls_client_config(
@@ -530,20 +615,13 @@ impl TlsPolicy {
         identity_pem: Option<&(String, String)>,
         subject_alt_names: &[crate::upstream::SubjectAltName],
     ) -> Result<rustls::ClientConfig> {
-        let kx_groups = self.rustls_client_kx_groups()?;
-        let mut provider = aws_lc_rs::default_provider();
-        provider.kx_groups = kx_groups;
-        let provider = Arc::new(provider);
-        let versions: &[&rustls::SupportedProtocolVersion] = if self.requires_tls13() {
-            &[&rustls::version::TLS13]
-        } else {
-            &[&rustls::version::TLS13, &rustls::version::TLS12]
-        };
+        let provider = self.rustls_provider()?;
+        let versions = self.rustls_protocol_versions();
 
         let roots = if let Some(pem) = ca_pem {
             let mut roots = rustls::RootCertStore::empty();
-            for cert in openssl::x509::X509::stack_from_pem(pem.as_bytes())? {
-                roots.add(CertificateDer::from(cert.to_der()?))?;
+            for der in crate::crypto::parse_pem_certificates(pem.as_bytes())? {
+                roots.add(CertificateDer::from(der))?;
             }
             roots
         } else {
@@ -555,26 +633,16 @@ impl TlsPolicy {
                 .with_protocol_versions(versions)?
                 .with_root_certificates(roots)
         } else {
+            let trust_anchors: Arc<Vec<TrustAnchor<'static>>> = Arc::new(roots.roots.clone());
             let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
                 Arc::new(roots),
                 provider.clone(),
             )
             .build()
             .context("build rustls WebPKI verifier for subjectAltNames")?;
-            let mut store_builder = openssl::x509::store::X509StoreBuilder::new()?;
-            let mut verify_param = openssl::x509::verify::X509VerifyParam::new()?;
-            verify_param.set_purpose(openssl::x509::X509PurposeId::SSL_SERVER)?;
-            store_builder.set_param(&verify_param)?;
-            if let Some(pem) = ca_pem {
-                for cert in openssl::x509::X509::stack_from_pem(pem.as_bytes())? {
-                    store_builder.add_cert(cert)?;
-                }
-            } else {
-                store_builder.set_default_paths()?;
-            }
             let verifier = Arc::new(SanServerCertVerifier {
                 inner: webpki,
-                openssl_store: store_builder.build(),
+                trust_anchors,
                 sans: subject_alt_names.to_vec(),
             });
             rustls::ClientConfig::builder_with_provider(provider)
@@ -584,14 +652,13 @@ impl TlsPolicy {
         };
 
         if let Some((cert_pem, key_pem)) = identity_pem {
-            let certs = openssl::x509::X509::stack_from_pem(cert_pem.as_bytes())?;
-            let chain: Vec<CertificateDer<'static>> = certs
-                .into_iter()
-                .map(|c| c.to_der().map(CertificateDer::from))
-                .collect::<Result<_, _>>()?;
-            let key = openssl::pkey::PKey::private_key_from_pem(key_pem.as_bytes())?;
-            let pkcs8 = key.private_key_to_pkcs8()?;
-            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8));
+            let chain: Vec<CertificateDer<'static>> =
+                crate::crypto::parse_pem_certificates(cert_pem.as_bytes())?
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = crate::crypto::SigningKey::from_pem(key_pem.as_bytes())?;
+            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.pkcs8_der().to_vec()));
             Ok(builder.with_client_auth_cert(chain, key_der)?)
         } else {
             Ok(builder.with_no_client_auth())
@@ -601,7 +668,7 @@ impl TlsPolicy {
 
 struct SanServerCertVerifier {
     inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
-    openssl_store: openssl::x509::store::X509Store,
+    trust_anchors: Arc<Vec<TrustAnchor<'static>>>,
     sans: Vec<crate::upstream::SubjectAltName>,
 }
 
@@ -622,10 +689,10 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let leaf = openssl::x509::X509::from_der(end_entity.as_ref()).map_err(|_| {
+        let leaf = crate::crypto::parse_x509_der(end_entity.as_ref()).map_err(|_| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
-        if !crate::upstream::SubjectAltName::matches_any_x509(&self.sans, &leaf) {
+        if !crate::upstream::SubjectAltName::matches_any_parsed(&self.sans, &leaf) {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::NotValidForName,
             ));
@@ -633,7 +700,7 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
         // If a Hostname SAN matched, run full WebPKI chain + name verification against it.
         for san in &self.sans {
             if let crate::upstream::SubjectAltName::Hostname { hostname } = san
-                && san.matches_x509(&leaf)
+                && san.matches_parsed(&leaf)
                 && let Ok(sn) = rustls::pki_types::ServerName::try_from(hostname.as_str())
             {
                 return self.inner.verify_server_cert(
@@ -646,29 +713,20 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
             }
         }
         // Matched a URI SAN (e.g. SPIFFE): verify the full X.509 trust chain, expiry,
-        // and SSL server purpose via OpenSSL's X509StoreContext.
-        let mut chain = openssl::stack::Stack::new()
-            .map_err(|_| rustls::Error::General("allocate cert chain".into()))?;
-        for inter in intermediates {
-            let x = openssl::x509::X509::from_der(inter.as_ref()).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-            })?;
-            chain
-                .push(x)
-                .map_err(|_| rustls::Error::General("push intermediate".into()))?;
-        }
-        let mut ctx = openssl::x509::X509StoreContext::new()
-            .map_err(|_| rustls::Error::General("create X509StoreContext".into()))?;
-        let ok = ctx
-            .init(&self.openssl_store, &leaf, &chain, |c| c.verify_cert())
-            .map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
-            })?;
-        if !ok {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ));
-        }
+        // and serverAuth EKU via rustls-webpki directly.
+        let ee = webpki::EndEntityCert::try_from(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        ee.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &self.trust_anchors,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))?;
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -697,16 +755,13 @@ impl rustls::client::danger::ServerCertVerifier for SanServerCertVerifier {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CryptoCapabilities {
-    pub openssl_version: String,
-    pub openssl_x25519_mlkem768: bool,
-    pub openssl_secp256r1_mlkem768: bool,
-    pub openssl_secp384r1_mlkem1024: bool,
-    pub openssl_mlkem768: bool,
-    pub openssl_mlkem1024: bool,
-    pub openssl_multi_key_share: bool,
+    pub tls_engine: &'static str,
     pub rustls_provider: &'static str,
     pub rustls_x25519_mlkem768: bool,
     pub rustls_secp256r1_mlkem768: bool,
+    pub rustls_secp384r1_mlkem1024: bool,
+    pub rustls_mlkem768: bool,
+    pub rustls_mlkem1024: bool,
 }
 
 impl CryptoCapabilities {
@@ -717,41 +772,29 @@ impl CryptoCapabilities {
 
     pub fn probe() -> Self {
         init_crypto_provider();
-        let probe_group = |name: &str| -> bool {
-            SslContextBuilder::new(SslMethod::tls())
-                .map(|mut b| b.set_groups_list(name).is_ok())
-                .unwrap_or(false)
-        };
         let rustls_groups = CryptoProvider::get_default()
             .map(|p| p.kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>())
             .unwrap_or_default();
         Self {
-            openssl_version: openssl::version::version().to_owned(),
-            openssl_x25519_mlkem768: probe_group("X25519MLKEM768"),
-            openssl_secp256r1_mlkem768: probe_group("SecP256r1MLKEM768"),
-            openssl_secp384r1_mlkem1024: probe_group("SecP384r1MLKEM1024"),
-            openssl_mlkem768: probe_group("MLKEM768"),
-            openssl_mlkem1024: probe_group("MLKEM1024"),
-            openssl_multi_key_share: probe_group("*X25519MLKEM768:*X25519"),
+            tls_engine: "rustls",
             rustls_provider: "aws-lc-rs",
             rustls_x25519_mlkem768: rustls_groups.contains(&NamedGroup::X25519MLKEM768),
             rustls_secp256r1_mlkem768: rustls_groups.contains(&NamedGroup::secp256r1MLKEM768),
+            rustls_secp384r1_mlkem1024: KxGroup::SecP384r1MLKEM1024.rustls_group().is_some(),
+            rustls_mlkem768: KxGroup::MLKEM768.rustls_group().is_some(),
+            rustls_mlkem1024: KxGroup::MLKEM1024.rustls_group().is_some(),
         }
     }
 
-    pub const fn supports_openssl_group(&self, group: KxGroup) -> bool {
+    pub const fn supports_group(&self, group: KxGroup) -> bool {
         match group {
-            KxGroup::X25519MLKEM768 => self.openssl_x25519_mlkem768,
-            KxGroup::SecP256r1MLKEM768 => self.openssl_secp256r1_mlkem768,
-            KxGroup::SecP384r1MLKEM1024 => self.openssl_secp384r1_mlkem1024,
-            KxGroup::MLKEM768 => self.openssl_mlkem768,
-            KxGroup::MLKEM1024 => self.openssl_mlkem1024,
+            KxGroup::X25519MLKEM768 => self.rustls_x25519_mlkem768,
+            KxGroup::SecP256r1MLKEM768 => self.rustls_secp256r1_mlkem768,
+            KxGroup::SecP384r1MLKEM1024 => self.rustls_secp384r1_mlkem1024,
+            KxGroup::MLKEM768 => self.rustls_mlkem768,
+            KxGroup::MLKEM1024 => self.rustls_mlkem1024,
             KxGroup::X25519 | KxGroup::SecP256r1 | KxGroup::SecP384r1 => true,
         }
-    }
-
-    pub const fn openssl_pqc_ready(&self) -> bool {
-        self.openssl_x25519_mlkem768
     }
 
     pub const fn rustls_pqc_ready(&self) -> bool {
@@ -759,11 +802,6 @@ impl CryptoCapabilities {
     }
 
     pub fn verify_require_pqc(&self) -> Result<()> {
-        ensure!(
-            self.openssl_pqc_ready(),
-            "--require-pqc rejected startup: OpenSSL ({}) lacks X25519MLKEM768 support; upgrade OpenSSL to >= 3.5 LTS or use the Debian Trixie image",
-            self.openssl_version
-        );
         ensure!(
             self.rustls_pqc_ready(),
             "--require-pqc rejected startup: rustls CryptoProvider ({}) lacks X25519MLKEM768 support",
@@ -781,19 +819,10 @@ impl CryptoCapabilities {
             KxGroup::MLKEM1024,
         ]
         .into_iter()
-        .filter(|&g| self.supports_openssl_group(g))
+        .filter(|&g| self.supports_group(g))
         .map(KxGroup::canonical_name)
         .collect()
     }
-}
-
-fn warn_openssl_pqc_degraded(version: &str) {
-    static WARNED: Once = Once::new();
-    WARNED.call_once(|| {
-        log::warn!(
-            "OpenSSL ({version}) lacks ML-KEM support; H1/H2/Admission TLS downgraded to classical ECDHE while HTTP/3 and Rust clients retain PQC (set --require-pqc or upgrade to OpenSSL >= 3.5 LTS)"
-        );
-    });
 }
 
 pub fn init_crypto_provider() {
@@ -809,7 +838,7 @@ pub fn init_crypto_provider() {
     });
 }
 
-/// Normalize any OpenSSL or rustls group name to a bounded telemetry label (cardinality <= 9).
+/// Normalize any TLS group name to a bounded telemetry label (cardinality <= 9).
 pub fn normalize_kx_group_label(raw: &str) -> &'static str {
     KxGroup::from_ascii_name(raw).map_or("other", KxGroup::canonical_name)
 }
@@ -822,6 +851,7 @@ pub fn rustls_group_label(group: NamedGroup) -> &'static str {
     match group {
         NamedGroup::X25519MLKEM768 => "X25519MLKEM768",
         NamedGroup::secp256r1MLKEM768 => "SecP256r1MLKEM768",
+        NAMED_GROUP_SECP384R1_MLKEM1024 => "SecP384r1MLKEM1024",
         NamedGroup::MLKEM768 => "MLKEM768",
         NamedGroup::MLKEM1024 => "MLKEM1024",
         NamedGroup::X25519 => "X25519",
@@ -875,109 +905,9 @@ pub fn rustls_cipher_label(suite: Option<rustls::SupportedCipherSuite>) -> &'sta
     }
 }
 
-pub fn openssl_version_label(ssl: &SslRef) -> &'static str {
-    match ssl.version2() {
-        Some(SslVersion::TLS1_3) => "TLSv1.3",
-        Some(SslVersion::TLS1_2) => "TLSv1.2",
-        Some(SslVersion::TLS1_1) => "TLSv1.1",
-        Some(SslVersion::TLS1) => "TLSv1",
-        _ => "other",
-    }
-}
-
-pub fn openssl_version_short(ssl: &SslRef) -> &'static str {
-    match ssl.version2() {
-        Some(SslVersion::TLS1_3) => "1.3",
-        Some(SslVersion::TLS1_2) => "1.2",
-        _ => "other",
-    }
-}
-
-pub fn openssl_cipher_label(ssl: &SslRef) -> &'static str {
-    let Some(cipher) = ssl.current_cipher() else {
-        return "-";
-    };
-    match cipher.name() {
-        "TLS_AES_256_GCM_SHA384" => "TLS_AES_256_GCM_SHA384",
-        "TLS_AES_128_GCM_SHA256" => "TLS_AES_128_GCM_SHA256",
-        "TLS_CHACHA20_POLY1305_SHA256" => "TLS_CHACHA20_POLY1305_SHA256",
-        "ECDHE-ECDSA-AES128-GCM-SHA256" => "ECDHE-ECDSA-AES128-GCM-SHA256",
-        "ECDHE-RSA-AES128-GCM-SHA256" => "ECDHE-RSA-AES128-GCM-SHA256",
-        "ECDHE-ECDSA-AES256-GCM-SHA384" => "ECDHE-ECDSA-AES256-GCM-SHA384",
-        "ECDHE-RSA-AES256-GCM-SHA384" => "ECDHE-RSA-AES256-GCM-SHA384",
-        "ECDHE-ECDSA-CHACHA20-POLY1305" => "ECDHE-ECDSA-CHACHA20-POLY1305",
-        "ECDHE-RSA-CHACHA20-POLY1305" => "ECDHE-RSA-CHACHA20-POLY1305",
-        _ => "other",
-    }
-}
-
-/// Zero-allocation lookup of the negotiated OpenSSL key exchange group name.
-/// Resolves `SSL_get0_group_name` dynamically via `dlsym` so binaries remain
-/// link-compatible with OpenSSL 3.0 hosts while running at full speed on >= 3.2/3.5.
-pub fn openssl_negotiated_group(ssl: &SslRef) -> Option<&'static str> {
-    #[cfg(unix)]
-    {
-        type FnPtr = unsafe extern "C" fn(*const libc::c_void) -> *const libc::c_char;
-        static SYM: OnceLock<Option<FnPtr>> = OnceLock::new();
-        let func = *SYM.get_or_init(|| unsafe {
-            let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"SSL_get0_group_name".as_ptr());
-            if ptr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut libc::c_void, FnPtr>(ptr))
-            }
-        });
-        let func = func?;
-        let ssl_ptr: *const libc::c_void = std::ptr::from_ref(ssl).cast();
-        let name_ptr = unsafe { func(ssl_ptr) };
-        if name_ptr.is_null() {
-            return None;
-        }
-        let raw = unsafe { std::ffi::CStr::from_ptr(name_ptr) }
-            .to_str()
-            .ok()?;
-        Some(normalize_kx_group_label(raw))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = ssl;
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn old_openssl_caps() -> CryptoCapabilities {
-        CryptoCapabilities {
-            openssl_version: "OpenSSL 3.0.15".into(),
-            openssl_x25519_mlkem768: false,
-            openssl_secp256r1_mlkem768: false,
-            openssl_secp384r1_mlkem1024: false,
-            openssl_mlkem768: false,
-            openssl_mlkem1024: false,
-            openssl_multi_key_share: false,
-            rustls_provider: "aws-lc-rs",
-            rustls_x25519_mlkem768: true,
-            rustls_secp256r1_mlkem768: true,
-        }
-    }
-
-    fn full_caps() -> CryptoCapabilities {
-        CryptoCapabilities {
-            openssl_version: "OpenSSL 3.5.3".into(),
-            openssl_x25519_mlkem768: true,
-            openssl_secp256r1_mlkem768: true,
-            openssl_secp384r1_mlkem1024: true,
-            openssl_mlkem768: true,
-            openssl_mlkem1024: true,
-            openssl_multi_key_share: true,
-            rustls_provider: "aws-lc-rs",
-            rustls_x25519_mlkem768: true,
-            rustls_secp256r1_mlkem768: true,
-        }
-    }
 
     #[test]
     fn parses_aliases_and_validates_conflicts() {
@@ -986,7 +916,7 @@ mod tests {
         assert_eq!(PqcMode::parse("off").unwrap(), PqcMode::Disabled);
 
         let parsed = TlsPolicy::parse_groups_list(
-            "X25519MLKEM768:SecP256r1MLKEM768:x25519:prime256v1:P-384",
+            "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:x25519:prime256v1:P-384",
         )
         .unwrap()
         .unwrap();
@@ -995,6 +925,7 @@ mod tests {
             vec![
                 KxGroup::X25519MLKEM768,
                 KxGroup::SecP256r1MLKEM768,
+                KxGroup::SecP384r1MLKEM1024,
                 KxGroup::X25519,
                 KxGroup::SecP256r1,
                 KxGroup::SecP384r1,
@@ -1016,62 +947,49 @@ mod tests {
         };
         assert!(conflict_disabled.validate(false).is_err());
 
-        let h3_unsupported = TlsPolicy {
+        // SecP384r1MLKEM1024 is now natively supported across H1/H2/H3 in pure rustls + aws-lc-rs!
+        let p384_hybrid = TlsPolicy {
             pqc: PqcMode::Preferred,
             groups: Some(vec![KxGroup::SecP384r1MLKEM1024, KxGroup::X25519]),
             ..Default::default()
         };
-        assert!(h3_unsupported.validate(false).is_ok());
-        assert!(h3_unsupported.validate(true).is_err());
+        assert!(p384_hybrid.validate(false).is_ok());
+        assert!(p384_hybrid.validate(true).is_ok());
     }
 
     #[test]
-    fn formats_server_client_dual_key_share_and_handles_old_openssl() {
-        let caps = full_caps();
-        let pref = TlsPolicy::default();
+    fn secp384r1_mlkem1024_roundtrip_and_cipher_mapper() {
+        let client = SECP384R1MLKEM1024.start().unwrap();
+        assert_eq!(client.pub_key().len(), SECP384R1_LEN + MLKEM1024_ENCAP_LEN);
+        assert_eq!(client.hybrid_component().unwrap().0, NamedGroup::secp384r1);
+        let server = SECP384R1MLKEM1024
+            .start_and_complete(client.pub_key())
+            .unwrap();
+        assert_eq!(server.group, NAMED_GROUP_SECP384R1_MLKEM1024);
+        let client_secret = client.complete(&server.pub_key).unwrap();
+        assert_eq!(client_secret.secret_bytes(), server.secret.secret_bytes());
         assert_eq!(
-            pref.openssl_groups(false, &caps).unwrap(),
-            "X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256:P-384"
-        );
-        assert_eq!(
-            pref.openssl_groups(true, &caps).unwrap(),
-            "*X25519MLKEM768:SecP256r1MLKEM768:*X25519:P-256:P-384"
-        );
-        assert!(!pref.requires_tls13());
-
-        let req = TlsPolicy {
-            pqc: PqcMode::Required,
-            groups: None,
-            ..Default::default()
-        };
-        assert!(req.requires_tls13());
-        assert_eq!(
-            req.openssl_groups(true, &caps).unwrap(),
-            "*X25519MLKEM768:SecP256r1MLKEM768"
+            rustls_group_label(NAMED_GROUP_SECP384R1_MLKEM1024),
+            "SecP384r1MLKEM1024"
         );
 
-        let all_pqc_explicit = TlsPolicy {
-            pqc: PqcMode::Preferred,
-            groups: Some(vec![KxGroup::X25519MLKEM768]),
-            ..Default::default()
-        };
-        assert!(all_pqc_explicit.requires_tls13());
-
-        let old = old_openssl_caps();
-        assert_eq!(
-            pref.openssl_groups(true, &old).unwrap(),
-            "X25519:P-256:P-384"
-        );
-        assert!(req.openssl_groups(false, &old).is_err());
-        assert!(old.verify_require_pqc().is_err());
-        assert!(caps.verify_require_pqc().is_ok());
+        let suites = resolve_rustls_cipher_suites(
+            "TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:!aNULL:!MD5",
+        )
+        .unwrap();
+        assert_eq!(suites.len(), 2);
+        assert!(resolve_rustls_cipher_suites("RC4-MD5").is_err());
+        assert!(resolve_rustls_cipher_suites("!aNULL").is_err());
     }
 
     #[test]
     fn detects_local_capabilities_and_normalizes_telemetry_labels() {
         let caps = CryptoCapabilities::detect();
+        assert_eq!(caps.tls_engine, "rustls");
         assert!(caps.rustls_pqc_ready());
         assert!(caps.rustls_secp256r1_mlkem768);
+        assert!(caps.rustls_secp384r1_mlkem1024);
+        assert!(caps.verify_require_pqc().is_ok());
         assert_eq!(normalize_kx_group_label("prime256v1"), "secp256r1");
         assert_eq!(normalize_kx_group_label("X25519MLKEM768"), "X25519MLKEM768");
         assert_eq!(normalize_kx_group_label("weird_custom_group"), "other");

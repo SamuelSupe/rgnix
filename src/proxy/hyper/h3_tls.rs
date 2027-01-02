@@ -9,7 +9,7 @@ use quinn_proto::{
 };
 use rustls::{
     NamedGroup,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    pki_types::CertificateDer,
     quic::{Connection as QuicConnection, KeyChange, Secrets, ServerConnection, Suite, Version},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -264,15 +264,7 @@ fn build_certified_key(
     certificate: &crate::model::Certificate,
     provider: &rustls::crypto::CryptoProvider,
 ) -> Result<Arc<CertifiedKey>> {
-    let chain = std::iter::once(&certificate.leaf)
-        .chain(&certificate.chain)
-        .map(|cert| cert.to_der().map(CertificateDer::from))
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certificate.key.private_key_to_pkcs8()?,
-    ));
-    let key = provider.key_provider.load_private_key(key)?;
-    Ok(Arc::new(CertifiedKey::new(chain, key)))
+    certificate.to_rustls_certified_key(provider)
 }
 
 struct Certificates {
@@ -404,8 +396,8 @@ pub(super) fn config(
         let mut roots = rustls::RootCertStore::empty();
         for host in authenticated {
             if let Some(pem) = &host.client_auth.ca_pem {
-                for cert in openssl::x509::X509::stack_from_pem(pem.as_bytes())? {
-                    roots.add(CertificateDer::from(cert.to_der()?))?;
+                for der in crate::crypto::parse_pem_certificates(pem.as_bytes())? {
+                    roots.add(CertificateDer::from(der))?;
                 }
             }
         }

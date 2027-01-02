@@ -53,6 +53,8 @@ fn strip_spoofed_internal_headers(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn prepare_vary_headers<'a>(
     request: &'a Request<RequestBody>,
     ctx: &crate::proxy::Context,
@@ -124,6 +126,8 @@ fn prepare_vary_headers<'a>(
     Cow::Owned(effective)
 }
 
+#[cold]
+#[inline(never)]
 async fn handle_raw_connect(
     listener: &Listener,
     uri: &http::Uri,
@@ -568,18 +572,19 @@ async fn finalize_upstream_response(
     ))
 }
 
-pub(super) async fn dispatch_request(
-    listener: &Listener,
-    mut request: Request<RequestBody>,
-    guard: &mut RequestGuard,
-    connection: &Connection,
-) -> crate::error::Result<Response<Payload>> {
-    let ctx = &mut guard.ctx;
-    let snapshot = ctx.snapshot.as_ref().unwrap().clone();
-    let route = ctx.route.as_ref().unwrap().clone();
-    let settings = &route.settings;
-    let hyper_prepared = snapshot.hyper.as_ref().unwrap();
-    let prepared = hyper_prepared.route(listener.address, &route);
+struct UpgradeState {
+    extended: Option<String>,
+    raw_connect: bool,
+    websocket: bool,
+    downstream_upgrade: Option<tunnel::Downstream>,
+}
+
+#[cold]
+#[inline(never)]
+async fn validate_connect_or_upgrade(
+    request: &mut Request<RequestBody>,
+    settings: &crate::model::Settings,
+) -> crate::error::Result<UpgradeState> {
     let extended = request
         .extensions()
         .get::<hyper::ext::Protocol>()
@@ -628,67 +633,35 @@ pub(super) async fn dispatch_request(
                 .flat_map(|v| v.split(','))
                 .any(|v| v.trim().eq_ignore_ascii_case("upgrade")));
     let downstream_upgrade = if websocket || raw_connect {
-        Some(tunnel::downstream(&mut request)?)
+        Some(tunnel::downstream(request)?)
     } else {
         None
     };
-    let te_trailers = request
-        .headers()
-        .get(header::TE)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
-
     if websocket && !request.body().is_end_stream() {
         request.body_mut().reject_upgrade_body().await?;
     }
     if !valid_websocket {
         return Err(error(400, "invalid WebSocket upgrade"));
     }
-    let (rollout_stage, rollout_epoch) = route
-        .rollout
-        .as_ref()
-        .map_or((0, 0), |r| r.observation_window());
-    ctx.rollout_stage = rollout_stage;
-    ctx.rollout_epoch = rollout_epoch;
-    // Detect genuine mirror loops BEFORE stripping client-spoofed `x-rgnix-*` headers:
-    // accept either our process-unique loop token or `x-rgnix-mirror` from a trusted direct proxy.
-    let direct_peer_trusted = ctx
-        .original_peer
-        .parse::<std::net::IpAddr>()
-        .ok()
-        .is_some_and(|ip| settings.identity.trusts(ip))
-        && connection
-            .proxy_address
-            .is_none_or(|a| settings.identity.trusts(a.ip()));
-    ctx.mirror_loop_detected = crate::proxy::mirror::is_process_mirror_loop(request.headers())
-        || (direct_peer_trusted && request.headers().contains_key("x-rgnix-mirror"));
-    // Strip client-spoofed rgnix staining, mirror, and defense headers unconditionally before L1/L2.
-    strip_spoofed_internal_headers(request.headers_mut(), &mut ctx.request);
+    Ok(UpgradeState {
+        extended,
+        raw_connect,
+        websocket,
+        downstream_upgrade,
+    })
+}
 
-    // Shared single-pass request body inspection when L1 defense and/or L2 scripts need body access.
-    let active_defense = settings.defense.as_ref().filter(|d| d.is_active()).cloned();
-    let mut shared_inspected_body: Option<Option<crate::body::BodyView>> = None;
-    let mut defense_diverted_to_honeypot = false;
-
-    if let Some(defense) = active_defense {
-        match run_defense(
-            listener,
-            &mut request,
-            guard,
-            &snapshot,
-            &route,
-            &defense,
-            !raw_connect && !websocket,
-            &mut shared_inspected_body,
-        )
-        .await?
-        {
-            DefenseStep::Respond(resp) => return Ok(*resp),
-            DefenseStep::DivertHoneypot => defense_diverted_to_honeypot = true,
-            DefenseStep::Continue => {}
-        }
-    }
-    let ctx = &mut guard.ctx;
-
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn run_experiment_or_plugin(
+    listener: &Listener,
+    request: &mut Request<RequestBody>,
+    guard: &mut RequestGuard,
+    route: &Arc<crate::model::Route>,
+    settings: &crate::model::Settings,
+    shared_inspected_body: &mut Option<Option<crate::body::BodyView>>,
+) -> crate::error::Result<Option<Response<Payload>>> {
     let record_bypassed = |ctx: &mut crate::proxy::Context| {
         ctx.staining.script_decision = Some("bypassed");
         let route_label = listener.shared.telemetry.label("route", &route.id);
@@ -699,15 +672,12 @@ pub(super) async fn dispatch_request(
             .with_label_values(&[route_label, "bypassed"])
             .inc();
     };
-    if !defense_diverted_to_honeypot
-        && let Some(decl) = route.settings.experiment.declarative.as_ref()
-    {
-        if guard.proxy.should_bypass_script(&route) {
-            record_bypassed(ctx);
+    if let Some(decl) = route.settings.experiment.declarative.as_ref() {
+        if guard.proxy.should_bypass_script(route) {
+            record_bypassed(&mut guard.ctx);
         } else {
             let inspected = if decl.needs_body {
-                inspect_request_body(&mut request, guard, settings, &mut shared_inspected_body)
-                    .await?
+                inspect_request_body(request, guard, settings, shared_inspected_body).await?
             } else {
                 None
             };
@@ -715,12 +685,12 @@ pub(super) async fn dispatch_request(
                 .proxy
                 .run_declarative_experiment(&mut guard.ctx, inspected)?
             {
-                return Ok(responses::reply_structured(plugin_reply));
+                return Ok(Some(responses::reply_structured(plugin_reply)));
             }
         }
-    } else if !defense_diverted_to_honeypot && let Some(plugin) = route.script.as_ref() {
-        if guard.proxy.should_bypass_script(&route) {
-            record_bypassed(ctx);
+    } else if let Some(plugin) = route.script.as_ref() {
+        if guard.proxy.should_bypass_script(route) {
+            record_bypassed(&mut guard.ctx);
         } else {
             let native_fast_plan = plugin.abi == script::PluginAbi::V1
                 && !plugin.has_response_hook
@@ -728,10 +698,12 @@ pub(super) async fn dispatch_request(
             let acquired = if native_fast_plan {
                 true
             } else {
-                match guard.proxy.acquire_plugin(ctx) {
+                match guard.proxy.acquire_plugin(&mut guard.ctx) {
                     Ok(()) => true,
                     Err(err) => {
-                        guard.proxy.handle_plugin_budget_error(ctx, &route, err)?;
+                        guard
+                            .proxy
+                            .handle_plugin_budget_error(&mut guard.ctx, route, err)?;
                         false
                     }
                 }
@@ -742,9 +714,9 @@ pub(super) async fn dispatch_request(
                 if plugin.uses_backend_health
                     && (plugin.fast_request.is_none() || plugin.has_response_hook)
                     && !route.allowed_backends.is_empty()
-                    && let Some(snap) = ctx.snapshot.as_ref()
+                    && let Some(snap) = guard.ctx.snapshot.as_ref()
                 {
-                    ctx.request.backend_health = route
+                    guard.ctx.request.backend_health = route
                         .allowed_backends
                         .iter()
                         .map(|(alias, key)| {
@@ -757,54 +729,41 @@ pub(super) async fn dispatch_request(
                         .collect();
                 }
                 let inspected =
-                    inspect_request_body(&mut request, guard, settings, &mut shared_inspected_body)
-                        .await?;
+                    inspect_request_body(request, guard, settings, shared_inspected_body).await?;
                 if let Some(plugin_reply) = guard.proxy.request_plugin(&mut guard.ctx, inspected)? {
-                    return Ok(responses::reply_structured(plugin_reply));
+                    return Ok(Some(responses::reply_structured(plugin_reply)));
                 }
             }
         }
     }
-    let ctx = &mut guard.ctx;
-    let sendfile = cfg!(target_os = "linux")
-        && guard.version == http::Version::HTTP_11
-        && !connection.tls
-        && settings.compression.gzip == 0
-        && settings.compression.brotli == 0;
-    match guard.proxy.dispatch(ctx)? {
-        Dispatch::Reply(status, body, location) => return Ok(reply(status, body, location)),
-        Dispatch::Static(route) => {
-            request.body_mut().finish_upload_time();
-            return responses::file(ctx, route, sendfile).await;
-        }
-        Dispatch::Proxy => {}
-    }
-    let name = ctx.backend.as_ref().unwrap().clone();
-    let selected = prepared
-        .targets
-        .get(&name)
-        .ok_or_else(|| error(503, "backend unavailable"))?;
-    request.headers_mut().remove(header::EXPECT);
-    let has_trailer_header = request.headers().contains_key(header::TRAILER);
-    let body_has_stream = !request.body().is_end_stream();
-    let blocked_trailers = if has_trailer_header || body_has_stream {
-        if ctx.edits.headers.is_empty() {
-            Some(prepared.full_blocked_trailers.clone())
-        } else {
-            let mut merged =
-                Vec::with_capacity(prepared.full_blocked_trailers.len() + ctx.edits.headers.len());
-            merged.extend_from_slice(&prepared.full_blocked_trailers);
-            for op in &ctx.edits.headers {
-                if let Ok(name) = header::HeaderName::from_bytes(op.name().as_bytes()) {
-                    merged.push(name);
-                }
-            }
-            Some(Arc::new(merged))
-        }
+    Ok(None)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_request_trailers(
+    request: &mut Request<RequestBody>,
+    ctx: &crate::proxy::Context,
+    prepared: &PreparedRoute,
+    has_trailer_header: bool,
+) -> (
+    Option<Arc<Vec<header::HeaderName>>>,
+    Option<http::HeaderValue>,
+) {
+    let blocked_trailers = if ctx.edits.headers.is_empty() {
+        Some(prepared.full_blocked_trailers.clone())
     } else {
-        None
+        let mut merged =
+            Vec::with_capacity(prepared.full_blocked_trailers.len() + ctx.edits.headers.len());
+        merged.extend_from_slice(&prepared.full_blocked_trailers);
+        for op in &ctx.edits.headers {
+            if let Ok(name) = header::HeaderName::from_bytes(op.name().as_bytes()) {
+                merged.push(name);
+            }
+        }
+        Some(Arc::new(merged))
     };
-    let mut trailer = if has_trailer_header {
+    let trailer = if has_trailer_header {
         crate::proxy::filter_trailer_header_values(
             request.headers(),
             blocked_trailers.as_deref().map_or(&[], Vec::as_slice),
@@ -815,69 +774,75 @@ pub(super) async fn dispatch_request(
     if let Some(blocked) = &blocked_trailers {
         request.body_mut().set_blocked_trailers(blocked.clone());
     }
-    let buffered = settings.proxy_request.buffering
-        && !websocket
-        && !raw_connect
-        && !request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
-    let body = std::mem::replace(request.body_mut(), RequestBody::empty());
-    let upload = upload::Replay::prepare(
-        body,
-        buffered,
-        &settings.proxy_request,
-        guard.counts.clone(),
-        listener.shared.upload_temp_remaining.as_ref(),
-    )
-    .await
-    .inspect_err(|failure| {
-        if failure.etype() == &crate::error::ErrorType::HTTPStatus(503) {
-            // Spool admission failed before any backend attempt. Do not charge the rollout.
-            ctx.backend = None;
-            listener
-                .shared
-                .telemetry
-                .rejected
-                .with_label_values(&["upload_temp_bytes"])
-                .inc();
-        }
-    })?;
-    if let upload::Replay::Buffered(stored) = &upload {
-        let mut set_content_length = true;
-        if let Some(trailers) = &stored.trailers {
-            let blocked_slice = blocked_trailers.as_deref().map_or(&[][..], Vec::as_slice);
-            let names = trailers
-                .keys()
-                .filter(|n| !crate::proxy::is_forbidden_trailer(n) && !blocked_slice.contains(n))
-                .map(|n| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if !names.is_empty() {
-                request.headers_mut().remove(header::CONTENT_LENGTH);
-                trailer = Some(
-                    names
-                        .parse()
-                        .map_err(|_| error(400, "invalid request trailer names"))?,
-                );
-                set_content_length = false;
-            } else {
-                trailer = None;
-            }
-        }
-        if set_content_length
-            && (stored.length > 0
-                || request.headers().contains_key(header::CONTENT_LENGTH)
-                || request.headers().contains_key(header::TRANSFER_ENCODING))
-        {
-            request
-                .headers_mut()
-                .insert(header::CONTENT_LENGTH, stored.length.into());
+    (blocked_trailers, trailer)
+}
+
+#[cold]
+#[inline(never)]
+fn apply_buffered_upload_headers(
+    request: &mut Request<RequestBody>,
+    stored: &upload::Stored,
+    blocked_trailers: Option<&Vec<header::HeaderName>>,
+    trailer: &mut Option<http::HeaderValue>,
+) -> crate::error::Result<()> {
+    let mut set_content_length = true;
+    if let Some(trailers) = &stored.trailers {
+        let blocked_slice = blocked_trailers.map_or(&[][..], Vec::as_slice);
+        let names = trailers
+            .keys()
+            .filter(|n| !crate::proxy::is_forbidden_trailer(n) && !blocked_slice.contains(n))
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !names.is_empty() {
+            request.headers_mut().remove(header::CONTENT_LENGTH);
+            *trailer = Some(
+                names
+                    .parse()
+                    .map_err(|_| error(400, "invalid request trailer names"))?,
+            );
+            set_content_length = false;
+        } else {
+            *trailer = None;
         }
     }
-    *request.body_mut() = upload.body();
-    let empty_for_cache = if !defense_diverted_to_honeypot
-        && prepared.cache.is_some()
+    if set_content_length
+        && (stored.length > 0
+            || request.headers().contains_key(header::CONTENT_LENGTH)
+            || request.headers().contains_key(header::TRANSFER_ENCODING))
+    {
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, stored.length.into());
+    }
+    Ok(())
+}
+
+enum CacheStep {
+    Respond(Response<Payload>),
+    Continue(Option<cache::Session>),
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn run_cache_lookup(
+    listener: &Listener,
+    request: &mut Request<RequestBody>,
+    ctx: &mut crate::proxy::Context,
+    connection: &Connection,
+    snapshot: &crate::model::RuntimeSnapshot,
+    settings: &crate::model::Settings,
+    hyper_prepared: &super::super::Prepared,
+    prepared: &PreparedRoute,
+    selected: &PreparedTarget,
+    rewritten_uri: Option<&str>,
+    gateway_rewrite_path: Option<&str>,
+    websocket: bool,
+    raw_connect: bool,
+    cache_sendfile: bool,
+) -> crate::error::Result<CacheStep> {
+    let empty_for_cache = if prepared.cache.is_some()
         && !websocket
         && !raw_connect
         && ["GET", "HEAD"].contains(&ctx.request.method.as_str())
@@ -886,7 +851,6 @@ pub(super) async fn dispatch_request(
     } else {
         request.body().is_end_stream()
     };
-    let cache_sendfile = sendfile;
     let has_custom_host = settings.gateway.is_some()
         || prepared
             .request_headers
@@ -902,44 +866,13 @@ pub(super) async fn dispatch_request(
     let needs_invalidation_host =
         has_custom_host && !hyper_prepared.all_zones.is_empty() && !request.method().is_safe();
     let vary_headers = prepare_vary_headers(
-        &request,
+        request,
         ctx,
         settings,
         prepared,
         selected,
         prepared.cache.is_some() || needs_invalidation_host,
     );
-    let (gateway_rewrite_path, gateway_rewrite_encoded) = if ctx.edits.path.is_none()
-        && let Some(path) = settings
-            .gateway
-            .as_ref()
-            .and_then(|policy| policy.rewrite.as_ref())
-            .and_then(|rewrite| rewrite.path.as_ref())
-    {
-        (
-            Some(path.apply(&ctx.request.path, &route.matcher)),
-            Some(path.apply_encoded_uri(&ctx.original_uri, &ctx.request.path, &route.matcher)),
-        )
-    } else {
-        (None, None)
-    };
-    let rewritten_uri = if gateway_rewrite_encoded.is_some()
-        || ctx.edits.path.is_some()
-        || ctx.edits.query.is_some()
-        || ctx.uri.is_some()
-        || crate::proxy::path_needs_canonicalization(request.uri().path())
-    {
-        Some(planning::outbound_uri_with_encoded(
-            &ctx.original_uri,
-            &ctx.request,
-            &ctx.edits,
-            gateway_rewrite_encoded.as_deref(),
-            &route.matcher,
-            ctx.uri.as_deref(),
-        ))
-    } else {
-        None
-    };
     let rewritten_host = settings
         .gateway
         .as_ref()
@@ -971,72 +904,312 @@ pub(super) async fn dispatch_request(
     let cache_target = cache::Target {
         proxy_host: &selected.backend.backend.host_header,
         request_authority,
-        rewritten_uri: rewritten_uri.as_deref(),
+        rewritten_uri,
         rewritten_host,
         outbound_host,
-        rewrite_path: gateway_rewrite_path.as_deref(),
+        rewrite_path: gateway_rewrite_path,
     };
     let host_mtls = connection.client_certificate.is_some()
         || (connection.tls
             && snapshot
                 .indexed_tls_host(listener.address, &ctx.request.host)
                 .is_some_and(|h| h.client_auth.mode != crate::security::mtls::Mode::Off));
-    // Honeypot-diverted requests must NEVER read, populate, or invalidate the shared production HTTP cache (R2-CRIT-1).
-    let mut cache_session = if defense_diverted_to_honeypot {
-        None
+    match cache::begin(
+        prepared.cache.as_ref(),
+        &hyper_prepared.all_zones,
+        &settings.proxy,
+        ctx,
+        &cache_target,
+        request.headers(),
+        &vary_headers,
+        empty_for_cache,
+        websocket || raw_connect,
+        host_mtls,
+    )
+    .await
+    {
+        cache::Decision::Hit(hit) => Ok(CacheStep::Respond(
+            cache::response(hit, ctx, cache_sendfile).await,
+        )),
+        cache::Decision::MemoryHit(hit) => Ok(CacheStep::Respond(cache::memory_response(
+            hit,
+            &ctx.request.method,
+        ))),
+        cache::Decision::Forward(session) => Ok(CacheStep::Continue(session)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn start_experiment_dispatch(
+    listener: &Listener,
+    counts: &Arc<crate::proxy::hyper::body::Counters>,
+    route: &Arc<crate::model::Route>,
+    settings: &crate::model::Settings,
+    selected: &PreparedTarget,
+    backend_name: &str,
+    experiment_id: &str,
+) -> Option<ExperimentDispatch> {
+    let be = &selected.backend.backend;
+    let variant = be.tags.variant.as_deref().unwrap_or(&be.hostname);
+    let traffic = if route.is_canary_backend(backend_name) {
+        "canary"
     } else {
-        match cache::begin(
-            prepared.cache.as_ref(),
-            &hyper_prepared.all_zones,
-            &settings.proxy,
-            ctx,
-            &cache_target,
-            request.headers(),
-            &vary_headers,
-            empty_for_cache,
-            websocket || raw_connect,
-            host_mtls,
+        "primary"
+    };
+    listener
+        .shared
+        .telemetry
+        .experiments
+        .start(
+            &route.id,
+            variant,
+            traffic,
+            Some(experiment_id),
+            settings.experiment.is_warming_up_now(),
         )
-        .await
-        {
-            cache::Decision::Hit(hit) => {
-                return Ok(cache::response(hit, ctx, cache_sendfile).await);
-            }
-            cache::Decision::MemoryHit(hit) => {
-                return Ok(cache::memory_response(hit, &ctx.request.method));
-            }
-            cache::Decision::Forward(session) => session,
+        .map(|obs| ExperimentDispatch {
+            observation: Some(obs),
+            counts: counts.clone(),
+            // Selection and preparation errors return before retry::send.
+            outcome: Outcome::Error,
+        })
+}
+
+pub(super) async fn dispatch_request(
+    listener: &Listener,
+    mut request: Request<RequestBody>,
+    guard: &mut RequestGuard,
+    connection: &Connection,
+) -> crate::error::Result<Response<Payload>> {
+    let ctx = &mut guard.ctx;
+    let snapshot = ctx.snapshot.as_ref().unwrap().clone();
+    let route = ctx.route.as_ref().unwrap().clone();
+    let settings = &route.settings;
+    let hyper_prepared = snapshot.hyper.as_ref().unwrap();
+    let prepared = hyper_prepared.route(listener.address, &route);
+    let UpgradeState {
+        extended,
+        raw_connect,
+        websocket,
+        downstream_upgrade,
+    } = if request.method() == http::Method::CONNECT
+        || request.headers().contains_key(header::UPGRADE)
+        || request.extensions().get::<hyper::ext::Protocol>().is_some()
+    {
+        Box::pin(validate_connect_or_upgrade(&mut request, settings)).await?
+    } else {
+        UpgradeState {
+            extended: None,
+            raw_connect: false,
+            websocket: false,
+            downstream_upgrade: None,
         }
     };
-    let metrics = &listener.shared.telemetry.experiments;
-    let mut experiment = if metrics.enabled()
+    let te_trailers = request
+        .headers()
+        .get(header::TE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+    let (rollout_stage, rollout_epoch) = route
+        .rollout
+        .as_ref()
+        .map_or((0, 0), |r| r.observation_window());
+    ctx.rollout_stage = rollout_stage;
+    ctx.rollout_epoch = rollout_epoch;
+    // Detect genuine mirror loops BEFORE stripping client-spoofed `x-rgnix-*` headers:
+    // accept either our process-unique loop token or `x-rgnix-mirror` from a trusted direct proxy.
+    let direct_peer_trusted = ctx
+        .original_peer
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .is_some_and(|ip| settings.identity.trusts(ip))
+        && connection
+            .proxy_address
+            .is_none_or(|a| settings.identity.trusts(a.ip()));
+    ctx.mirror_loop_detected = crate::proxy::mirror::is_process_mirror_loop(request.headers())
+        || (direct_peer_trusted && request.headers().contains_key("x-rgnix-mirror"));
+    // Strip client-spoofed rgnix staining, mirror, and defense headers unconditionally before L1/L2.
+    strip_spoofed_internal_headers(request.headers_mut(), &mut ctx.request);
+
+    // Shared single-pass request body inspection when L1 defense and/or L2 scripts need body access.
+    let active_defense = settings.defense.as_ref().filter(|d| d.is_active()).cloned();
+    let mut shared_inspected_body: Option<Option<crate::body::BodyView>> = None;
+    let mut defense_diverted_to_honeypot = false;
+
+    if let Some(defense) = active_defense {
+        match Box::pin(run_defense(
+            listener,
+            &mut request,
+            guard,
+            &snapshot,
+            &route,
+            &defense,
+            !raw_connect && !websocket,
+            &mut shared_inspected_body,
+        ))
+        .await?
+        {
+            DefenseStep::Respond(resp) => return Ok(*resp),
+            DefenseStep::DivertHoneypot => defense_diverted_to_honeypot = true,
+            DefenseStep::Continue => {}
+        }
+    }
+
+    if !defense_diverted_to_honeypot
+        && (route.settings.experiment.declarative.is_some() || route.script.is_some())
+        && let Some(resp) = Box::pin(run_experiment_or_plugin(
+            listener,
+            &mut request,
+            guard,
+            &route,
+            settings,
+            &mut shared_inspected_body,
+        ))
+        .await?
+    {
+        return Ok(resp);
+    }
+    let ctx = &mut guard.ctx;
+    let sendfile = cfg!(target_os = "linux")
+        && guard.version == http::Version::HTTP_11
+        && !connection.tls
+        && settings.compression.gzip == 0
+        && settings.compression.brotli == 0;
+    match guard.proxy.dispatch(ctx)? {
+        Dispatch::Reply(status, body, location) => return Ok(reply(status, body, location)),
+        Dispatch::Static(route) => {
+            request.body_mut().finish_upload_time();
+            return Box::pin(responses::file(ctx, route, sendfile)).await;
+        }
+        Dispatch::Proxy => {}
+    }
+    let name = ctx.backend.as_ref().unwrap().clone();
+    let selected = prepared
+        .targets
+        .get(&name)
+        .ok_or_else(|| error(503, "backend unavailable"))?;
+    request.headers_mut().remove(header::EXPECT);
+    let has_trailer_header = request.headers().contains_key(header::TRAILER);
+    let body_has_stream = !request.body().is_end_stream();
+    let (blocked_trailers, mut trailer) = if has_trailer_header || body_has_stream {
+        resolve_request_trailers(&mut request, ctx, prepared, has_trailer_header)
+    } else {
+        (None, None)
+    };
+    let buffered = settings.proxy_request.buffering
+        && !websocket
+        && !raw_connect
+        && !request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| crate::headers::has_grpc_prefix(v.as_bytes()));
+    let body = std::mem::replace(request.body_mut(), RequestBody::empty());
+    let upload = upload::Replay::prepare(
+        body,
+        buffered,
+        &settings.proxy_request,
+        guard.counts.clone(),
+        listener.shared.upload_temp_remaining.as_ref(),
+    )
+    .await
+    .inspect_err(|failure| {
+        if failure.etype() == &crate::error::ErrorType::HTTPStatus(503) {
+            // Spool admission failed before any backend attempt. Do not charge the rollout.
+            ctx.backend = None;
+            listener
+                .shared
+                .telemetry
+                .rejected
+                .with_label_values(&["upload_temp_bytes"])
+                .inc();
+        }
+    })?;
+    if let upload::Replay::Buffered(stored) = &upload {
+        apply_buffered_upload_headers(
+            &mut request,
+            stored,
+            blocked_trailers.as_deref(),
+            &mut trailer,
+        )?;
+    }
+    *request.body_mut() = upload.body();
+    let cache_sendfile = sendfile;
+    let (gateway_rewrite_path, gateway_rewrite_encoded) = if ctx.edits.path.is_none()
+        && let Some(path) = settings
+            .gateway
+            .as_ref()
+            .and_then(|policy| policy.rewrite.as_ref())
+            .and_then(|rewrite| rewrite.path.as_ref())
+    {
+        (
+            Some(path.apply(&ctx.request.path, &route.matcher)),
+            Some(path.apply_encoded_uri(&ctx.original_uri, &ctx.request.path, &route.matcher)),
+        )
+    } else {
+        (None, None)
+    };
+    let rewritten_uri = if gateway_rewrite_encoded.is_some()
+        || ctx.edits.path.is_some()
+        || ctx.edits.query.is_some()
+        || ctx.uri.is_some()
+        || crate::proxy::path_needs_canonicalization(request.uri().path())
+    {
+        Some(planning::outbound_uri_with_encoded(
+            &ctx.original_uri,
+            &ctx.request,
+            &ctx.edits,
+            gateway_rewrite_encoded.as_deref(),
+            &route.matcher,
+            ctx.uri.as_deref(),
+        ))
+    } else {
+        None
+    };
+    // Honeypot-diverted requests must NEVER read, populate, or invalidate the shared production HTTP cache (R2-CRIT-1).
+    let mut cache_session = if !defense_diverted_to_honeypot
+        && (prepared.cache.is_some() || !hyper_prepared.all_zones.is_empty())
+    {
+        match Box::pin(run_cache_lookup(
+            listener,
+            &mut request,
+            ctx,
+            connection,
+            &snapshot,
+            settings,
+            hyper_prepared,
+            prepared,
+            selected,
+            rewritten_uri.as_deref(),
+            gateway_rewrite_path.as_deref(),
+            websocket,
+            raw_connect,
+            cache_sendfile,
+        ))
+        .await?
+        {
+            CacheStep::Respond(resp) => return Ok(resp),
+            CacheStep::Continue(session) => session,
+        }
+    } else {
+        None
+    };
+    let mut experiment = if listener.shared.telemetry.experiments.enabled()
         && !raw_connect
         && !ctx.defense_exempt
         && settings.gateway.is_some()
         && let Some(id) = route.experiment_id()
         && !route.experiment_bypassed()
     {
-        let be = &selected.backend.backend;
-        let variant = be.tags.variant.as_deref().unwrap_or(&be.hostname);
-        let traffic = if route.is_canary_backend(&name) {
-            "canary"
-        } else {
-            "primary"
-        };
-        metrics
-            .start(
-                &route.id,
-                variant,
-                traffic,
-                Some(id),
-                settings.experiment.is_warming_up_now(),
-            )
-            .map(|obs| ExperimentDispatch {
-                observation: Some(obs),
-                counts: guard.counts.clone(),
-                // Selection and preparation errors return before retry::send.
-                outcome: Outcome::Error,
-            })
+        start_experiment_dispatch(
+            listener,
+            &guard.counts,
+            &route,
+            settings,
+            selected,
+            &name,
+            id,
+        )
     } else {
         None
     };
@@ -1055,7 +1228,7 @@ pub(super) async fn dispatch_request(
     };
     let address = ctx.upstream_address.unwrap();
     if raw_connect {
-        return handle_raw_connect(
+        return Box::pin(handle_raw_connect(
             listener,
             request.uri(),
             guard,
@@ -1063,7 +1236,7 @@ pub(super) async fn dispatch_request(
             address,
             settings,
             downstream_upgrade.unwrap(),
-        )
+        ))
         .await;
     }
     let PreparedUpstream {

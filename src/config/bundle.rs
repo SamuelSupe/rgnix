@@ -519,7 +519,7 @@ mod assets {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(value.len()))?;
         for (name, bytes) in value {
-            map.serialize_entry(name, &openssl::base64::encode_block(bytes))?;
+            map.serialize_entry(name, &crate::crypto::base64_encode(bytes))?;
         }
         map.end()
     }
@@ -529,7 +529,7 @@ mod assets {
         let map = BTreeMap::<String, String>::deserialize(deserializer)?;
         map.into_iter()
             .map(|(name, value)| {
-                openssl::base64::decode_block(&value)
+                crate::crypto::base64_decode(&value)
                     .map(|bytes| (name, bytes))
                     .map_err(serde::de::Error::custom)
             })

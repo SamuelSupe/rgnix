@@ -6,6 +6,19 @@ Available on Linux amd64/arm64. **v2.4.0 uses XDP ABI 3.** Recompile older objec
 
 ## Start in observation mode
 
+### Zero-`clang` built-in CO-RE declarative mode (recommended for distroless / slim nodes)
+
+Official Linux release builds precompile and embed an 8-variant CO-RE eBPF object matrix (`KEYED_RATES × PER_CPU_RATES × SYNCOOKIE_ENABLED`) at build time. Define declarative packet rules in JSON (`rules`, `default_action`, optional `map_capacities`) and run without `clang` or `iproute2` installed on the node:
+
+```sh
+sudo rgnix xdp doctor --interface eth0   # uses native Linux RTNETLINK + sysfs (no `ip` binary needed)
+sudo rgnix xdp check --builtin --config examples/xdp-policy.json --kernel
+sudo rgnix xdp run --builtin --interface eth0 --mode native \
+  --config examples/xdp-policy.json --history-dir /var/lib/rgnix-xdp
+```
+
+### Custom RGL script mode
+
 ```sh
 cargo build --release --locked
 rgnix xdp compile examples/edge-managed.rgl -o edge.o
@@ -19,7 +32,7 @@ rgnix xdp status --ready
 
 The example starts with `observe: true`, TCP ports 80/443, and an empty dynamic blocklist. Inspect `would_drop` counters and events before changing observation to false. Use the actual **pre-NAT wire ports and destination addresses**: these may be NodePorts or a load balancer address. Changes to a projected ConfigMap, JSON configuration, source or object are watched by content every second. `--watch-interval 0` disables polling; SIGHUP always retries a load.
 
-Use little-endian Linux 6.1 or newer with BPF links, atomics and XDP SYN-cookie helpers, writable **bpffs** for shared state, and `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`. The managed ABI 3 object references the SYN-cookie helpers even when the feature is disabled in policy; when enabling SYN-cookie offload, set `sysctl net.ipv4.tcp_syncookies=2` on the host. Run `doctor` for interface and capability diagnostics and `check --kernel` to verify the object without attaching. Validate native-driver support on each target NIC. Select `native` or `generic` explicitly. Clang is required to compile `.rgl`; the runtime image accepts precompiled `.o` files.
+Use little-endian Linux 6.1 or newer with BPF links, atomics and XDP SYN-cookie helpers, writable **bpffs** for shared state, and `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`. Run `doctor` (implemented natively over Linux `NETLINK_ROUTE` + `/sys/class/net` with zero `iproute2` subprocess dependency) for interface and capability diagnostics and `check --kernel` to verify the object without attaching. Validate native-driver support on each target NIC. Select `native` or `generic` explicitly. Built-in `--builtin` mode runs with **zero runtime `clang`** using embedded CO-RE `.o` artifacts and `.rodata` rule overrides; `clang` is only required when compiling custom `.rgl` sources directly on the host (or build `.o` offline and load it on the node).
 
 An administrator must mount bpffs if the node does not already provide it. The agent does not mount filesystems or need `SYS_ADMIN`. A shared `/run/rgnix-xdp` holds exclusive interface locks. In containers, both bpffs and that lock directory must refer to the host; see the Helm template. This prevents another pod from taking over an actively managed persistent link.
 
@@ -80,6 +93,8 @@ JSON version 1 rejects unknown fields. [Example](../examples/xdp-policy.json):
 | `ceiling_pps`, `ceiling_burst` | Mandatory positive global ceiling for policies using keyed buckets. |
 | `event_sample_every`, `event_max_per_second` | Sample 1/N drop decisions, then cap all samples at a global token budget. N=0 disables; cap defaults to 100/s, maximum 1,000/s. |
 | `sets` | Map of set names to `{ "cidr": "...", "expires_at": UNIX_SECONDS }` entries. Expiry 0/omitted means permanent. |
+| `rules`, `default_action` | Declarative built-in CO-RE rule list (up to 32 rules matching address sets, IP version, protocol, ports/ranges, TCP flags, fragmentation, packet length, and token/byte rate buckets) plus fallback `pass`/`drop` action used by `--builtin` (`policy: "builtin"`). |
+| `map_capacities` | Optional load-time overrides (`rate_entries`, `ban_v4_entries`, `ban_v6_entries`, `set_entries`) applied via `EbpfLoader::map_max_entries` for non-pinned maps. |
 
 Scope is evaluated **before malformed/unsupported/fragment actions and RGL**. Out-of-scope frames always pass. If a truncated header or fragment cannot provide a requested scope field (for example a TCP port), it cannot match and passes. Use an IP/protocol scope without a port restriction when explicitly filtering fragments. Parsing does not infer missing bytes. ARP/non-IP traffic can reach an unrestricted policy with IP version zero.
 

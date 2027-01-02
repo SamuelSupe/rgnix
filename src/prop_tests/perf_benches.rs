@@ -818,33 +818,11 @@ fn bench_p15_limiter_concurrent_sharded() {
 #[ignore]
 #[test]
 fn bench_p16_jwt_verify_concurrent() {
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::nid::Nid;
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let ec = EcKey::generate(&group).unwrap();
-    let pem = openssl::pkey::PKey::from_ec_key(ec.clone())
-        .unwrap()
-        .private_key_to_pem_pkcs8()
-        .unwrap();
-    let mut ctx = openssl::bn::BigNumContext::new().unwrap();
-    let mut x = openssl::bn::BigNum::new().unwrap();
-    let mut y = openssl::bn::BigNum::new().unwrap();
-    ec.public_key()
-        .affine_coordinates_gfp(&group, &mut x, &mut y, &mut ctx)
-        .unwrap();
-    let b64u = |bn: &openssl::bn::BigNum| {
-        let mut raw = bn.to_vec();
-        while raw.len() < 32 {
-            raw.insert(0, 0);
-        }
-        openssl::base64::encode_block(&raw)
-            .replace('+', "-")
-            .replace('/', "_")
-            .trim_end_matches('=')
-            .to_owned()
-    };
+    let key = crate::crypto::SigningKey::generate_p256().unwrap();
+    let pem = key.to_pkcs8_pem();
+    let (x, y) = key.p256_jwk_xy().unwrap();
     let jwks = serde_json::json!({
-        "keys": [{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": b64u(&x), "y": b64u(&y)}]
+        "keys": [{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": crate::crypto::base64url_encode(&x), "y": crate::crypto::base64url_encode(&y)}]
     })
     .to_string();
     let jwt = crate::security::jwt::Jwt::from_bytes(
@@ -1203,10 +1181,9 @@ fn bench_p20_artifact_memory_first_and_sig_memo() {
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     std::fs::write(plugins_dir.join(format!("{hex}.wasm")), &wasm).unwrap();
 
-    let key = openssl::pkey::PKey::generate_ed25519().unwrap();
-    let pub_pem = String::from_utf8(key.public_key_to_pem().unwrap()).unwrap();
-    let mut signer = openssl::sign::Signer::new_without_digest(&key).unwrap();
-    let sig = signer.sign_oneshot_to_vec(&wasm).unwrap();
+    let key = crate::crypto::SigningKey::generate_ed25519().unwrap();
+    let pub_pem = String::from_utf8(key.to_public_key_pem()).unwrap();
+    let sig = key.sign_artifact(&wasm).unwrap();
     std::fs::write(plugins_dir.join(format!("{hex}.wasm.sig")), &sig).unwrap();
 
     let policy = ArtifactPolicy {
@@ -1468,71 +1445,65 @@ fn bench_p24_backend_equal_rr_lockfree_500_endpoints() {
     );
 }
 
-/// P25: mTLS keep-alive `Policy::authorize` cached vs uncached OpenSSL X.509 verify.
+/// P25: mTLS keep-alive `Policy::authorize` cached vs uncached WebPKI X.509 verify.
 #[ignore]
 #[test]
 fn bench_p25_mtls_keepalive_verify_cached_vs_x509() {
-    use openssl::{
-        asn1::Asn1Time,
-        hash::MessageDigest,
-        pkey::PKey,
-        rsa::Rsa,
-        stack::Stack,
-        x509::{X509Builder, X509NameBuilder, X509StoreContext, extension::BasicConstraints},
-    };
-    let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-    let mut ca_name = X509NameBuilder::new().unwrap();
-    ca_name.append_entry_by_text("CN", "Bench CA").unwrap();
-    let ca_name = ca_name.build();
-    let mut ca_b = X509Builder::new().unwrap();
-    ca_b.set_version(2).unwrap();
-    ca_b.set_subject_name(&ca_name).unwrap();
-    ca_b.set_issuer_name(&ca_name).unwrap();
-    ca_b.set_pubkey(&ca_key).unwrap();
-    ca_b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    ca_b.set_not_after(&Asn1Time::days_from_now(30).unwrap())
-        .unwrap();
-    ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-        .unwrap();
-    ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-    let ca = ca_b.build();
-
-    let leaf_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-    let mut leaf_name = X509NameBuilder::new().unwrap();
-    leaf_name.append_entry_by_text("CN", "client").unwrap();
-    let leaf_name = leaf_name.build();
-    let mut leaf_b = X509Builder::new().unwrap();
-    leaf_b.set_version(2).unwrap();
-    leaf_b.set_subject_name(&leaf_name).unwrap();
-    leaf_b.set_issuer_name(&ca_name).unwrap();
-    leaf_b.set_pubkey(&leaf_key).unwrap();
-    leaf_b
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    leaf_b
-        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
-        .unwrap();
-    leaf_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-    let leaf = leaf_b.build();
+    let now = crate::controls::now_unix_secs();
+    let ca_key = crate::crypto::SigningKey::generate_p256().unwrap();
+    let ca_der = crate::crypto::build_self_signed_cert_der(
+        &crate::crypto::CertBuildParams {
+            common_name: Some("Bench CA"),
+            dns_sans: &[],
+            ip_sans: &[],
+            uri_sans: &[],
+            not_before_unix: now - 60,
+            not_after_unix: now + 30 * 86_400,
+            is_ca: true,
+            server_auth: false,
+            client_auth: false,
+            acme_identifier_sha256: None,
+            serial: Some(vec![1]),
+        },
+        &ca_key,
+    )
+    .unwrap();
+    let ca_parsed = crate::crypto::parse_x509_der(&ca_der).unwrap();
+    let leaf_key = crate::crypto::SigningKey::generate_p256().unwrap();
+    let leaf_der = crate::crypto::build_signed_cert_der(
+        &crate::crypto::CertBuildParams {
+            common_name: Some("client"),
+            dns_sans: &[],
+            ip_sans: &[],
+            uri_sans: &[],
+            not_before_unix: now - 60,
+            not_after_unix: now + 30 * 86_400,
+            is_ca: false,
+            server_auth: false,
+            client_auth: true,
+            acme_identifier_sha256: None,
+            serial: Some(vec![2]),
+        },
+        &leaf_key,
+        Some(&ca_parsed.subject_der),
+        &ca_key,
+    )
+    .unwrap();
 
     let mut policy = crate::security::mtls::Policy {
         mode: crate::security::mtls::Mode::Required,
         ..Default::default()
     };
     policy
-        .set_ca(String::from_utf8(ca.to_pem().unwrap()).unwrap())
+        .set_ca(String::from_utf8(crate::crypto::encode_cert_pem(&ca_der)).unwrap())
         .unwrap();
-    let peer = crate::security::mtls::Peer::new(leaf, Stack::new().unwrap());
-    let store = policy.store.as_ref().unwrap();
+    let peer = crate::security::mtls::Peer::from_ders(leaf_der.clone(), Vec::new()).unwrap();
     let n = 5_000usize;
 
     let t0 = Instant::now();
     for _ in 0..n {
-        let mut ctx = X509StoreContext::new().unwrap();
-        let ok = ctx
-            .init(store, &peer.leaf, &peer.chain, |c| c.verify_cert())
-            .unwrap();
+        let fresh = crate::security::mtls::Peer::from_ders(leaf_der.clone(), Vec::new()).unwrap();
+        let ok = policy.authorize(Some(&fresh));
         assert!(ok);
         black_box(ok);
     }
@@ -1640,18 +1611,11 @@ fn bench_p28_gateway_regex_set_vs_linear() {
 #[test]
 fn bench_p30_jwt_verify_cached_vs_rs256() {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-    let pem = rsa.private_key_to_pem().unwrap();
-    let n_b64 = openssl::base64::encode_block(&rsa.n().to_vec())
-        .replace('+', "-")
-        .replace('/', "_")
-        .trim_end_matches('=')
-        .to_owned();
-    let e_b64 = openssl::base64::encode_block(&rsa.e().to_vec())
-        .replace('+', "-")
-        .replace('/', "_")
-        .trim_end_matches('=')
-        .to_owned();
+    let key = crate::crypto::SigningKey::generate_rsa(2048).unwrap();
+    let pem = key.to_pkcs8_pem();
+    let (n, e) = key.rsa_modulus_exponent().unwrap();
+    let n_b64 = crate::crypto::base64url_encode(&n);
+    let e_b64 = crate::crypto::base64url_encode(&e);
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "RSA",

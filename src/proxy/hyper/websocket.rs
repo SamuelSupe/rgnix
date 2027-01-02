@@ -29,7 +29,7 @@ impl Handshake {
                 .to_str()
                 .map_err(|_| error(400, "invalid WebSocket key"))?
                 .trim();
-            let decoded = openssl::base64::decode_block(key_str)
+            let decoded = crate::crypto::base64_decode(key_str)
                 .map_err(|_| error(400, "invalid WebSocket key"))?;
             if decoded.len() != 16 {
                 return Err(error(400, "invalid WebSocket key length"));
@@ -50,8 +50,8 @@ impl Handshake {
             if extended {
                 *request.method_mut() = http::Method::GET;
                 let mut key = [0; 16];
-                openssl::rand::rand_bytes(&mut key).map_err(|e| error(500, e.to_string()))?;
-                let key = http::HeaderValue::from_str(&openssl::base64::encode_block(&key))
+                crate::crypto::random_bytes(&mut key).map_err(|e| error(500, e.to_string()))?;
+                let key = http::HeaderValue::from_str(&crate::crypto::base64_encode(&key))
                     .map_err(|e| error(500, e.to_string()))?;
                 request
                     .headers_mut()
@@ -144,6 +144,6 @@ impl Handshake {
 fn websocket_accept(key: &http::HeaderValue) -> crate::error::Result<http::HeaderValue> {
     let mut value = key.as_bytes().to_vec();
     value.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    http::HeaderValue::from_str(&openssl::base64::encode_block(&openssl::sha::sha1(&value)))
+    http::HeaderValue::from_str(&crate::crypto::base64_encode(&crate::crypto::sha1(&value)))
         .map_err(|e| error(502, e.to_string()))
 }

@@ -6,8 +6,6 @@ use super::{
 };
 use crate::defense::{gossip::hmac_sha256_any_key, waf::truncate_utf8};
 use anyhow::{Context, Result, ensure};
-#[cfg(test)]
-use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -948,7 +946,7 @@ pub fn make_linker(engine: &Engine) -> Result<Linker<Host>> {
             let eq = {
                 let a = guest_slice(mem, &caller, a_ptr, a_len, 8192)?;
                 let b = guest_slice(mem, &caller, b_ptr, b_len, 8192)?;
-                a.len() == b.len() && openssl::memcmp::eq(a, b)
+                crate::crypto::constant_time_eq(a, b)
             };
             Ok(i32::from(eq))
         },
@@ -1619,10 +1617,7 @@ mod tests {
         let wasm_ok = build_v2_module(&imports_ok, &mem, &[], ops_ok, None);
         let script_ok = compiler.from_bytes(&wasm_ok, true)?;
         let (_, out) = script_ok.request(RequestData::default())?;
-        let pkey = PKey::hmac(b"secret")?;
-        let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
-        signer.update(b"payload")?;
-        let expected_hmac = signer.sign_to_vec()?;
+        let expected_hmac = crate::crypto::hmac_sha256(b"secret", b"payload").to_vec();
         assert!(matches!(
             out.decision,
             Decision::Reply { status: 401, ref headers, ref body, .. }
@@ -1778,10 +1773,7 @@ mod tests {
                 .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
                 .collect();
             let got = hmac_sha256_any_key(&key, msg);
-            let pkey = PKey::hmac(&key)?;
-            let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
-            signer.update(msg)?;
-            let expected = signer.sign_to_vec()?;
+            let expected = crate::crypto::hmac_sha256(&key, msg);
             assert_eq!(
                 got.as_slice(),
                 expected.as_slice(),

@@ -466,45 +466,53 @@ impl Admin {
             return self.validate(session, principal).await;
         }
         if session.req_header().uri.path() == "/v1/rollouts" {
-            if !principal.writer() {
-                return (403, json!({"error":"rollout operations require a writer"}));
-            }
-            let command: crate::ingress::release::Command = match read_json(session).await {
-                Ok(value) => value,
-                Err(result) => return result,
-            };
-            let Some((namespace, _)) = command.owner.split_once('/') else {
-                return (400, json!({"error":"owner requires namespace/name"}));
-            };
-            if !principal.allows(namespace) {
-                return (403, json!({"error":"rollout outside identity scope"}));
-            }
-            let operation = format!(
-                "rollout/{}/{}/{:?}",
-                command.owner, command.revision, command.operation
+            #[cfg(not(feature = "kubernetes"))]
+            return (
+                501,
+                json!({"error":"Kubernetes rollouts require building with --features kubernetes"}),
             );
-            if self
-                .record_audit_event(
-                    &principal.name,
-                    &operation,
-                    self.shared.snapshot.load().version,
-                    "attempt",
-                    true,
-                    Some(identity.clone()),
-                    None,
-                )
-                .await
-                .is_err()
+            #[cfg(feature = "kubernetes")]
             {
-                return (503, json!({"error":"audit output unavailable"}));
+                if !principal.writer() {
+                    return (403, json!({"error":"rollout operations require a writer"}));
+                }
+                let command: crate::ingress::release::Command = match read_json(session).await {
+                    Ok(value) => value,
+                    Err(result) => return result,
+                };
+                let Some((namespace, _)) = command.owner.split_once('/') else {
+                    return (400, json!({"error":"owner requires namespace/name"}));
+                };
+                if !principal.allows(namespace) {
+                    return (403, json!({"error":"rollout outside identity scope"}));
+                }
+                let operation = format!(
+                    "rollout/{}/{}/{:?}",
+                    command.owner, command.revision, command.operation
+                );
+                if self
+                    .record_audit_event(
+                        &principal.name,
+                        &operation,
+                        self.shared.snapshot.load().version,
+                        "attempt",
+                        true,
+                        Some(identity.clone()),
+                        None,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return (503, json!({"error":"audit output unavailable"}));
+                }
+                return match crate::ingress::release::command(&self.shared, command).await {
+                    Ok(()) => (
+                        200,
+                        json!({"accepted":true,"publication":"Kubernetes watch"}),
+                    ),
+                    Err(e) => (409, json!({"error":e.to_string()})),
+                };
             }
-            return match crate::ingress::release::command(&self.shared, command).await {
-                Ok(()) => (
-                    200,
-                    json!({"accepted":true,"publication":"Kubernetes watch"}),
-                ),
-                Err(e) => (409, json!({"error":e.to_string()})),
-            };
         }
         if session.req_header().uri.path() == "/v1/simulate" {
             let Ok(_permit) = self.shared.simulations.try_acquire() else {
@@ -685,12 +693,21 @@ impl Admin {
         };
         let data = match path {
             "/v1/fleet" if principal.global() => {
-                let summary = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-                    .any(|(k, v)| k == "summary" && (v == "1" || v.eq_ignore_ascii_case("true")));
-                if summary {
-                    self.shared.fleet.summary()
-                } else {
-                    self.shared.fleet.diagnostic()
+                #[cfg(feature = "kubernetes")]
+                {
+                    let summary = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                        .any(|(k, v)| {
+                            k == "summary" && (v == "1" || v.eq_ignore_ascii_case("true"))
+                        });
+                    if summary {
+                        self.shared.fleet.summary()
+                    } else {
+                        self.shared.fleet.diagnostic()
+                    }
+                }
+                #[cfg(not(feature = "kubernetes"))]
+                {
+                    json!({"enabled": false, "mode": "standalone"})
                 }
             }
             "/v1/fleet" => return (403, json!({"error":"replica status requires global scope"})),
@@ -739,7 +756,7 @@ pub fn tls_summary(snapshot: &RuntimeSnapshot) -> Value {
         .iter()
         .map(|(n, b)| (n.as_str(), &b.profile.tls_policy))
         .collect();
-    json!({"openssl_version": caps.openssl_version, "openssl_pqc_capable": caps.openssl_pqc_ready(), "rustls_provider": caps.rustls_provider, "rustls_pqc_capable": caps.rustls_pqc_ready(), "pqc_groups": caps.pqc_groups(), "listeners": listeners, "backends": backends})
+    json!({"tls_engine": caps.tls_engine, "rustls_provider": caps.rustls_provider, "rustls_pqc_capable": caps.rustls_pqc_ready(), "pqc_groups": caps.pqc_groups(), "listeners": listeners, "backends": backends})
 }
 
 pub fn describe(snapshot: &RuntimeSnapshot) -> Value {

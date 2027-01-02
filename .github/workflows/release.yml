@@ -52,22 +52,29 @@ jobs:
           cache-on-failure: true
       - name: Native dependencies
         run: |
-          apt-get update && apt-get install -y cmake pkg-config libssl-dev openssl python3-grpcio python3-brotli python3-h2 python3-venv curl logrotate clang
+          apt-get update && apt-get install -y cmake pkg-config openssl python3-grpcio python3-brotli python3-h2 python3-venv curl logrotate clang
           useradd --create-home --uid 10001 rgnix-ci
           chown -R rgnix-ci:rgnix-ci "$GITHUB_WORKSPACE" "$CARGO_HOME"
       - name: Validate version and complete behavioral gates
         env:
+          ARCH: ${{ matrix.arch }}
           RELEASE_REF: ${{ github.ref_name }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
         run: |
-          runuser -u rgnix-ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" CARGO_PROFILE_DEV_OPT_LEVEL="$CARGO_PROFILE_DEV_OPT_LEVEL" bash -euo pipefail <<'CHECKS'
+          runuser -u rgnix-ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" CARGO_PROFILE_DEV_OPT_LEVEL="$CARGO_PROFILE_DEV_OPT_LEVEL" ARCH="$ARCH" bash -euo pipefail <<'CHECKS'
           python3 scripts/release_version.py
           python3 scripts/release_version.py --notes > /dev/null
           RGNIX_ENGINE=hyper bash scripts/check.sh
           cargo clippy --locked --features http3,jemalloc,io-uring --all-targets -j 2 -- -D warnings
           cargo test --manifest-path vendor/hyper/Cargo.toml --lib --features client,server,http1,http2,rgnix-full-body,rgnix-reuse-buffer,rgnix-extensions -j 2
           cargo test --manifest-path vendor/hyper-util/Cargo.toml --lib --features client-legacy,server-auto,http1,http2,tokio,rgnix-sendfile -j 2 client::legacy
-          cargo build --release --locked --features http3,jemalloc,io-uring -j 2
+          CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RGNIX_XDP_REQUIRE_BUILTIN=1 cargo build --release --locked --features http3,jemalloc,io-uring --bin rgnix -j 2
+          version=$(python3 scripts/release_version.py)
+          mkdir -p packages
+          objcopy --only-keep-debug target/release/rgnix "packages/rgnix-$version-linux-$ARCH.debug"
+          strip --strip-all target/release/rgnix
+          tar -C packages -czf "packages/rgnix-$version-linux-$ARCH.debug.tar.gz" "rgnix-$version-linux-$ARCH.debug"
+          rm -f "packages/rgnix-$version-linux-$ARCH.debug"
           python3 -m venv --system-site-packages .local/protocol-venv
           .local/protocol-venv/bin/pip install -r scripts/requirements-protocols.txt
           RGNIX_PROTOCOL_PYTHON=.local/protocol-venv/bin/python bash scripts/validate_artifact.sh target/release/rgnix
@@ -142,7 +149,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl clang
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config clang
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1

@@ -6,7 +6,8 @@ rgnix v2.4.0 provides separate Linux packages for amd64 and arm64. Each package 
 
 - Choose `amd64` (x86-64) or `arm64` (AArch64) to match your machine. The packages target glibc Linux with Debian 13's glibc 2.41 baseline. macOS and Alpine/musl need separate builds.
 - Install a package that provides `libgcc_s.so.1`, such as `libgcc-s1` on Debian. Keep `ca-certificates` up to date if you use the system trust store to verify HTTPS upstreams.
-- Install OpenSSL 3.5 LTS or a compatible newer version that provides `libssl.so.3` and `libcrypto.so.3` (`libssl3t64` on Debian 13). Check the dynamic libraries and symbol versions in the archive's `ELF-INFO.txt` when upgrading or installing on a different distribution.
+- **No OpenSSL runtime dependency:** rgnix uses a single pure `rustls + aws-lc-rs` TLS and cryptography stack statically linked into the binary, with zero `libssl.so` or `libcrypto.so` dynamic linkage. Check the archive's `ELF-INFO.txt` for the exact dynamic library list and glibc symbol versions.
+- Release binaries strip `.symtab`/`.strtab` symbols (`strip = "symbols"`). Download the companion `rgnix-<version>-linux-<arch>.debug.tar.gz` archive (or build locally with `cargo build --profile profiling`) when symbolizing `perf` / `bpftrace` / crash stacks.
 
 ## Verify and run { #verify-and-run }
 

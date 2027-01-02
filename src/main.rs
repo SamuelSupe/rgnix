@@ -26,8 +26,6 @@ pub static MALLOC_CONF: MallocConf = MallocConf(
 );
 
 fn main() -> Result<()> {
-    rgnix::tls_policy::init_crypto_provider();
-    rgnix::logging::init()?;
     let cli = rgnix::cli::Cli::parse();
     rgnix::cli::run(cli)
 }

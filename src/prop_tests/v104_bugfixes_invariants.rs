@@ -381,7 +381,7 @@ fn prop_a03_pqc_tls_policy_hot_reload_publishes_without_restart() {
             && policy
                 .effective_groups()
                 .iter()
-                .any(|&g| !caps.supports_openssl_group(g))
+                .any(|&g| !caps.supports_group(g))
         {
             assert!(result.is_err());
             assert!(Arc::ptr_eq(&before, &shared.snapshot.load_full()));
@@ -1220,21 +1220,10 @@ fn prop_a14_backend_tls_policy_cross_ns_isolation_and_non_utf8_ca_status() {
             "spec": {"ports": [{"name": "https", "port": 443}]}
         }))],
     );
-    let mut builder = openssl::x509::X509Builder::new().unwrap();
-    let key = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-    builder.set_pubkey(&key).unwrap();
-    builder
-        .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&openssl::asn1::Asn1Time::days_from_now(30).unwrap())
-        .unwrap();
-    builder
-        .sign(&key, openssl::hash::MessageDigest::sha256())
-        .unwrap();
-    let pem = builder.build().to_pem().unwrap();
-    let good_b64 = openssl::base64::encode_block(&pem);
-    let bad_b64 = openssl::base64::encode_block(&[0x30u8, 0x82, 0xff, 0xfe]);
+    let (ca_cert, _, _) = crate::certificates::test_self_signed("ca.test", &["ca.test"], &[], 30);
+    let pem = ca_cert.to_pem().unwrap();
+    let good_b64 = crate::crypto::base64_encode(&pem);
+    let bad_b64 = crate::crypto::base64_encode(&[0x30u8, 0x82, 0xff, 0xfe]);
     resources.insert(
         "Secret".into(),
         vec![

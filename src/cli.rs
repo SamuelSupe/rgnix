@@ -4,11 +4,16 @@
 //! [`crate::ext::RuntimeExtensions`] and [`crate::ext::McpGovernanceHook`] via
 //! [`run_with_extensions`] without copying `src/main.rs`.
 
+#[cfg(feature = "kubernetes")]
+use crate::ingress;
+#[cfg(feature = "kubernetes")]
+use crate::model::{Listener, RuntimeSnapshot};
+#[cfg(feature = "cli-tools")]
+use crate::script;
 use crate::{
-    config, ingress,
-    model::{Listener, RuntimeSnapshot},
+    config,
     runtime::{self, Source},
-    script::{self, Compiler},
+    script::Compiler,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -24,6 +29,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
+#[cfg(feature = "kubernetes")]
 #[derive(clap::Args)]
 pub struct ControllerArgs {
     /// Restrict application watches to these namespaces; repeat for multiple namespaces.
@@ -92,6 +98,7 @@ pub struct ControllerArgs {
     pub diagnostics: crate::diagnostics::Options,
 }
 
+#[cfg(feature = "kubernetes")]
 impl ControllerArgs {
     fn listeners(&self, http2_plaintext: bool) -> Vec<Listener> {
         [
@@ -142,15 +149,19 @@ impl ControllerArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Wait for all discovered controller replicas to accept the expected configuration digest.
+    #[cfg(feature = "kubernetes")]
     Wait(crate::fleet::WaitOptions),
     /// Compile or run an administrator-owned RGL packet filter in Linux XDP.
+    #[cfg(feature = "xdp")]
     Xdp {
         #[command(subcommand)]
         command: crate::xdp::Command,
     },
     /// Assess or convert existing configurations without changing a running deployment.
+    #[cfg(feature = "cli-tools")]
     Migrate {
         #[command(subcommand)]
         command: crate::migration::Command,
@@ -161,6 +172,7 @@ pub enum Command {
         command: HistoryCommand,
     },
     /// Run the multi-Gateway auto-provisioning Operator (provisions Deployment & Service per Gateway).
+    #[cfg(feature = "kubernetes")]
     Operator {
         /// Restrict Gateway watches to these namespaces; omit to watch all namespaces.
         #[arg(long = "watch-namespace")]
@@ -238,6 +250,7 @@ pub enum Command {
         data_plane_ebpf_ban_socket: Option<String>,
     },
     /// Run a pre-provisioned Gateway API data plane bound to namespace/name.
+    #[cfg(feature = "kubernetes")]
     Gateway {
         #[arg(long)]
         gateway: String,
@@ -307,12 +320,14 @@ pub enum Command {
         #[arg(long)]
         live_auth: bool,
     },
+    #[cfg(all(feature = "cli-tools", feature = "wasm-jit"))]
     Compile {
         source: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
     },
     /// Run offline unit tests against an RGL (.rgl) or compiled Wasm (.wasm) plugin.
+    #[cfg(all(feature = "cli-tools", feature = "wasm-jit"))]
     Test {
         plugin: PathBuf,
         #[arg(short = 's', long)]
@@ -321,12 +336,14 @@ pub enum Command {
         json: bool,
     },
     /// Inspect a compiled Wasm plugin and verify its budget, ABI, imports, and exports.
+    #[cfg(all(feature = "cli-tools", feature = "wasm-jit"))]
     CheckWasm {
         plugin: PathBuf,
         #[arg(long)]
         json: bool,
     },
     /// Format an RGL source file canonically (or verify formatting with --check).
+    #[cfg(feature = "cli-tools")]
     Fmt {
         source: PathBuf,
         #[arg(long)]
@@ -342,8 +359,10 @@ pub enum Command {
         sleep: u64,
     },
     /// Start the built-in RGL Language Server (JSON-RPC over stdio) for editors such as VS Code.
+    #[cfg(feature = "cli-tools")]
     Lsp,
     /// Agent-oriented RGL contract inspection and unified verification gate.
+    #[cfg(feature = "cli-tools")]
     Rgl {
         #[command(subcommand)]
         command: RglCommand,
@@ -354,6 +373,7 @@ pub enum Command {
         command: DefenseCommand,
     },
     /// Start the built-in MCP (Model Context Protocol) JSON-RPC server over stdio.
+    #[cfg(feature = "cli-tools")]
     Mcp {
         /// Opt-in flag enabling mutating WAF/SecurityPolicy MCP tools (disabled by default for Coding Agents).
         #[arg(long, default_value_t = false)]
@@ -392,6 +412,7 @@ pub enum Command {
         #[arg(long, env = "RGNIX_DEFENSE_FIELD_MANAGER")]
         defense_field_manager: Option<String>,
     },
+    #[cfg(feature = "kubernetes")]
     Ingress {
         #[arg(long, default_value = "rgnix")]
         ingress_class: String,
@@ -413,6 +434,7 @@ pub enum HistoryCommand {
     },
 }
 
+#[cfg(feature = "cli-tools")]
 #[derive(Subcommand)]
 pub enum RglCommand {
     /// Inspect a Kubernetes Gateway route contract (allowed backends, Service version tags, RGL API, guardrails, live status).
@@ -815,7 +837,7 @@ pub enum DefenseTaintCommand {
 
 /// Runs the standard open-source `rgnix` CLI command.
 pub fn run(cli: Cli) -> Result<()> {
-    run_with_extensions(cli, crate::ext::RuntimeExtensions::default(), None)
+    run_with_runtime_extensions(cli, crate::ext::RuntimeExtensions::default())
 }
 
 /// Runs any `rgnix` CLI command with [`crate::ext::RuntimeExtensions`] (including `mcp_hook` and
@@ -824,22 +846,74 @@ pub fn run_with_runtime_extensions(
     cli: Cli,
     extensions: crate::ext::RuntimeExtensions,
 ) -> Result<()> {
-    let mcp_hook = extensions.mcp_hook.clone();
-    run_with_extensions(cli, extensions, mcp_hook)
+    #[cfg(feature = "cli-tools")]
+    {
+        let mcp_hook = extensions.mcp_hook.clone();
+        run_with_extensions(cli, extensions, mcp_hook)
+    }
+    #[cfg(not(feature = "cli-tools"))]
+    {
+        run_core(cli, extensions)
+    }
+}
+
+impl Command {
+    /// Returns `true` for long-lived daemons and networked/kernel operational subcommands that
+    /// emit structured operational logs; short offline/stdio commands (`drain-wait`, `fmt`,
+    /// `lsp`, `compile`, `check-wasm`, `test`, `diff`, `dump`, `explain`, `migrate`, `history`,
+    /// `mcp`) skip eager logger setup unless `RUST_LOG` is explicitly configured.
+    fn needs_logging(&self) -> bool {
+        match self {
+            Command::Serve { .. }
+            | Command::Defense { .. }
+            | Command::Check { .. }
+            | Command::Simulate { .. } => true,
+            #[cfg(feature = "kubernetes")]
+            Command::Gateway { .. }
+            | Command::Ingress { .. }
+            | Command::Operator { .. }
+            | Command::Wait(_) => true,
+            #[cfg(feature = "xdp")]
+            Command::Xdp { .. } => true,
+            #[cfg(feature = "cli-tools")]
+            Command::Rgl { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 /// Runs any `rgnix` CLI command with injected [`crate::ext::RuntimeExtensions`] and optional
 /// [`crate::ext::McpGovernanceHook`] so downstream distributions can reuse the full CLI surface
 /// without forking `src/main.rs`.
+#[cfg(feature = "cli-tools")]
 pub fn run_with_extensions(
     cli: Cli,
     extensions: crate::ext::RuntimeExtensions,
     mcp_hook: Option<Arc<dyn crate::ext::McpGovernanceHook>>,
 ) -> Result<()> {
     let mcp_hook = mcp_hook.or_else(|| extensions.mcp_hook.clone());
+    run_inner(cli, extensions, mcp_hook)
+}
+
+#[cfg(not(feature = "cli-tools"))]
+fn run_core(cli: Cli, extensions: crate::ext::RuntimeExtensions) -> Result<()> {
+    run_inner(cli, extensions)
+}
+
+fn run_inner(
+    cli: Cli,
+    extensions: crate::ext::RuntimeExtensions,
+    #[cfg(feature = "cli-tools")] mcp_hook: Option<Arc<dyn crate::ext::McpGovernanceHook>>,
+) -> Result<()> {
+    if cli.command.needs_logging() || std::env::var_os("RUST_LOG").is_some_and(|v| !v.is_empty()) {
+        crate::logging::init()?;
+    }
     match cli.command {
+        #[cfg(feature = "kubernetes")]
         Command::Wait(options) => options.run(),
+        #[cfg(feature = "xdp")]
         Command::Xdp { command } => crate::xdp::run_with_extensions(command, extensions),
+        #[cfg(feature = "cli-tools")]
         Command::Migrate { command } => {
             crate::migration::run_with_extensions(command, extensions.history_cipher.as_deref())
         }
@@ -856,6 +930,7 @@ pub fn run_with_extensions(
                 print_json(&report)
             }
         },
+        #[cfg(feature = "kubernetes")]
         Command::Operator {
             watch_namespaces,
             data_plane_image,
@@ -942,6 +1017,7 @@ pub fn run_with_extensions(
                 crate::gateway::operator::run_with_extensions(opts, extensions, shut_rx).await
             })
         }
+        #[cfg(feature = "kubernetes")]
         Command::Gateway {
             gateway,
             http_port,
@@ -1054,6 +1130,7 @@ pub fn run_with_extensions(
                 ))?,
             )
         }
+        #[cfg(all(feature = "cli-tools", feature = "wasm-jit"))]
         Command::Compile { source, output } => {
             let text = script::read_source(&source)?;
             let bytes = script::compile(&text).with_context(|| source.display().to_string())?;
@@ -1067,6 +1144,7 @@ pub fn run_with_extensions(
             );
             Ok(())
         }
+        #[cfg(all(feature = "cli-tools", feature = "wasm-jit"))]
         Command::Test {
             plugin,
             suite,
@@ -1098,6 +1176,7 @@ pub fn run_with_extensions(
             );
             Ok(())
         }
+        #[cfg(feature = "cli-tools")]
         Command::Fmt {
             source,
             check,
@@ -1121,6 +1200,7 @@ pub fn run_with_extensions(
             }
             Ok(())
         }
+        #[cfg(all(feature = "cli-tools", feature = "wasm-jit"))]
         Command::CheckWasm { plugin, json } => {
             let inspection = script::tools::check_wasm(&plugin)?;
             if json {
@@ -1148,7 +1228,9 @@ pub fn run_with_extensions(
             Ok(())
         }
         Command::DrainWait { file, sleep } => run_drain_wait(file.as_deref(), sleep),
+        #[cfg(feature = "cli-tools")]
         Command::Lsp => script::tools::run_lsp(),
+        #[cfg(feature = "cli-tools")]
         Command::Mcp {
             enable_defense_write,
             allowed_namespaces,
@@ -1209,6 +1291,7 @@ pub fn run_with_extensions(
             extensions.history_cipher.clone(),
             extensions.audit_sink.clone(),
         ),
+        #[cfg(feature = "cli-tools")]
         Command::Rgl { command } => match command {
             RglCommand::Inspect {
                 route,
@@ -1257,7 +1340,7 @@ pub fn run_with_extensions(
                     limit: usize,
                 ) -> Result<Option<T>> {
                     path.map(|p| {
-                        Ok(serde_json::from_slice(&script::agent::read_bounded(
+                        Ok(serde_json::from_slice(&crate::controls::read_bounded(
                             p, limit,
                         )?)?)
                     })
@@ -1282,7 +1365,7 @@ pub fn run_with_extensions(
                     corpus: corpus
                         .as_deref()
                         .map(|p| {
-                            script::agent::parse_corpus_bytes(&script::agent::read_bounded(
+                            script::agent::parse_corpus_bytes(&crate::controls::read_bounded(
                                 p,
                                 16 * 1024 * 1024,
                             )?)
@@ -1294,10 +1377,9 @@ pub fn run_with_extensions(
                     validate_manifest_yaml: validate_manifest
                         .as_deref()
                         .map(|p| {
-                            Ok::<_, anyhow::Error>(String::from_utf8(script::agent::read_bounded(
-                                p,
-                                4 * 1024 * 1024,
-                            )?)?)
+                            Ok::<_, anyhow::Error>(String::from_utf8(
+                                crate::controls::read_bounded(p, 4 * 1024 * 1024)?,
+                            )?)
                         })
                         .transpose()?,
                 })?;
@@ -1388,6 +1470,7 @@ pub fn run_with_extensions(
                 extensions,
             )
         }
+        #[cfg(feature = "kubernetes")]
         Command::Ingress {
             ingress_class,
             controller_name,
@@ -1504,7 +1587,7 @@ fn run_defense_command(
                 .map(|(p, _)| p);
             let rd = |p: Option<&std::path::Path>| -> Result<Vec<cli::CorpusSample>> {
                 p.map(|p| {
-                    Ok(serde_json::from_slice(&script::agent::read_bounded(
+                    Ok(serde_json::from_slice(&crate::controls::read_bounded(
                         p,
                         8 * 1024 * 1024,
                     )?)?)
@@ -1534,13 +1617,15 @@ fn run_defense_command(
         } => {
             let mut terrain = crate::defense::intel::RouteTerrain::default();
             if let Some(mpath) = manifest.as_deref() {
-                let raw = String::from_utf8(script::agent::read_bounded(mpath, 4 * 1024 * 1024)?)?;
+                let raw =
+                    String::from_utf8(crate::controls::read_bounded(mpath, 4 * 1024 * 1024)?)?;
                 let t = crate::defense::intel::extract_terrain_from_k8s_yaml(&raw)?;
                 terrain.read_paths.extend(t.read_paths);
                 terrain.write_paths.extend(t.write_paths);
             }
             if let Some(opath) = openapi.as_deref() {
-                let raw = String::from_utf8(script::agent::read_bounded(opath, 4 * 1024 * 1024)?)?;
+                let raw =
+                    String::from_utf8(crate::controls::read_bounded(opath, 4 * 1024 * 1024)?)?;
                 let t = crate::defense::intel::extract_terrain_from_openapi(&raw)?;
                 terrain.read_paths.extend(t.read_paths);
                 terrain.write_paths.extend(t.write_paths);
@@ -1571,14 +1656,16 @@ fn run_defense_command(
             let mut terrain = crate::defense::intel::RouteTerrain::default();
             let mut has_terrain = false;
             if let Some(mpath) = manifest.as_deref() {
-                let raw = String::from_utf8(script::agent::read_bounded(mpath, 4 * 1024 * 1024)?)?;
+                let raw =
+                    String::from_utf8(crate::controls::read_bounded(mpath, 4 * 1024 * 1024)?)?;
                 let t = crate::defense::intel::extract_terrain_from_k8s_yaml(&raw)?;
                 terrain.read_paths.extend(t.read_paths);
                 terrain.write_paths.extend(t.write_paths);
                 has_terrain = true;
             }
             if let Some(opath) = openapi.as_deref() {
-                let raw = String::from_utf8(script::agent::read_bounded(opath, 4 * 1024 * 1024)?)?;
+                let raw =
+                    String::from_utf8(crate::controls::read_bounded(opath, 4 * 1024 * 1024)?)?;
                 let t = crate::defense::intel::extract_terrain_from_openapi(&raw)?;
                 terrain.read_paths.extend(t.read_paths);
                 terrain.write_paths.extend(t.write_paths);
@@ -1610,10 +1697,9 @@ fn run_defense_command(
                 ),
             };
             let exported = if let Some(in_path) = input.as_deref() {
-                let val: serde_json::Value = serde_json::from_slice(&script::agent::read_bounded(
-                    in_path,
-                    8 * 1024 * 1024,
-                )?)?;
+                let val: serde_json::Value = serde_json::from_slice(
+                    &crate::controls::read_bounded(in_path, 8 * 1024 * 1024)?,
+                )?;
                 let entries: Vec<crate::defense::taint::TaintEntryView> =
                     serde_json::from_value(val["entries"].clone()).unwrap_or_default();
                 let events: Vec<crate::defense::forensic::ForensicEvent> =
@@ -2108,6 +2194,7 @@ fn run_defense_command(
     out(&res)
 }
 
+#[cfg(feature = "kubernetes")]
 fn validate_gateway_identity(
     namespace: &str,
     name: &str,
@@ -2126,6 +2213,7 @@ fn validate_gateway_identity(
     Ok(())
 }
 
+#[cfg(feature = "kubernetes")]
 enum ExtraPortKind {
     Http,
     Https,
@@ -2133,6 +2221,7 @@ enum ExtraPortKind {
     Tcp,
 }
 
+#[cfg(feature = "kubernetes")]
 fn parse_gateway_extra_port(
     raw: &str,
     http_listen: SocketAddr,
@@ -2184,6 +2273,7 @@ fn parse_gateway_extra_port(
 type GatewayPortMap = std::collections::BTreeMap<(bool, u16), SocketAddr>;
 type GatewayL4PortMap = std::collections::BTreeMap<(crate::proxy::l4::L4Mode, u16), SocketAddr>;
 
+#[cfg(feature = "kubernetes")]
 fn build_gateway_listeners(
     common: &ControllerArgs,
     http_port: u16,
@@ -2245,7 +2335,7 @@ fn build_gateway_listeners(
     Ok((listeners, gateway_ports, l4_ports))
 }
 
-fn run_drain_wait(file: Option<&std::path::Path>, sleep_secs: u64) -> Result<()> {
+pub fn run_drain_wait(file: Option<&std::path::Path>, sleep_secs: u64) -> Result<()> {
     if let Some(path) = file {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -2266,7 +2356,7 @@ fn run_drain_wait(file: Option<&std::path::Path>, sleep_secs: u64) -> Result<()>
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
 

@@ -6,6 +6,19 @@
 
 ## 从观察模式开始
 
+### 零 `clang` 内置 CO-RE 声明式模式（推荐用于精简/distroless 节点）
+
+官方 Linux 发行构建在编译期预编译并内嵌了 8 种变体的 CO-RE eBPF 目标矩阵（`KEYED_RATES × PER_CPU_RATES × SYNCOOKIE_ENABLED`）。只需在 JSON 配置中声明 `rules`、`default_action`（及可选 `map_capacities`），无需在节点安装 `clang` 或 `iproute2` 即可直接加载运行：
+
+```sh
+sudo rgnix xdp doctor --interface eth0   # 使用原生 Linux RTNETLINK + sysfs（无需 `ip` 命令）
+sudo rgnix xdp check --builtin --config examples/xdp-policy.json --kernel
+sudo rgnix xdp run --builtin --interface eth0 --mode native \
+  --config examples/xdp-policy.json --history-dir /var/lib/rgnix-xdp
+```
+
+### 自定义 RGL 脚本模式
+
 ```sh
 cargo build --release --locked
 rgnix xdp compile examples/edge-managed.rgl -o edge.o
@@ -19,7 +32,7 @@ rgnix xdp status --ready
 
 示例初始设置为 `observe: true`、TCP 端口 80/443，动态阻止列表为空。将观察模式设为 false 前，检查 `would_drop` 计数和事件。使用实际的 **NAT 前线路端口及目标地址**，可能是 NodePort 或负载均衡器地址。每秒按内容检查挂载的 ConfigMap、JSON 配置、源码或目标文件的变化。`--watch-interval 0` 停用轮询，SIGHUP 始终重新尝试加载。
 
-使用小端 Linux 6.1 或更高版本，需支持 BPF 链接、原子操作和 XDP SYN cookie 辅助函数，提供可写的 **bpffs** 共享状态，并具有 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_PERFMON` 权限。即使策略关闭 SYN cookie，托管 ABI 3 目标文件仍引用相应辅助函数；启用 SYN cookie 卸载时需在宿主机配置 `sysctl net.ipv4.tcp_syncookies=2`。运行 `doctor` 检查接口与权限，用 `check --kernel` 在不挂接的情况下验证目标文件。逐一确认目标网卡的原生驱动支持，显式选择 `native` 或 `generic`。编译 `.rgl` 需要 Clang，运行镜像接受预编译的 `.o` 文件。
+使用小端 Linux 6.1 或更高版本，需支持 BPF 链接、原子操作和 XDP SYN cookie 辅助函数，提供可写的 **bpffs** 共享状态，并具有 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_PERFMON` 权限。运行 `doctor`（通过原生 Linux `NETLINK_ROUTE` + `/sys/class/net` 实现，零 `iproute2` 外部子进程依赖）检查接口与权限，用 `check --kernel` 在不挂接的情况下验证目标文件。逐一确认目标网卡的原生驱动支持，显式选择 `native` 或 `generic`。内置 `--builtin` 模式通过嵌入式 CO-RE `.o` 产物与 `.rodata` 规则注入实现**运行时零 `clang`**；仅在节点上直接编译自定义 `.rgl` 源码时才需要 `clang`（也可离线编译 `.o` 后分发）。
 
 若节点尚未挂载 bpffs，请由管理员挂载。代理不挂载文件系统，也无需 `SYS_ADMIN`。共享目录 `/run/rgnix-xdp` 保存接口独占锁。容器中，bpffs 和锁目录都必须指向宿主机，详见 Helm 模板。这样可防止其他 Pod 接管正在管理的持久化链接。
 
@@ -80,6 +93,8 @@ JSON 版本 1 拒绝未知字段。参见[示例配置](../examples/xdp-policy.j
 | `ceiling_pps`、`ceiling_burst` | 使用带键桶的策略必须设置正数全局上限 |
 | `event_sample_every`、`event_max_per_second` | 对丢包判定按 1/N 采样，再以全局令牌预算限流。N=0 关闭。默认每秒 100 条，最多 1,000 条 |
 | `sets` | 集合名到 `{ "cidr": "...", "expires_at": UNIX_SECONDS }` 条目的映射。过期时间为 0 或省略表示永久 |
+| `rules`、`default_action` | 供 `--builtin`（或 `policy: "builtin"`）使用的内置 CO-RE 声明式规则列表（最多 32 条，支持地址集、IP 版本、协议、端口/区间、TCP 标志、分片、包长与令牌/字节桶限速）及兜底动作 `pass`/`drop` |
+| `map_capacities` | 可选的加载期 Map 容量覆写（`rate_entries`、`ban_v4_entries`、`ban_v6_entries`、`set_entries`），对非 pinned Map 通过 `EbpfLoader::map_max_entries` 动态生效 |
 
 **先判断适用范围，再处理畸形、不支持和分片动作，最后执行 RGL。** 范围外的帧一律放行。若截断头部或分片缺少适用范围要求的字段（如 TCP 端口），则不匹配并放行。显式过滤分片时，使用不限制端口的 IP 或协议范围。解析器不推断缺失字节。ARP 和其他非 IP 流量可按 IP 版本 0 进入不限制范围的策略。
 

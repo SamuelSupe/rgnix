@@ -1690,9 +1690,10 @@ pub struct VirtualHost {
 }
 
 pub struct Certificate {
-    pub leaf: openssl::x509::X509,
-    pub chain: Vec<openssl::x509::X509>,
-    pub key: openssl::pkey::PKey<openssl::pkey::Private>,
+    pub leaf_der: Vec<u8>,
+    pub chain_der: Vec<Vec<u8>>,
+    pub key_pkcs8_der: Vec<u8>,
+    pub(crate) parsed: crate::crypto::ParsedX509,
     pub(crate) not_before_unix: Option<i64>,
     pub(crate) not_after_unix: Option<i64>,
 }
@@ -1859,9 +1860,9 @@ impl RuntimeSnapshot {
             for c in &self.certificates {
                 let digest = if let Some(cert) = &c.certificate {
                     let mut certificate = Sha256::new();
-                    certificate.update(cert.leaf.to_der()?);
-                    for intermediate in &cert.chain {
-                        certificate.update(intermediate.to_der()?);
+                    certificate.update(&cert.leaf_der);
+                    for intermediate in &cert.chain_der {
+                        certificate.update(intermediate);
                     }
                     Some(format!("{:x}", certificate.finalize()))
                 } else {

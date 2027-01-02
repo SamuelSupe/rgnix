@@ -67,6 +67,7 @@ pub(super) struct SharedInit<'a> {
 pub struct Shared {
     shared_id: u64,
     pub(crate) hyper_admission: Arc<crate::proxy::hyper::admission::Admission>,
+    #[cfg(feature = "kubernetes")]
     pub(crate) fleet: crate::fleet::State,
     pub audit: Arc<crate::audit::Audit>,
     pub snapshot: ArcSwap<RuntimeSnapshot>,
@@ -92,7 +93,9 @@ pub struct Shared {
     controller_publication_failed: AtomicBool,
     pub file_mode: bool,
     pub config_dir: Option<PathBuf>,
+    #[cfg(feature = "kubernetes")]
     pub(crate) ingress_preview: Mutex<Option<crate::ingress::PreviewInput>>,
+    #[cfg(feature = "kubernetes")]
     pub(crate) gateway_preview: Mutex<Option<crate::gateway::PreviewInput>>,
     auth_client: Arc<std::sync::OnceLock<crate::http_client::Client>>,
     pub rls_client: Arc<crate::traffic::rls::Client>,
@@ -350,6 +353,7 @@ impl Shared {
                 init.listener_count,
                 init.telemetry.clone(),
             ),
+            #[cfg(feature = "kubernetes")]
             fleet: crate::fleet::State::new(init.limits.report_replicas),
             audit: init.audit,
             snapshot: ArcSwap::from_pointee(init.snapshot),
@@ -384,7 +388,9 @@ impl Shared {
             controller_publication_failed: AtomicBool::new(false),
             file_mode: init.file_mode,
             config_dir: init.config_dir,
+            #[cfg(feature = "kubernetes")]
             ingress_preview: Mutex::new(None),
+            #[cfg(feature = "kubernetes")]
             gateway_preview: Mutex::new(None),
             auth_client: Arc::new(std::sync::OnceLock::new()),
             rls_client: Arc::new(crate::traffic::rls::Client::with_max_inflight(
@@ -434,6 +440,7 @@ impl Shared {
         Self {
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
             hyper_admission: self.hyper_admission.clone(),
+            #[cfg(feature = "kubernetes")]
             fleet: Default::default(),
             audit: self.audit.clone(),
             snapshot: ArcSwap::from(self.snapshot.load_full()),
@@ -460,7 +467,9 @@ impl Shared {
             controller_publication_failed: AtomicBool::new(false),
             file_mode: self.file_mode,
             config_dir: self.config_dir.clone(),
+            #[cfg(feature = "kubernetes")]
             ingress_preview: Mutex::new(None),
+            #[cfg(feature = "kubernetes")]
             gateway_preview: Mutex::new(None),
             auth_client: self.auth_client.clone(),
             rls_client: self.rls_client.clone(),
@@ -507,6 +516,7 @@ impl Shared {
         self.telemetry.reload_errors.inc();
         self.telemetry.config_degraded.inc();
         self.rejected_update(&rejection);
+        #[cfg(feature = "kubernetes")]
         self.fleet.complete(Some(rejection.clone()));
         log::error!("{rejection}");
     }
@@ -652,7 +662,7 @@ impl Shared {
         self.telemetry.reloads.inc();
         self.telemetry
             .config_updated
-            .set(k8s_openapi::chrono::Utc::now().timestamp() as f64);
+            .set(chrono::Utc::now().timestamp() as f64);
         let committed_version = committed.version;
         self.finish_publication(ready);
         Ok(committed_version)

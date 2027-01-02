@@ -220,7 +220,7 @@ impl External {
         }
         if let Some(pem) = &self.ca_pem {
             ensure!(pem.len() <= 1024 * 1024, "auth CA bundle exceeds 1 MiB");
-            let certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())?;
+            let certs = crate::crypto::parse_pem_certificates(pem.as_bytes())?;
             ensure!(!certs.is_empty(), "empty auth CA bundle");
         }
         Ok(())

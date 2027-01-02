@@ -108,11 +108,7 @@ pub(crate) struct Listener {
     socket: Mutex<Option<std::net::TcpListener>>,
     handler: Arc<dyn Handler>,
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
-    tls: Option<(
-        &'static str,
-        openssl::ssl::SslContext,
-        crate::admission::tls::ReloadingCertificate,
-    )>,
+    tls: Option<(&'static str, Arc<rustls::ServerConfig>)>,
     max_per_ip: usize,
     max_connections: usize,
     idle_timeout: Duration,
@@ -122,7 +118,7 @@ impl Listener {
     pub fn bind(
         address: SocketAddr,
         handler: impl Handler + 'static,
-        certificate: Option<(&'static str, crate::admission::tls::ReloadingCertificate)>,
+        certificate: Option<(&'static str, crate::runtime::tls::ReloadingCertificate)>,
         telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     ) -> Result<Self> {
         Self::bind_with_client_ca(address, handler, certificate, None, telemetry)
@@ -131,7 +127,7 @@ impl Listener {
     pub fn bind_with_client_ca(
         address: SocketAddr,
         handler: impl Handler + 'static,
-        certificate: Option<(&'static str, crate::admission::tls::ReloadingCertificate)>,
+        certificate: Option<(&'static str, crate::runtime::tls::ReloadingCertificate)>,
         client_ca: Option<&std::path::Path>,
         telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     ) -> Result<Self> {
@@ -154,7 +150,7 @@ impl Listener {
     fn bind_with_limits(
         address: SocketAddr,
         handler: impl Handler + 'static,
-        certificate: Option<(&'static str, crate::admission::tls::ReloadingCertificate)>,
+        certificate: Option<(&'static str, crate::runtime::tls::ReloadingCertificate)>,
         client_ca: Option<&std::path::Path>,
         telemetry: Option<Arc<crate::telemetry::Telemetry>>,
         max_per_ip: usize,
@@ -165,49 +161,37 @@ impl Listener {
         let socket = std::net::TcpListener::bind(address)?;
         socket.set_nonblocking(true)?;
         let tls = if let Some((role, certificate)) = certificate {
-            let mut builder =
-                openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
-            builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
-            crate::tls_policy::control_tls_policy().apply_openssl(
-                &mut builder,
-                false,
-                crate::tls_policy::CryptoCapabilities::detect(),
-            )?;
-            let alpn_protos: &'static [u8] = if role == "admission" {
+            let policy = crate::tls_policy::control_tls_policy();
+            let provider = policy.rustls_provider()?;
+            let versions = policy.rustls_protocol_versions();
+            let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(versions)?;
+            let builder = if let Some(ca_path) = client_ca {
+                let bytes = crate::controls::read_bounded(ca_path, 4 * 1024 * 1024)?;
+                let roots = crate::security::mtls::parse_ca_bundle_to_root_store(&bytes)?;
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                )
+                .build()?;
+                builder.with_client_cert_verifier(verifier)
+            } else {
+                builder.with_no_client_auth()
+            };
+            let mut cfg = builder.with_cert_resolver(Arc::new(certificate));
+            // Resumption must not authenticate a withdrawn identity through this control listener.
+            cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            cfg.send_tls13_tickets = 0;
+            cfg.max_early_data_size = 0;
+            cfg.alpn_protocols = if role == "admission" {
                 // Kubernetes admission webhooks run behind a ClusterIP Service:
                 // advertising h2 would pin kube-apiserver to one conntrack-bound
                 // pod connection, defeating endpoint removal and TLS rotation.
-                b"\x08http/1.1"
+                vec![b"http/1.1".to_vec()]
             } else {
-                b"\x02h2\x08http/1.1"
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             };
-            builder.set_alpn_select_callback(move |_, offered| {
-                openssl::ssl::select_next_proto(alpn_protos, offered)
-                    .ok_or(openssl::ssl::AlpnError::NOACK)
-            });
-            if let Some(ca_path) = client_ca {
-                let bytes = crate::controls::read_bounded(ca_path, 4 * 1024 * 1024)?;
-                let certs = openssl::x509::X509::stack_from_pem(&bytes)?;
-                anyhow::ensure!(
-                    !certs.is_empty(),
-                    "admission client CA bundle contains no certificates"
-                );
-                let mut store = openssl::x509::store::X509StoreBuilder::new()?;
-                for cert in certs {
-                    store.add_cert(cert)?;
-                }
-                builder.set_verify_cert_store(store.build())?;
-                builder.set_verify(
-                    openssl::ssl::SslVerifyMode::PEER
-                        | openssl::ssl::SslVerifyMode::FAIL_IF_NO_PEER_CERT,
-                );
-            }
-            // Each new SSL installs the current certificate. Resumption must not
-            // authenticate a withdrawn identity through this shared context.
-            builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
-            builder.set_num_tickets(0)?;
-            builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
-            Some((role, builder.build().into_context(), certificate))
+            Some((role, Arc::new(cfg)))
         } else {
             None
         };
@@ -415,40 +399,36 @@ impl Drop for PerIpPermit {
 }
 
 pub(crate) struct ControlTlsAcceptor {
-    context: openssl::ssl::SslContext,
-    certificate: crate::admission::tls::ReloadingCertificate,
+    config: Arc<rustls::ServerConfig>,
+    certificate: crate::runtime::tls::ReloadingCertificate,
 }
 
 impl ControlTlsAcceptor {
     pub(crate) fn from_source(
-        source: Arc<dyn crate::admission::tls::CertificateSource>,
+        source: Arc<dyn crate::runtime::tls::CertificateSource>,
         registry: &prometheus::Registry,
         kind: &'static str,
     ) -> Result<Self> {
         let certificate =
-            crate::admission::tls::ReloadingCertificate::from_source(source, registry, kind)?;
-        let mut builder =
-            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
-        builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
-        crate::tls_policy::control_tls_policy().apply_openssl(
-            &mut builder,
-            false,
-            crate::tls_policy::CryptoCapabilities::detect(),
-        )?;
-        builder.set_alpn_select_callback(move |_, offered| {
-            openssl::ssl::select_next_proto(b"\x08http/1.1", offered)
-                .ok_or(openssl::ssl::AlpnError::NOACK)
-        });
-        builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
-        builder.set_num_tickets(0)?;
-        builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
+            crate::runtime::tls::ReloadingCertificate::from_source(source, registry, kind)?;
+        let policy = crate::tls_policy::control_tls_policy();
+        let provider = policy.rustls_provider()?;
+        let versions = policy.rustls_protocol_versions();
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(certificate.clone()));
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+        cfg.max_early_data_size = 0;
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
-            context: builder.build().into_context(),
+            config: Arc::new(cfg),
             certificate,
         })
     }
 
-    pub(crate) fn reloader(&self) -> crate::admission::tls::ReloadingCertificate {
+    pub(crate) fn reloader(&self) -> crate::runtime::tls::ReloadingCertificate {
         self.certificate.clone()
     }
 
@@ -457,20 +437,10 @@ impl ControlTlsAcceptor {
         stream: tokio::net::TcpStream,
         timeout: Duration,
     ) -> Result<crate::proxy::hyper::tls::Stream> {
-        let ssl = accept_control_tls(&self.context, &self.certificate, stream, timeout).await?;
-        Ok(crate::proxy::hyper::tls::Stream::Tls(Box::new(ssl)))
+        let tls =
+            crate::proxy::hyper::tls::accept_rustls(self.config.clone(), stream, timeout).await?;
+        Ok(crate::proxy::hyper::tls::Stream::Rustls(Box::new(tls)))
     }
-}
-
-async fn accept_control_tls(
-    context: &openssl::ssl::SslContext,
-    certificate: &crate::admission::tls::ReloadingCertificate,
-    stream: tokio::net::TcpStream,
-    timeout: Duration,
-) -> Result<crate::proxy::hyper::tls::SslStream> {
-    let mut ssl = openssl::ssl::Ssl::new(context)?;
-    certificate.install(&mut ssl)?;
-    crate::proxy::hyper::tls::accept_ssl(ssl, stream, timeout).await
 }
 
 #[async_trait]
@@ -522,16 +492,17 @@ impl BackgroundService for Listener {
                             connections.spawn(async move {
                                 let _rpermit = rpermit;
                                 let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                                    if let Some((role, context, certificate)) = tls {
-                                        let stream = accept_control_tls(
-                                            &context,
-                                            &certificate,
+                                    if let Some((role, cfg)) = tls {
+                                        let stream = crate::proxy::hyper::tls::accept_rustls(
+                                            cfg,
                                             stream,
                                             Duration::from_secs(2),
                                         )
                                         .await?;
                                         serve_overload(
-                                            crate::proxy::hyper::tls::Stream::Tls(Box::new(stream)),
+                                            crate::proxy::hyper::tls::Stream::Rustls(Box::new(
+                                                stream,
+                                            )),
                                             status,
                                             message,
                                             role != "admission",
@@ -556,15 +527,15 @@ impl BackgroundService for Listener {
                         let _ip_permit = ip_permit;
                         let _permit = permit;
                         let result = async move {
-                            if let Some((role, context, certificate)) = tls {
-                                let stream = accept_control_tls(
-                                    &context,
-                                    &certificate,
+                            if let Some((role, cfg)) = tls {
+                                let stream = crate::proxy::hyper::tls::accept_rustls(
+                                    cfg,
                                     stream,
                                     crate::proxy::hyper::tls_handshake_timeout(),
                                 )
                                 .await?;
-                                let alpn = if stream.ssl().selected_alpn_protocol() == Some(b"h2") {
+                                let c = stream.conn();
+                                let alpn = if c.alpn_protocol() == Some(b"h2") {
                                     "h2"
                                 } else {
                                     "h1"
@@ -573,12 +544,16 @@ impl BackgroundService for Listener {
                                     telemetry.record_tls_handshake(
                                         role,
                                         alpn,
-                                        crate::tls_policy::openssl_version_short(stream.ssl()),
-                                        crate::tls_policy::openssl_negotiated_group(stream.ssl()),
+                                        crate::tls_policy::rustls_version_short(
+                                            c.protocol_version(),
+                                        ),
+                                        c.negotiated_key_exchange_group().map(|g| {
+                                            crate::tls_policy::rustls_group_label(g.name())
+                                        }),
                                     );
                                 }
                                 serve(
-                                    crate::proxy::hyper::tls::Stream::Tls(Box::new(stream)),
+                                    crate::proxy::hyper::tls::Stream::Rustls(Box::new(stream)),
                                     handler,
                                     conn_shutdown,
                                     idle_timeout,
@@ -836,19 +811,19 @@ mod tests {
         std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
 
         let registry = prometheus::Registry::new();
-        let admission_cert = crate::admission::tls::ReloadingCertificate::new_for(
+        let admission_cert = crate::runtime::tls::ReloadingCertificate::new_for(
             cert_path.clone(),
             key_path.clone(),
             &registry,
             "admission",
         )
         .unwrap();
-        let admin_cert = crate::admission::tls::ReloadingCertificate::new_for(
+        let admin_cert = crate::runtime::tls::ReloadingCertificate::new_for(
             cert_path, key_path, &registry, "admin",
         )
         .unwrap();
 
-        let spawn_tls = |role: &'static str, rc: crate::admission::tls::ReloadingCertificate| {
+        let spawn_tls = |role: &'static str, rc: crate::runtime::tls::ReloadingCertificate| {
             let listener = Listener::bind_with_limits(
                 "127.0.0.1:0".parse().unwrap(),
                 OkHandler,
@@ -877,23 +852,30 @@ mod tests {
         let (adm_addr, adm_stop, adm_server) = spawn_tls("admission", admission_cert);
         let (admin_addr, admin_stop, admin_server) = spawn_tls("admin", admin_cert);
 
+        let ca_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+        let make_client_cfg = |alpn: Vec<Vec<u8>>| {
+            let mut cfg = crate::tls_policy::TlsPolicy::default()
+                .rustls_client_config(Some(&ca_pem), None)
+                .unwrap();
+            cfg.alpn_protocols = alpn;
+            Arc::new(cfg)
+        };
+
         // 1. Admission TLS listener: refuses h2 ALPN (negotiates http/1.1) and closes after 1 response.
+        let adm_cli_cfg = make_client_cfg(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         tokio::task::spawn_blocking(move || {
-            let mut connector =
-                openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
-            connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
-            connector.set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
-            let connector = connector.build();
-            let tcp = std::net::TcpStream::connect(adm_addr).unwrap();
+            let mut tcp = std::net::TcpStream::connect(adm_addr).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let mut tls = connector.connect("localhost", tcp).unwrap();
+            let sn = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut conn = rustls::ClientConnection::new(adm_cli_cfg, sn).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            tls.write_all(b"GET /admission HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
             assert_eq!(
-                tls.ssl().selected_alpn_protocol(),
+                tls.conn.alpn_protocol(),
                 Some(&b"http/1.1"[..]),
                 "admission webhook listener must not negotiate h2"
             );
-            tls.write_all(b"GET /admission HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .unwrap();
             let mut resp = Vec::new();
             match tls.read_to_end(&mut resp) {
                 Ok(_) => {}
@@ -915,31 +897,30 @@ mod tests {
         .unwrap();
 
         // 2. Admin TLS listener: negotiates h2 when offered, and preserves HTTP/1.1 keep-alive.
+        let h2_cli_cfg = make_client_cfg(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let h1_cli_cfg = make_client_cfg(vec![b"http/1.1".to_vec()]);
         tokio::task::spawn_blocking(move || {
-            let mut h2_conn =
-                openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
-            h2_conn.set_verify(openssl::ssl::SslVerifyMode::NONE);
-            h2_conn.set_alpn_protos(b"\x02h2\x08http/1.1").unwrap();
-            let tcp = std::net::TcpStream::connect(admin_addr).unwrap();
+            let mut tcp = std::net::TcpStream::connect(admin_addr).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let tls = h2_conn.build().connect("localhost", tcp).unwrap();
+            let sn = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut conn = rustls::ClientConnection::new(h2_cli_cfg, sn).unwrap();
+            conn.complete_io(&mut tcp).unwrap();
             assert_eq!(
-                tls.ssl().selected_alpn_protocol(),
+                conn.alpn_protocol(),
                 Some(&b"h2"[..]),
                 "admin TLS listener should retain h2 ALPN"
             );
-            drop(tls);
+            drop(conn);
+            drop(tcp);
 
-            let mut h1_conn =
-                openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
-            h1_conn.set_verify(openssl::ssl::SslVerifyMode::NONE);
-            h1_conn.set_alpn_protos(b"\x08http/1.1").unwrap();
-            let tcp = std::net::TcpStream::connect(admin_addr).unwrap();
+            let mut tcp = std::net::TcpStream::connect(admin_addr).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let mut tls = h1_conn.build().connect("localhost", tcp).unwrap();
-            assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"http/1.1"[..]));
+            let sn = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut conn = rustls::ClientConnection::new(h1_cli_cfg, sn).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
             tls.write_all(b"GET /admin-1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
+            assert_eq!(tls.conn.alpn_protocol(), Some(&b"http/1.1"[..]));
             let mut buf = [0u8; 512];
             let n1 = tls.read(&mut buf).unwrap();
             let r1 = String::from_utf8_lossy(&buf[..n1]);

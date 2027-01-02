@@ -766,22 +766,15 @@ impl Keys {
 
 #[cfg(test)]
 pub(crate) fn test_rsa_jwks() -> (jsonwebtoken::EncodingKey, serde_json::Value, Vec<u8>) {
-    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-    let enc_key =
-        jsonwebtoken::EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
-    let b64 = |b: &[u8]| {
-        openssl::base64::encode_block(b)
-            .replace('+', "-")
-            .replace('/', "_")
-            .trim_end_matches('=')
-            .to_owned()
-    };
+    let key = crate::crypto::SigningKey::generate_rsa(2048).unwrap();
+    let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&key.to_pkcs8_pem()).unwrap();
+    let (n, e) = key.rsa_modulus_exponent().unwrap();
     let key_obj = serde_json::json!({
         "kty": "RSA",
         "kid": "k1",
         "alg": "RS256",
-        "n": b64(&rsa.n().to_vec()),
-        "e": b64(&rsa.e().to_vec()),
+        "n": crate::crypto::base64url_encode(&n),
+        "e": crate::crypto::base64url_encode(&e),
     });
     let bytes = serde_json::to_vec(&serde_json::json!({ "keys": [&key_obj] })).unwrap();
     (enc_key, key_obj, bytes)
@@ -1132,9 +1125,9 @@ mod tests {
         assert!(!is_supported_algorithm("none"));
 
         // Full EdDSA (Ed25519) JWKS + JWT sign/verify roundtrip.
-        let pkey = openssl::pkey::PKey::generate_ed25519().unwrap();
-        let raw_pub = pkey.raw_public_key().unwrap();
-        let pem_priv = pkey.private_key_to_pem_pkcs8().unwrap();
+        let pkey = crate::crypto::SigningKey::generate_ed25519().unwrap();
+        let raw_pub = pkey.ed25519_public_bytes().unwrap();
+        let pem_priv = pkey.to_pkcs8_pem();
         let x_b64 = base64_url_no_pad(&raw_pub);
         let jwks = serde_json::json!({
             "keys": [{
@@ -1175,14 +1168,14 @@ mod tests {
     #[test]
     fn jwt_preserves_array_object_claims_and_supports_multi_audience_and_multi_algorithm() {
         let (rsa_enc, rsa_jwk, _) = test_rsa_jwks();
-        let ed_pkey = openssl::pkey::PKey::generate_ed25519().unwrap();
+        let ed_pkey = crate::crypto::SigningKey::generate_ed25519().unwrap();
         let ed_jwk = serde_json::json!({
             "kty": "OKP",
             "crv": "Ed25519",
             "kid": "ed-multi",
             "use": "sig",
             "alg": "EdDSA",
-            "x": base64_url_no_pad(&ed_pkey.raw_public_key().unwrap()),
+            "x": base64_url_no_pad(&ed_pkey.ed25519_public_bytes().unwrap()),
         });
         let jwks = serde_json::json!({ "keys": [rsa_jwk, ed_jwk] });
         let spec = Spec {
@@ -1221,9 +1214,7 @@ mod tests {
 
         let mut h2 = jsonwebtoken::Header::new(Algorithm::EdDSA);
         h2.kid = Some("ed-multi".into());
-        let ed_enc =
-            jsonwebtoken::EncodingKey::from_ed_pem(&ed_pkey.private_key_to_pem_pkcs8().unwrap())
-                .unwrap();
+        let ed_enc = jsonwebtoken::EncodingKey::from_ed_pem(&ed_pkey.to_pkcs8_pem()).unwrap();
         let t2 = jsonwebtoken::encode(
             &h2,
             &serde_json::json!({

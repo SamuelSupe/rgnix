@@ -1397,22 +1397,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorize_jwt_reuses_cached_claims_arc_without_cloning() {
-        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
-        let priv_pem = rsa.private_key_to_pem().unwrap();
-        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).unwrap();
-        let b64 = |b: &[u8]| {
-            openssl::base64::encode_block(b)
-                .replace('+', "-")
-                .replace('/', "_")
-                .trim_end_matches('=')
-                .to_owned()
-        };
-        let jwks = serde_json::json!({
-            "keys": [{
-                "kty": "RSA", "kid": "k1", "alg": "RS256",
-                "n": b64(&rsa.n().to_vec()), "e": b64(&rsa.e().to_vec()),
-            }]
-        });
+        let (enc_key, _, jwks_bytes) = crate::security::jwt::test_rsa_jwks();
         let jwt = crate::security::jwt::Jwt::from_bytes(
             crate::security::jwt::Spec {
                 source: "inline.json".into(),
@@ -1420,7 +1405,7 @@ mod tests {
                 audience: "api.test".into(),
                 algorithm: "RS256".into(),
             },
-            &serde_json::to_vec(&jwks).unwrap(),
+            &jwks_bytes,
         )
         .unwrap();
         let exp = std::time::SystemTime::now()

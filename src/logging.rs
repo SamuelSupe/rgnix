@@ -64,7 +64,7 @@ impl Log for SwitchLogger {
             if record.level() <= output.level {
                 let raw = format!(
                     "{} [{}] {}: {}",
-                    k8s_openapi::chrono::Utc::now().to_rfc3339(),
+                    chrono::Utc::now().to_rfc3339(),
                     record.level(),
                     record.target(),
                     record.args()
@@ -86,16 +86,20 @@ impl Log for SwitchLogger {
     }
 }
 pub fn init() -> Result<()> {
-    let logger = LOGGER.get_or_init(|| SwitchLogger {
-        default: env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or("info"),
-        )
-        .build(),
-        output: ArcSwapOption::empty(),
-        files: ArcSwapOption::empty(),
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let logger = LOGGER.get_or_init(|| SwitchLogger {
+            default: env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("info"),
+            )
+            .build(),
+            output: ArcSwapOption::empty(),
+            files: ArcSwapOption::empty(),
+        });
+        if log::set_logger(logger).is_ok() {
+            log::set_max_level(LevelFilter::Trace);
+        }
     });
-    log::set_logger(logger)?;
-    log::set_max_level(LevelFilter::Trace);
     Ok(())
 }
 pub fn configure(output: Option<Arc<ErrorOutput>>) {

@@ -110,16 +110,7 @@ pub async fn simulate(
     let certificate = input
         .client_certificate
         .as_ref()
-        .map(|pem| -> Result<crate::security::mtls::Peer> {
-            let mut certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())?;
-            ensure!(!certs.is_empty(), "empty client certificate");
-            let leaf = certs.remove(0);
-            let mut chain = openssl::stack::Stack::new()?;
-            for cert in certs {
-                chain.push(cert)?;
-            }
-            Ok(crate::security::mtls::Peer::new(leaf, chain))
-        })
+        .map(|pem| crate::security::mtls::Peer::from_pem(pem.as_bytes()))
         .transpose()?;
     let limiter = Arc::new(Limiter::default());
     let taint_table = crate::defense::taint::TaintTable::new(128);

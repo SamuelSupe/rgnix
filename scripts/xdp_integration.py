@@ -88,6 +88,58 @@ end''')
         passed("RGL compiler and real kernel verifier")
         run(*restricted, binary, "xdp", "check", obj, "--kernel")
         passed("documented capability set passes verifier without SYS_ADMIN")
+
+        # Zero-clang embedded CO-RE built-in mode + declarative rules + runtime map sizing
+        builtin_cfg = temp / "builtin.json"
+        builtin_cfg.write_text(json.dumps({
+            "sets": {"blocked": [{"cidr": "192.0.2.0/24"}]},
+            "map_capacities": {"rate_entries": 1024, "set_entries": 1024, "event_ring_bytes": 65536},
+            "rules": [
+                {"name": "drop-blocked-src", "action": "drop", "src_set": "blocked"},
+                {"name": "drop-udp-53", "action": "drop", "protocol": 17, "dst_port": 53},
+                {
+                    "name": "rate-syn",
+                    "action": "drop",
+                    "protocol": 6,
+                    "dst_port": 443,
+                    "tcp_flags_mask": 18,
+                    "tcp_flags_value": 2,
+                    "rate_limit": {"name": "syn-per-src", "key": "src_ip", "rate": 1, "burst": 1},
+                },
+            ],
+        }))
+        no_tools_env = {k: v for k, v in os.environ.items() if k != "PATH"}
+        no_tools_env["PATH"] = ""
+        res = subprocess.run(
+            [str(binary), "xdp", "check", "--builtin", "--kernel", "--config", str(builtin_cfg), "--clang", "/nonexistent-clang"],
+            capture_output=True, text=True, timeout=40, env=no_tools_env,
+        )
+        assert res.returncode == 0, res.stderr
+        pkt_blocked = temp / "builtin_blocked.bin"
+        pkt_blocked.write_bytes(frame(source="192.0.2.9", port=443))
+        res = subprocess.run(
+            [str(binary), "xdp", "test", "--builtin", "--packet", str(pkt_blocked), "--config", str(builtin_cfg), "--clang", "/nonexistent-clang"],
+            capture_output=True, text=True, timeout=40, env=no_tools_env,
+        )
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout)["action"] == "drop", res.stdout
+        pkt_udp53 = temp / "builtin_udp53.bin"
+        pkt_udp53.write_bytes(frame(protocol=17, port=53))
+        res = subprocess.run(
+            [str(binary), "xdp", "test", "builtin", "--packet", str(pkt_udp53), "--config", str(builtin_cfg), "--clang", "/nonexistent-clang"],
+            capture_output=True, text=True, timeout=40, env=no_tools_env,
+        )
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout)["action"] == "drop", res.stdout
+        pkt_ok = temp / "builtin_ok.bin"
+        pkt_ok.write_bytes(frame(protocol=17, port=8080))
+        res = subprocess.run(
+            [str(binary), "xdp", "test", "--builtin", "--packet", str(pkt_ok), "--config", str(builtin_cfg), "--clang", "/nonexistent-clang"],
+            capture_output=True, text=True, timeout=40, env=no_tools_env,
+        )
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout)["action"] == "pass", res.stdout
+        passed("zero-clang embedded CO-RE builtin mode passes kernel verifier and declarative rules")
         original = hashlib.sha256(obj.read_bytes()).hexdigest()
         predicate = temp / "predicate.rgl"
         predicate.write_text('function on_xdp() if pkt.is_udp() then return xdp.drop("udp") end return xdp.pass("allow") end')
@@ -437,10 +489,18 @@ end''')
                 wait_for(lambda: status()["generation"] == 1)
                 assert not probe()
                 passed("restart takes over its owned link and retains the rate budget")
-                info = json.loads(run(binary, "xdp", "doctor", "--interface", host).stdout)
-                assert info["bpffs_mounted"] and info["interface"][0]["ifname"] == host
+                no_path_env = {k: v for k, v in os.environ.items() if k != "PATH"}
+                no_path_env["PATH"] = ""
+                doc_proc = subprocess.run(
+                    [str(binary), "xdp", "doctor", "--interface", host],
+                    capture_output=True, text=True, timeout=40, env=no_path_env,
+                )
+                assert doc_proc.returncode == 0, doc_proc.stderr
+                info = json.loads(doc_proc.stdout)
+                assert info["bpffs_mounted"] and info["builtin_core_embedded"] and info["interface"][0]["ifname"] == host
+                assert info["interface"][0].get("xdp", {}).get("mode") in ("drv", "skb")
                 assert json.loads(run(binary, "xdp", "status", "--admin", f"127.0.0.1:{admin}").stdout)["persistent"]
-                passed("doctor and status report actual kernel and agent state")
+                passed("doctor (zero-ip native RTNETLINK) and status report actual kernel and agent state")
                 agent.terminate()
                 assert agent.wait(timeout=5) == 0
                 assert not probe()

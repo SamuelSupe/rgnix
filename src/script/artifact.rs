@@ -1,10 +1,5 @@
 use super::{Compiler, PendingCompilation, decode_base64, has_wasm_magic};
 use anyhow::{Context, Result, bail, ensure};
-use openssl::{
-    hash::MessageDigest,
-    pkey::{Id, PKey},
-    sign::Verifier,
-};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -1549,16 +1544,8 @@ pub fn parse_sha256_hex(input: &str) -> Result<([u8; 32], String)> {
 }
 
 pub fn verify_signature(bytes: &[u8], pub_pem: &[u8], sig: &[u8]) -> Result<()> {
-    let pkey = PKey::public_key_from_pem(pub_pem).context("invalid PEM public key")?;
-    let ok = if pkey.id() == Id::ED25519 {
-        Verifier::new_without_digest(&pkey)?
-            .verify_oneshot(sig, bytes)
-            .unwrap_or(false)
-    } else {
-        Verifier::new(MessageDigest::sha256(), &pkey)?
-            .verify_oneshot(sig, bytes)
-            .unwrap_or(false)
-    };
+    let ok = crate::crypto::verify_spki_signature(pub_pem, bytes, sig)
+        .context("invalid PEM public key")?;
     ensure!(ok, "artifact cryptographic signature verification failed");
     Ok(())
 }
@@ -1872,11 +1859,10 @@ mod tests {
 
     #[test]
     fn ed25519_signature_and_disk_cache_roundtrip() -> Result<()> {
-        let key = PKey::generate_ed25519()?;
-        let pub_pem = key.public_key_to_pem()?;
+        let key = crate::crypto::SigningKey::generate_ed25519()?;
+        let pub_pem = key.to_public_key_pem();
         let wasm = crate::script::compile("function on_request() return route.pass() end")?;
-        let mut signer = openssl::sign::Signer::new_without_digest(&key)?;
-        let sig = signer.sign_oneshot_to_vec(&wasm)?;
+        let sig = key.sign_artifact(&wasm)?;
         verify_signature(&wasm, &pub_pem, &sig)?;
         let mut tampered = wasm.clone();
         tampered[0] ^= 0xff;
@@ -1894,10 +1880,10 @@ mod tests {
 
     #[test]
     fn disk_cache_fetch_validates_sha256_and_signature() -> Result<()> {
-        let key = PKey::generate_ed25519()?;
-        let pub_pem = key.public_key_to_pem()?;
+        let key = crate::crypto::SigningKey::generate_ed25519()?;
+        let pub_pem = key.to_public_key_pem();
         let wasm = crate::script::compile("function on_request() return route.pass() end")?;
-        let sig = openssl::sign::Signer::new_without_digest(&key)?.sign_oneshot_to_vec(&wasm)?;
+        let sig = key.sign_artifact(&wasm)?;
         let sig_b64 = crate::script::encode_base64(&sig);
         let dir = tempfile::tempdir()?;
         let (sha, hex) = parse_sha256_hex(&format!("{:x}", Sha256::digest(&wasm)))?;
@@ -2054,8 +2040,8 @@ mod tests {
     }
 
     async fn spawn_test_tls_server<F>(
-        cert: &openssl::x509::X509,
-        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        cert: &crate::certificates::TestCert,
+        key: &crate::certificates::TestKey,
         handler: F,
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>
     where
@@ -2066,26 +2052,38 @@ mod tests {
             + Sync
             + 'static,
     {
-        let mut b =
-            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
-        b.set_certificate(cert)?;
-        b.set_private_key(key)?;
-        let acceptor = b.build();
+        crate::tls_policy::init_crypto_provider();
+        let model_cert =
+            crate::model::Certificate::parse(&cert.to_pem()?, &key.private_key_to_pem_pkcs8()?)?;
+        let provider = crate::tls_policy::TlsPolicy::default().rustls_provider()?;
+        let certified = model_cert.to_rustls_certified_key(&provider)?;
+        #[derive(Debug)]
+        struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for FixedCert {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(certified)));
+        srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let srv_cfg = Arc::new(srv_cfg);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let handler = Arc::new(handler);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
+                let cfg = srv_cfg.clone();
                 let handler = handler.clone();
                 tokio::spawn(async move {
-                    if let Ok(ssl) = openssl::ssl::Ssl::new(acceptor.context())
-                        && let Ok(tls) = crate::proxy::hyper::tls::accept_ssl(
-                            ssl,
-                            stream,
-                            Duration::from_secs(5),
-                        )
-                        .await
+                    if let Ok(tls) =
+                        crate::proxy::hyper::tls::accept_rustls(cfg, stream, Duration::from_secs(5))
+                            .await
                     {
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(

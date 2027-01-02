@@ -269,7 +269,7 @@ impl ExternalRateLimit {
         let uris = self.endpoints()?;
         if let Some(pem) = &self.ca_pem {
             ensure!(uris[0].scheme_str() == Some("https"), "CA needs https");
-            let cs = openssl::x509::X509::stack_from_pem(pem.as_bytes())?;
+            let cs = crate::crypto::parse_pem_certificates(pem.as_bytes())?;
             ensure!(!cs.is_empty(), "empty CA");
         }
         let ok = (1..=128).contains(&self.domain.len());

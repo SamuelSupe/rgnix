@@ -45,7 +45,7 @@ HTTP/1.1 requires exactly one valid nonempty Host. Missing, repeated or invalid 
 | `client_max_body_size SIZE` | H/S/L, 1 argument | 1 MiB, inherited. Zero removes the limit. Bytes and case-insensitive k/m/g suffixes accepted. Limits HTTP bodies, excluding cumulative WebSocket traffic after upgrade |
 | `keepalive_timeout TIME` | H/S/L, 1 argument | 75s, inherited. Zero disables downstream keepalive. Only tunes connections the protocol allows reusing, never overrides parser restrictions. Applies to idle upstream connections. No second header_timeout argument. Fractional downstream seconds round up |
 
-TIME is a nonnegative integer with optional `ms`, `s` or `m` suffixes. The default unit is seconds. `proxy_pass https://group` uses the group name for SNI and verification unless overridden with `proxy_ssl_name`. Direct URLs use their hostnames. CA and hostname verification are always enabled. Configure a CA file or use OpenSSL's `SSL_CERT_FILE`.
+TIME is a nonnegative integer with optional `ms`, `s` or `m` suffixes. The default unit is seconds. `proxy_pass https://group` uses the group name for SNI and verification unless overridden with `proxy_ssl_name`. Direct URLs use their hostnames. CA and hostname verification are always enabled. Configure a CA file or use `SSL_CERT_FILE` / `SSL_CERT_DIR` (honored by `rustls-native-certs`).
 
 Before sending response headers, upstream connection, TLS handshake and read/write timeouts return 504. Other upstream transport errors return 502. Once a streaming response starts, its status cannot change and the transfer terminates on error.
 

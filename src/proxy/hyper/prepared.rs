@@ -196,6 +196,245 @@ impl Value {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_clients(
+    name: &str,
+    settings: &crate::model::Settings,
+    transport: &crate::upstream::Transport,
+    backend: &Arc<PreparedBackend>,
+    pool_size: usize,
+    workers: usize,
+    max_buf_size: usize,
+    idle_budget: &hyper_util::client::legacy::IdlePoolBudget,
+    worker_siblings: &[super::inline::Siblings],
+    telemetry: &Arc<crate::telemetry::Telemetry>,
+) -> Result<Arc<Clients>> {
+    let client_workers = if transport.protocol == crate::upstream::Protocol::Http1 {
+        workers
+    } else {
+        static H2_WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let configured = *H2_WORKERS.get_or_init(|| {
+            crate::runtime::env_parse_clamped("RGNIX_UPSTREAM_H2_CLIENT_WORKERS", 1usize, 1, 64)
+        });
+        configured.min(workers.max(1))
+    };
+    let per_worker_pool = if pool_size == 0 {
+        0
+    } else {
+        (pool_size / client_workers).max(1)
+    };
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(settings.keepalive)
+        .pool_max_idle_per_host(per_worker_pool)
+        .shared_idle_budget(idle_budget.clone())
+        .retry_canceled_requests(false)
+        .http1_max_buf_size(max_buf_size)
+        .http2_only(transport.protocol == crate::upstream::Protocol::Http2)
+        .http2_max_header_list_size(max_buf_size.min(u32::MAX as usize) as u32)
+        .http2_adaptive_window(super::h2_adaptive_window());
+    if let Some(interval) = super::upstream_h2_keepalive_interval() {
+        builder
+            .http2_keep_alive_interval(interval)
+            .http2_keep_alive_timeout(super::upstream_h2_keepalive_timeout())
+            .http2_keep_alive_while_idle(super::upstream_h2_keepalive_while_idle());
+    }
+    if let Some(win) = super::h2_initial_stream_window() {
+        builder.http2_initial_stream_window_size(win);
+    }
+    if let Some(win) = super::h2_initial_conn_window() {
+        builder.http2_initial_connection_window_size(win);
+    }
+    if let Some(frame) = super::h2_max_frame_size() {
+        builder.http2_max_frame_size(frame);
+    }
+    let observer_telemetry = telemetry.clone();
+    let label = name.to_owned();
+    let observed = backend.clone();
+    let observer: super::inline::Observer = Arc::new(move |reused, elapsed| {
+        if let Some(metrics) = observed.metrics(&observer_telemetry, &label) {
+            metrics.connect[usize::from(reused)].observe_duration(elapsed);
+            return;
+        }
+        let label = observer_telemetry.label("backend", &label);
+        observer_telemetry
+            .traffic
+            .upstream_connect
+            .with_label_values(&[label, if reused { "true" } else { "false" }])
+            .observe(elapsed.as_secs_f64());
+    });
+    builder.connection_observer({
+        let observer = observer.clone();
+        move |reused, elapsed| observer(reused, elapsed)
+    });
+    let connector = Connector::new(
+        settings.connect_timeout,
+        settings.read_timeout,
+        settings.write_timeout,
+        transport,
+        &backend.backend,
+        Some(telemetry.clone()),
+    )?;
+    let websocket_connector = if transport.protocol == crate::upstream::Protocol::Auto {
+        let mut transport = transport.clone();
+        transport.protocol = crate::upstream::Protocol::Http1;
+        Some(Connector::new(
+            settings.connect_timeout,
+            settings.read_timeout,
+            settings.write_timeout,
+            &transport,
+            &backend.backend,
+            Some(telemetry.clone()),
+        )?)
+    } else {
+        None
+    };
+    Ok(Arc::new(Clients {
+        inline: (0..client_workers).map(|_| OnceLock::new()).collect(),
+        observer,
+        idle_budget: idle_budget.clone(),
+        worker_siblings: worker_siblings[..client_workers].to_vec(),
+        maximum: per_worker_pool,
+        keepalive: settings.keepalive,
+        max_buf_size,
+        builder,
+        connector,
+        workers: (0..client_workers).map(|_| OnceLock::new()).collect(),
+        websocket_workers: if websocket_connector.is_some() {
+            (0..workers).map(|_| OnceLock::new()).collect()
+        } else {
+            Vec::new()
+        },
+        websocket_connector,
+    }))
+}
+
+#[inline(never)]
+fn build_blocked_trailers(
+    settings: &crate::model::Settings,
+    request_headers: &[(HeaderName, Value)],
+) -> (Arc<Vec<HeaderName>>, Arc<Vec<HeaderName>>) {
+    let mut plain_blocked: Vec<HeaderName> = request_headers
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    for h in crate::defense::DEFENSE_PROTECTED_HEADERS
+        .iter()
+        .chain(crate::proxy::policy::STAINING_HEADERS)
+    {
+        let hn = HeaderName::from_static(h);
+        if !plain_blocked.contains(&hn) {
+            plain_blocked.push(hn);
+        }
+    }
+    let mut full_blocked = Vec::new();
+    for h in crate::defense::DEFENSE_PROTECTED_HEADERS
+        .iter()
+        .chain(crate::proxy::policy::STAINING_HEADERS)
+    {
+        full_blocked.push(HeaderName::from_static(h));
+    }
+    if let Some(ext) = &settings.security.external {
+        for h in &ext.response_headers {
+            if let Ok(name) = HeaderName::from_bytes(h.as_bytes()) {
+                full_blocked.push(name);
+            }
+        }
+    }
+    for (name, _) in request_headers {
+        full_blocked.push(name.clone());
+    }
+    if let Some(gw) = &settings.gateway {
+        full_blocked.push(HeaderName::from_static("baggage"));
+        for h in gw
+            .request_headers
+            .set
+            .iter()
+            .chain(&gw.request_headers.add)
+            .map(|h| h.name.as_str())
+            .chain(gw.request_headers.remove.iter().map(String::as_str))
+        {
+            if let Ok(name) = HeaderName::from_bytes(h.as_bytes()) {
+                full_blocked.push(name);
+            }
+        }
+    }
+    (Arc::new(plain_blocked), Arc::new(full_blocked))
+}
+
+struct BuiltTlsListeners {
+    acceptors: HashMap<SocketAddr, super::tls::ServerAcceptor>,
+    tls_keys: HashMap<SocketAddr, [u8; 32]>,
+    #[cfg(feature = "http3")]
+    quic: HashMap<SocketAddr, quinn::ServerConfig>,
+}
+
+#[cold]
+#[inline(never)]
+fn build_tls_listeners(
+    snapshot: &RuntimeSnapshot,
+    previous: Option<&Prepared>,
+    #[cfg(feature = "http3")] http3_all: bool,
+) -> Result<BuiltTlsListeners> {
+    let mut acceptors = HashMap::new();
+    let mut tls_keys = HashMap::new();
+    #[cfg(feature = "http3")]
+    let mut quic = HashMap::new();
+    for listener in snapshot.listeners.iter().filter(|l| l.tls) {
+        let certificates = snapshot
+            .tls_names(listener.address)
+            .cloned()
+            .unwrap_or_default();
+        #[cfg(feature = "http3")]
+        let h3_enabled = http3_all
+            || snapshot
+                .hosts
+                .iter()
+                .filter(|h| h.listener == listener.address)
+                .flat_map(|h| &h.routes)
+                .any(|r| r.settings.http3);
+        #[cfg(feature = "http3")]
+        let quic_idle_timeout = h3_enabled
+            .then(|| super::h3_tls::derive_max_idle_timeout(snapshot, listener.address, http3_all));
+        #[cfg(not(feature = "http3"))]
+        let quic_idle_timeout: Option<std::time::Duration> = None;
+        let key = tls_key(&certificates.hosts, listener, quic_idle_timeout)?;
+        let prior = previous.filter(|p| p.tls_keys.get(&listener.address) == Some(&key));
+        let acceptor = match prior.and_then(|p| p.acceptors.get(&listener.address)) {
+            Some(acceptor) => acceptor.clone(),
+            None => super::tls::server_acceptor(
+                certificates.clone(),
+                listener,
+                snapshot.acme_state.clone(),
+            )?,
+        };
+        acceptors.insert(listener.address, acceptor);
+        tls_keys.insert(listener.address, key);
+        #[cfg(feature = "http3")]
+        if let Some(idle_timeout) = quic_idle_timeout {
+            let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
+                Some(config) => config.clone(),
+                None => super::h3_tls::config(
+                    certificates,
+                    listener,
+                    idle_timeout,
+                    snapshot.acme_state.clone(),
+                )?,
+            };
+            quic.insert(listener.address, config);
+        }
+    }
+    Ok(BuiltTlsListeners {
+        acceptors,
+        tls_keys,
+        #[cfg(feature = "http3")]
+        quic,
+    })
+}
+
 impl Prepared {
     // Shrinking a reused zone can unlink live entries. Only commit after all
     // fallible preparation, audit and durable history writes have succeeded.
@@ -346,115 +585,18 @@ impl Prepared {
                     {
                         client.clone()
                     } else {
-                        let client_workers =
-                            if transport.protocol == crate::upstream::Protocol::Http1 {
-                                workers
-                            } else {
-                                static H2_WORKERS: std::sync::OnceLock<usize> =
-                                    std::sync::OnceLock::new();
-                                let configured = *H2_WORKERS.get_or_init(|| {
-                                    crate::runtime::env_parse_clamped(
-                                        "RGNIX_UPSTREAM_H2_CLIENT_WORKERS",
-                                        1usize,
-                                        1,
-                                        64,
-                                    )
-                                });
-                                configured.min(workers.max(1))
-                            };
-                        let per_worker_pool = if pool_size == 0 {
-                            0
-                        } else {
-                            (pool_size / client_workers).max(1)
-                        };
-                        let mut builder = Client::builder(TokioExecutor::new());
-                        builder
-                            .pool_timer(TokioTimer::new())
-                            .pool_idle_timeout(settings.keepalive)
-                            .pool_max_idle_per_host(per_worker_pool)
-                            .shared_idle_budget(idle_budget.clone())
-                            .retry_canceled_requests(false)
-                            .http1_max_buf_size(max_buf_size)
-                            .http2_only(transport.protocol == crate::upstream::Protocol::Http2)
-                            .http2_max_header_list_size(max_buf_size.min(u32::MAX as usize) as u32)
-                            .http2_adaptive_window(super::h2_adaptive_window());
-                        if let Some(interval) = super::upstream_h2_keepalive_interval() {
-                            builder
-                                .http2_keep_alive_interval(interval)
-                                .http2_keep_alive_timeout(super::upstream_h2_keepalive_timeout())
-                                .http2_keep_alive_while_idle(
-                                    super::upstream_h2_keepalive_while_idle(),
-                                );
-                        }
-                        if let Some(win) = super::h2_initial_stream_window() {
-                            builder.http2_initial_stream_window_size(win);
-                        }
-                        if let Some(win) = super::h2_initial_conn_window() {
-                            builder.http2_initial_connection_window_size(win);
-                        }
-                        if let Some(frame) = super::h2_max_frame_size() {
-                            builder.http2_max_frame_size(frame);
-                        }
-                        let observer_telemetry = telemetry.clone();
-                        let label = name.clone();
-                        let observed = backend.clone();
-                        let observer: super::inline::Observer = Arc::new(move |reused, elapsed| {
-                            if let Some(metrics) = observed.metrics(&observer_telemetry, &label) {
-                                metrics.connect[usize::from(reused)].observe_duration(elapsed);
-                                return;
-                            }
-                            let label = observer_telemetry.label("backend", &label);
-                            observer_telemetry
-                                .traffic
-                                .upstream_connect
-                                .with_label_values(&[label, if reused { "true" } else { "false" }])
-                                .observe(elapsed.as_secs_f64());
-                        });
-                        builder.connection_observer({
-                            let observer = observer.clone();
-                            move |reused, elapsed| observer(reused, elapsed)
-                        });
-                        let connector = Connector::new(
-                            settings.connect_timeout,
-                            settings.read_timeout,
-                            settings.write_timeout,
+                        build_clients(
+                            &name,
+                            settings,
                             transport,
-                            &backend.backend,
-                            Some(telemetry.clone()),
-                        )?;
-                        let websocket_connector =
-                            if transport.protocol == crate::upstream::Protocol::Auto {
-                                let mut transport = transport.clone();
-                                transport.protocol = crate::upstream::Protocol::Http1;
-                                Some(Connector::new(
-                                    settings.connect_timeout,
-                                    settings.read_timeout,
-                                    settings.write_timeout,
-                                    &transport,
-                                    &backend.backend,
-                                    Some(telemetry.clone()),
-                                )?)
-                            } else {
-                                None
-                            };
-                        Arc::new(Clients {
-                            inline: (0..client_workers).map(|_| OnceLock::new()).collect(),
-                            observer,
-                            idle_budget: idle_budget.clone(),
-                            worker_siblings: worker_siblings[..client_workers].to_vec(),
-                            maximum: per_worker_pool,
-                            keepalive: settings.keepalive,
+                            backend,
+                            pool_size,
+                            workers,
                             max_buf_size,
-                            builder,
-                            connector,
-                            workers: (0..client_workers).map(|_| OnceLock::new()).collect(),
-                            websocket_workers: if websocket_connector.is_some() {
-                                (0..workers).map(|_| OnceLock::new()).collect()
-                            } else {
-                                Vec::new()
-                            },
-                            websocket_connector,
-                        })
+                            &idle_budget,
+                            &worker_siblings,
+                            telemetry,
+                        )?
                     };
                     clients.entry(key).or_insert_with(|| client.clone());
                     targets.insert(
@@ -470,53 +612,8 @@ impl Prepared {
                     .iter()
                     .map(|(name, value)| Ok((name.parse()?, Value::new(value)?)))
                     .collect::<Result<Vec<_>>>()?;
-                let mut plain_blocked: Vec<HeaderName> = request_headers
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                for h in crate::defense::DEFENSE_PROTECTED_HEADERS
-                    .iter()
-                    .chain(crate::proxy::policy::STAINING_HEADERS)
-                {
-                    let hn = HeaderName::from_static(h);
-                    if !plain_blocked.contains(&hn) {
-                        plain_blocked.push(hn);
-                    }
-                }
-                let plain_blocked_trailers = Arc::new(plain_blocked);
-                let mut full_blocked = Vec::new();
-                for h in crate::defense::DEFENSE_PROTECTED_HEADERS
-                    .iter()
-                    .chain(crate::proxy::policy::STAINING_HEADERS)
-                {
-                    full_blocked.push(HeaderName::from_static(h));
-                }
-                if let Some(ext) = &settings.security.external {
-                    for h in &ext.response_headers {
-                        if let Ok(name) = HeaderName::from_bytes(h.as_bytes()) {
-                            full_blocked.push(name);
-                        }
-                    }
-                }
-                for (name, _) in &request_headers {
-                    full_blocked.push(name.clone());
-                }
-                if let Some(gw) = &settings.gateway {
-                    full_blocked.push(HeaderName::from_static("baggage"));
-                    for h in gw
-                        .request_headers
-                        .set
-                        .iter()
-                        .chain(&gw.request_headers.add)
-                        .map(|h| h.name.as_str())
-                        .chain(gw.request_headers.remove.iter().map(String::as_str))
-                    {
-                        if let Ok(name) = HeaderName::from_bytes(h.as_bytes()) {
-                            full_blocked.push(name);
-                        }
-                    }
-                }
-                let full_blocked_trailers = Arc::new(full_blocked);
+                let (plain_blocked_trailers, full_blocked_trailers) =
+                    build_blocked_trailers(settings, &request_headers);
                 let response_headers = settings
                     .response_headers
                     .iter()
@@ -604,55 +701,17 @@ impl Prepared {
                     .collect()
             })
             .collect();
-        let mut acceptors = HashMap::new();
-        let mut tls_keys = HashMap::new();
-        #[cfg(feature = "http3")]
-        let mut quic = HashMap::new();
-        for listener in snapshot.listeners.iter().filter(|l| l.tls) {
-            let certificates = snapshot
-                .tls_names(listener.address)
-                .cloned()
-                .unwrap_or_default();
+        let BuiltTlsListeners {
+            acceptors,
+            tls_keys,
             #[cfg(feature = "http3")]
-            let h3_enabled = http3_all
-                || snapshot
-                    .hosts
-                    .iter()
-                    .filter(|h| h.listener == listener.address)
-                    .flat_map(|h| &h.routes)
-                    .any(|r| r.settings.http3);
+            quic,
+        } = build_tls_listeners(
+            snapshot,
+            previous,
             #[cfg(feature = "http3")]
-            let quic_idle_timeout = h3_enabled.then(|| {
-                super::h3_tls::derive_max_idle_timeout(snapshot, listener.address, http3_all)
-            });
-            #[cfg(not(feature = "http3"))]
-            let quic_idle_timeout: Option<std::time::Duration> = None;
-            let key = tls_key(&certificates.hosts, listener, quic_idle_timeout)?;
-            let prior = previous.filter(|p| p.tls_keys.get(&listener.address) == Some(&key));
-            let acceptor = match prior.and_then(|p| p.acceptors.get(&listener.address)) {
-                Some(acceptor) => acceptor.clone(),
-                None => super::tls::server_acceptor(
-                    certificates.clone(),
-                    listener,
-                    snapshot.acme_state.clone(),
-                )?,
-            };
-            acceptors.insert(listener.address, acceptor);
-            tls_keys.insert(listener.address, key);
-            #[cfg(feature = "http3")]
-            if let Some(idle_timeout) = quic_idle_timeout {
-                let config = match prior.and_then(|p| p.quic.get(&listener.address)) {
-                    Some(config) => config.clone(),
-                    None => super::h3_tls::config(
-                        certificates,
-                        listener,
-                        idle_timeout,
-                        snapshot.acme_state.clone(),
-                    )?,
-                };
-                quic.insert(listener.address, config);
-            }
-        }
+            http3_all,
+        )?;
         let all_zones = zones
             .values()
             .map(|(zone, _)| zone.clone())
@@ -757,12 +816,11 @@ fn tls_key(
             &host.client_auth,
         ))?);
         if let Some(cert) = &host.certificate {
-            let chain: Vec<_> = std::iter::once(&cert.leaf)
-                .chain(cert.chain.iter())
-                .map(|c| c.to_der())
-                .collect::<Result<_, _>>()?;
-            hash.update(serde_json::to_vec(&chain)?);
-            hash.update(cert.key.private_key_to_der()?);
+            hash.update(&cert.leaf_der);
+            for inter in &cert.chain_der {
+                hash.update(inter);
+            }
+            hash.update(&cert.key_pkcs8_der);
         } else {
             hash.update(b"withdrawn");
         }

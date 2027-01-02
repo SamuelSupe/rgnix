@@ -3801,7 +3801,7 @@ fn batch1_batch2_shadow_crud_mcp_graphql_watermarks_kya_multipart_gossip_and_ste
     );
     // Proxy-Authorization Basic replay
     let mut h_pa = http::HeaderMap::new();
-    let b64_pa = openssl::base64::encode_block(format!("user:{tok}").as_bytes());
+    let b64_pa = crate::crypto::base64_encode(format!("user:{tok}").as_bytes());
     h_pa.insert(
         "proxy-authorization",
         format!("Basic {b64_pa}").parse().unwrap(),

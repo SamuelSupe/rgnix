@@ -3,7 +3,6 @@ use crate::security::mtls::{Mode as MMode, Policy as MPol};
 use crate::{certificates::FastMap, model::*, script::decode_base64 as b64};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kube::{ResourceExt, core::DynamicObject as Dyn};
-use openssl::x509::X509;
 use serde_json::{Value as Val, json};
 use std::{collections::*, hash::*, net::SocketAddr as Sa, sync::Arc};
 const CA: &str = "InvalidCACertificateRef";
@@ -330,7 +329,8 @@ fn resolve_frontend_mtls(r: &Res, g: &Dyn, gn: &str, l: &Val, c: &mut Tc<'_>) ->
             _ => None,
         }
         .context(CA)?;
-        let cs = X509::stack_from_pem(pem.as_bytes()).map_err(|_| anyhow!("{CA}"))?;
+        let cs =
+            crate::crypto::parse_pem_certificates(pem.as_bytes()).map_err(|_| anyhow!("{CA}"))?;
         total += cs.len();
         let ok = bundle.len().saturating_add(pem.len()) <= 256 * 1024 && !cs.is_empty();
         ensure!(ok && total <= 64, "{CA}");

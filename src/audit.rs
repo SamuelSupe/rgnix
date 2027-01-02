@@ -137,7 +137,7 @@ impl Audit {
                 let mut obj = serde_json::Map::new();
                 obj.insert(
                     "timestamp".into(),
-                    serde_json::Value::String(k8s_openapi::chrono::Utc::now().to_rfc3339()),
+                    serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
                 );
                 obj.insert(
                     "actor".into(),

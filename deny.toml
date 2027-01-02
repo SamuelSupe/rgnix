@@ -42,6 +42,10 @@ wildcards = "deny"
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
+deny = [
+    { crate = "openssl", reason = "rgnix uses a single pure rustls + aws-lc-rs TLS/crypto stack with zero OpenSSL linkage" },
+    { crate = "openssl-sys", reason = "rgnix uses a single pure rustls + aws-lc-rs TLS/crypto stack with zero OpenSSL linkage" },
+]
 
 [sources]
 # Allow only crates.io and vendored local workspace path patches (vendor/{hyper,hyper-util,h3}).

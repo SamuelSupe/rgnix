@@ -299,10 +299,31 @@ fn prop_b54_b58_backend_selection_pool_key_and_pem_normalization() {
     assert_ne!(t_sni_a.pool_key(), t_sni_b.pool_key());
 
     // B56: Transport::set_identity normalizes PKCS#1 RSA private keys to PKCS#8 PEM.
-    let (cert, pkey, _) =
-        crate::certificates::test_self_signed("client.test", &["client.test"], &[], 30);
-    let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
-    let pkcs1_key = String::from_utf8(pkey.rsa().unwrap().private_key_to_pem().unwrap()).unwrap();
+    let rsa_key = crate::crypto::SigningKey::generate_rsa(2048).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let cert_der = crate::crypto::build_self_signed_cert_der(
+        &crate::crypto::CertBuildParams {
+            common_name: Some("client.test"),
+            dns_sans: &["client.test"],
+            ip_sans: &[],
+            uri_sans: &[],
+            not_before_unix: now - 60,
+            not_after_unix: now + 30 * 86_400,
+            is_ca: false,
+            server_auth: true,
+            client_auth: true,
+            acme_identifier_sha256: None,
+            serial: None,
+        },
+        &rsa_key,
+    )
+    .unwrap();
+    let cert_pem = String::from_utf8(crate::crypto::encode_cert_pem(&cert_der)).unwrap();
+    let pkcs1_key = String::from_utf8(rsa_key.to_rsa_pkcs1_pem().unwrap()).unwrap();
+    assert!(
+        pkcs1_key.contains("BEGIN RSA PRIVATE KEY"),
+        "fixture must start as PKCS#1 RSA PEM"
+    );
     let mut transport = Transport::default();
     transport.set_identity(cert_pem, pkcs1_key).unwrap();
     let (_, stored_key) = transport.identity_pem.as_ref().unwrap();

@@ -262,16 +262,8 @@ async fn serve(
     if let Some(identity) = connection.peer_identity().and_then(|p| {
         p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
             .ok()
-    }) && let Some(leaf) = identity.first()
-    {
-        let mut chain = openssl::stack::Stack::new()?;
-        for cert in identity.iter().skip(1) {
-            chain.push(openssl::x509::X509::from_der(cert.as_ref())?)?;
-        }
-        state.client_certificate = Some(Arc::new(crate::security::mtls::Peer::new(
-            openssl::x509::X509::from_der(leaf.as_ref())?,
-            chain,
-        )));
+    }) {
+        state.client_certificate = crate::security::mtls::Peer::from_rustls_certs(&identity);
     }
     if let Some(host) = tls_host
         && !host.client_auth.authorize(
@@ -979,11 +971,11 @@ async fn h3_control_stream_handles_many_priority_update_and_interleaved_grease_a
 #[tokio::test]
 async fn h3_build_times_out_under_uni_stream_starvation_and_releases_handshake_slot()
 -> anyhow::Result<()> {
-    let (cert, key, _) = crate::certificates::test_self_signed("localhost", &["localhost"], &[], 7);
+    let (cert, _key, model_cert) =
+        crate::certificates::test_self_signed("localhost", &["localhost"], &[], 7);
     let cert_der = rustls::pki_types::CertificateDer::from(cert.to_der()?);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der)?;
-    let model_cert = model::Certificate::from_parts(cert, vec![], key);
     let addr: std::net::SocketAddr = "127.0.0.1:443".parse()?;
     let listener_cfg = model::Listener {
         address: addr,

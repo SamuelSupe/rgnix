@@ -389,7 +389,7 @@ fn prepare(request: &Request<Incoming>) -> anyhow::Result<Vec<u8>> {
     while encoded.len() % 4 != 0 {
         encoded.push('=');
     }
-    let decoded = openssl::base64::decode_block(&encoded)?;
+    let decoded = crate::crypto::base64_decode(&encoded)?;
     anyhow::ensure!(decoded.len() % 6 == 0, "invalid settings frame");
     // Pre-validate RFC 9113 §6.5.2 HTTP/2 SETTINGS bounds before committing 101.
     for chunk in decoded.as_chunks::<6>().0 {

@@ -9,6 +9,7 @@ mod service;
 mod shared;
 #[cfg(test)]
 mod tests;
+pub mod tls;
 pub mod tunables;
 
 pub use budget::{RequestBudget, RequestPermit};

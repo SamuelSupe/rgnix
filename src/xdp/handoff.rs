@@ -533,6 +533,7 @@ pub fn cidrs_overlap(a: IpNet, b: IpNet) -> bool {
     }
 }
 
+#[cfg(feature = "xdp")]
 pub fn validate_ban_request(
     cidr_str: &str,
     ttl_secs: u64,
@@ -552,6 +553,7 @@ pub fn validate_ban_request(
     validate_ban_request_with_opt_in(cidr_str, ttl_secs, cfg, scope, &opted_in_private)
 }
 
+#[cfg(feature = "xdp")]
 fn validate_ban_request_with_opt_in(
     cidr_str: &str,
     ttl_secs: u64,
@@ -655,7 +657,7 @@ pub(crate) fn proc_status_has_group(status_text: &str, target_gid: u32) -> bool 
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "xdp"))]
 pub mod ban_server {
     use super::super::{
         management::{HeadRead, read_http_head, write_http_reply},

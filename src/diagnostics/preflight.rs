@@ -173,10 +173,9 @@ fn certificate_ids(snapshot: &RuntimeSnapshot) -> Vec<(String, String)> {
         .map(|c| {
             (
                 format!("{}|{}", c.listener, c.name),
-                c.certificate
-                    .as_ref()
-                    .and_then(|c| c.leaf.to_der().ok())
-                    .map_or(String::new(), |der| format!("{:x}", Sha256::digest(der))),
+                c.certificate.as_ref().map_or(String::new(), |c| {
+                    c.leaf_sha256().iter().map(|b| format!("{b:02x}")).collect()
+                }),
             )
         })
         .collect()
@@ -196,6 +195,7 @@ impl Admin {
         let Ok(_permit) = self.shared.simulations.try_acquire() else {
             return (429, json!({"error":"preflight budget exhausted"}));
         };
+        #[cfg(feature = "kubernetes")]
         async fn run_namespaced<T, F>(
             session: &mut ServerSession,
             principal: &auth::Principal,
@@ -231,6 +231,12 @@ impl Admin {
             }
         }
         if session.req_header().uri.path() == "/v1/validate-gateway" {
+            #[cfg(not(feature = "kubernetes"))]
+            return (
+                501,
+                json!({"error":"Gateway preflight requires building with --features kubernetes"}),
+            );
+            #[cfg(feature = "kubernetes")]
             return run_namespaced(
                 session,
                 principal,
@@ -254,6 +260,12 @@ impl Admin {
             .await;
         }
         if session.req_header().uri.path() == "/v1/validate-ingress" {
+            #[cfg(not(feature = "kubernetes"))]
+            return (
+                501,
+                json!({"error":"Ingress preflight requires building with --features kubernetes"}),
+            );
+            #[cfg(feature = "kubernetes")]
             return run_namespaced(
                 session,
                 principal,

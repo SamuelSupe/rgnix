@@ -1,9 +1,7 @@
 use crate::model::{Certificate, TlsHost};
 use anyhow::{Result, ensure};
-use openssl::asn1::Asn1Time;
 use std::{
     borrow::Cow,
-    cmp::Ordering,
     collections::{BTreeMap, HashMap, hash_map::RandomState},
     hash::{BuildHasher, Hasher},
     net::{IpAddr, SocketAddr},
@@ -218,72 +216,71 @@ impl TlsHosts {
     }
 }
 
-fn asn1_time_to_unix(time: &openssl::asn1::Asn1TimeRef) -> Option<i64> {
-    let epoch = Asn1Time::from_unix(0).ok()?;
-    let diff = epoch.diff(time).ok()?;
-    i64::from(diff.days)
-        .checked_mul(86400)?
-        .checked_add(i64::from(diff.secs))
-}
-
 impl Certificate {
-    pub(crate) fn from_parts(
-        leaf: openssl::x509::X509,
-        chain: Vec<openssl::x509::X509>,
-        key: openssl::pkey::PKey<openssl::pkey::Private>,
-    ) -> Self {
-        let not_before_unix = asn1_time_to_unix(leaf.not_before());
-        let not_after_unix = asn1_time_to_unix(leaf.not_after());
-        Self {
-            leaf,
-            chain,
-            key,
-            not_before_unix,
-            not_after_unix,
-        }
-    }
-
     pub fn parse(cert: &[u8], key: &[u8]) -> Result<Self> {
-        let mut chain = openssl::x509::X509::stack_from_pem(cert)?;
-        ensure!(!chain.is_empty(), "empty certificate chain");
-        let leaf = chain.remove(0);
-        let key = openssl::pkey::PKey::private_key_from_pem(key)?;
+        let mut chain_der = crate::crypto::parse_pem_certificates(cert)?;
+        ensure!(!chain_der.is_empty(), "empty certificate chain");
+        let leaf_der = chain_der.remove(0);
+        let parsed = crate::crypto::parse_x509_der(&leaf_der)?;
+        let signing_key = crate::crypto::SigningKey::from_pem(key)?;
         ensure!(
-            leaf.public_key()?.public_eq(&key),
+            parsed.spki_der == signing_key.spki_der(),
             "certificate and private key do not match"
         );
-        let cert = Self::from_parts(leaf, chain, key);
+        let not_before_unix = Some(parsed.not_before_unix);
+        let not_after_unix = Some(parsed.not_after_unix);
+        let cert = Self {
+            leaf_der,
+            chain_der,
+            key_pkcs8_der: signing_key.pkcs8_der().to_vec(),
+            parsed,
+            not_before_unix,
+            not_after_unix,
+        };
         cert.valid_time()?;
         Ok(cert)
     }
+
+    pub(crate) fn leaf_sha256(&self) -> [u8; 32] {
+        self.parsed.sha256
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leaf_pem(&self) -> Vec<u8> {
+        crate::crypto::encode_cert_pem(&self.leaf_der)
+    }
+
+    pub(crate) fn key_pkcs8_pem(&self) -> String {
+        pem::encode(&pem::Pem::new("PRIVATE KEY", self.key_pkcs8_der.clone()))
+    }
+
+    pub(crate) fn to_rustls_certified_key(
+        &self,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> Result<Arc<rustls::sign::CertifiedKey>> {
+        let chain = std::iter::once(&self.leaf_der)
+            .chain(self.chain_der.iter())
+            .cloned()
+            .map(rustls::pki_types::CertificateDer::from)
+            .collect::<Vec<_>>();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(self.key_pkcs8_der.clone()),
+        );
+        let signing = provider.key_provider.load_private_key(key)?;
+        Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, signing)))
+    }
+
     pub(crate) const NOT_BEFORE_SKEW_LEEWAY_SECS: i64 = 60;
 
     #[inline]
     pub(crate) fn valid_time_at(&self, now_unix: i64) -> Result<()> {
-        if let (Some(not_before), Some(not_after)) = (self.not_before_unix, self.not_after_unix) {
-            ensure!(
-                not_before <= now_unix.saturating_add(Self::NOT_BEFORE_SKEW_LEEWAY_SECS),
-                "certificate is not yet valid"
-            );
-            ensure!(not_after > now_unix, "certificate has expired");
-            return Ok(());
-        }
-        self.valid_time_openssl(now_unix)
-    }
-
-    #[cold]
-    fn valid_time_openssl(&self, now_unix: i64) -> Result<()> {
-        let now = Asn1Time::from_unix(now_unix)?;
-        let not_before_cutoff =
-            Asn1Time::from_unix(now_unix.saturating_add(Self::NOT_BEFORE_SKEW_LEEWAY_SECS))?;
+        let not_before = self.not_before_unix.unwrap_or(self.parsed.not_before_unix);
+        let not_after = self.not_after_unix.unwrap_or(self.parsed.not_after_unix);
         ensure!(
-            self.leaf.not_before().compare(&not_before_cutoff)? != Ordering::Greater,
+            not_before <= now_unix.saturating_add(Self::NOT_BEFORE_SKEW_LEEWAY_SECS),
             "certificate is not yet valid"
         );
-        ensure!(
-            self.leaf.not_after().compare(&now)? == Ordering::Greater,
-            "certificate has expired"
-        );
+        ensure!(not_after > now_unix, "certificate has expired");
         Ok(())
     }
 
@@ -291,47 +288,32 @@ impl Certificate {
     pub fn valid_time(&self) -> Result<()> {
         self.valid_time_at(crate::proxy::hyper::io::coarse_unix_secs())
     }
+
     pub fn expires_at(&self) -> Result<i64> {
-        if let Some(na) = self.not_after_unix {
-            return Ok(na);
-        }
-        let diff = Asn1Time::from_unix(0)?.diff(self.leaf.not_after())?;
-        Ok(i64::from(diff.days) * 86400 + i64::from(diff.secs))
+        Ok(self.not_after_unix.unwrap_or(self.parsed.not_after_unix))
     }
+
     pub fn matches_name(&self, name: &str) -> bool {
         if name.is_empty() || name == "_" {
             return true;
         }
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         let ip = name.parse::<IpAddr>().ok();
-        if let Some(san) = self.leaf.subject_alt_names() {
-            let relevant = san
-                .iter()
-                .any(|entry| entry.dnsname().is_some() || entry.ipaddress().is_some());
-            if relevant {
-                return san.iter().any(|entry| {
-                    if let Some(ip) = ip {
-                        return entry.ipaddress().is_some_and(|bytes| match ip {
-                            IpAddr::V4(ip) => bytes == ip.octets(),
-                            IpAddr::V6(ip) => bytes == ip.octets(),
-                        });
-                    }
-                    entry.dnsname().is_some_and(|dns| dns_match(dns, &name))
-                });
+        let has_dns_or_ip_san = !self.parsed.dns_sans.is_empty() || !self.parsed.ip_sans.is_empty();
+        if has_dns_or_ip_san {
+            if let Some(ip) = ip {
+                return self.parsed.ip_sans.contains(&ip);
             }
+            return self.parsed.dns_sans.iter().any(|dns| dns_match(dns, &name));
         }
         ip.is_none()
             && self
-                .leaf
-                .subject_name()
-                .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-                .any(|entry| {
-                    entry
-                        .data()
-                        .to_string()
-                        .is_ok_and(|cn| dns_match(&cn, &name))
-                })
+                .parsed
+                .common_names
+                .iter()
+                .any(|cn| dns_match(cn, &name))
     }
+
     pub fn validate_name(&self, name: &str) -> Result<()> {
         ensure!(
             self.matches_name(name),
@@ -339,12 +321,21 @@ impl Certificate {
         );
         Ok(())
     }
+
     pub fn diagnostic(&self, name: &str) -> serde_json::Value {
         let expires = self.expires_at().ok();
-        let now = k8s_openapi::chrono::Utc::now().timestamp();
-        serde_json::json!({"not_before":self.leaf.not_before().to_string(),"not_after":self.leaf.not_after().to_string(),"expires_at":expires,"valid":self.valid_time().is_ok() && self.matches_name(name),"hostname_matches":self.matches_name(name),"expiring_soon":expires.is_some_and(|t| t-now <= 14*86400)})
+        let now = chrono::Utc::now().timestamp();
+        serde_json::json!({
+            "not_before": self.parsed.not_before_str,
+            "not_after": self.parsed.not_after_str,
+            "expires_at": expires,
+            "valid": self.valid_time().is_ok() && self.matches_name(name),
+            "hostname_matches": self.matches_name(name),
+            "expiring_soon": expires.is_some_and(|t| t - now <= 14 * 86400)
+        })
     }
 }
+
 fn dns_match(pattern: &str, name: &str) -> bool {
     let pattern = pattern.to_ascii_lowercase();
     pattern == name
@@ -357,52 +348,62 @@ fn dns_match(pattern: &str, name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct TestCert(pub Vec<u8>);
+
+#[cfg(test)]
+impl TestCert {
+    pub fn to_pem(&self) -> Result<Vec<u8>> {
+        Ok(crate::crypto::encode_cert_pem(&self.0))
+    }
+
+    pub fn to_der(&self) -> Result<Vec<u8>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct TestKey(pub crate::crypto::SigningKey);
+
+#[cfg(test)]
+impl TestKey {
+    pub fn private_key_to_pem_pkcs8(&self) -> Result<Vec<u8>> {
+        Ok(self.0.to_pkcs8_pem())
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_self_signed(
     cn: &str,
     dns_sans: &[&str],
     ip_sans: &[&str],
     valid_days: u32,
-) -> (
-    openssl::x509::X509,
-    openssl::pkey::PKey<openssl::pkey::Private>,
-    Certificate,
-) {
-    let key = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
-    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", cn).unwrap();
-    let name = name.build();
-    let mut builder = openssl::x509::X509::builder().unwrap();
-    builder.set_version(2).unwrap();
-    builder.set_subject_name(&name).unwrap();
-    builder.set_issuer_name(&name).unwrap();
-    builder.set_pubkey(&key).unwrap();
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::days_from_now(valid_days).unwrap())
-        .unwrap();
-    if !dns_sans.is_empty() || !ip_sans.is_empty() {
-        let mut san = openssl::x509::extension::SubjectAlternativeName::new();
-        for dns in dns_sans {
-            san.dns(dns);
-        }
-        for ip in ip_sans {
-            san.ip(ip);
-        }
-        let ext = san.build(&builder.x509v3_context(None, None)).unwrap();
-        builder.append_extension(ext).unwrap();
-    }
-    builder
-        .sign(&key, openssl::hash::MessageDigest::sha256())
-        .unwrap();
-    let cert = builder.build();
-    let model = Certificate::parse(
-        &cert.to_pem().unwrap(),
-        &key.private_key_to_pem_pkcs8().unwrap(),
+) -> (TestCert, TestKey, Certificate) {
+    let key = crate::crypto::SigningKey::generate_p256().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let ips: Vec<IpAddr> = ip_sans.iter().map(|s| s.parse().unwrap()).collect();
+    let der = crate::crypto::build_self_signed_cert_der(
+        &crate::crypto::CertBuildParams {
+            common_name: Some(cn),
+            dns_sans,
+            ip_sans: &ips,
+            uri_sans: &[],
+            not_before_unix: now - 60,
+            not_after_unix: now + i64::from(valid_days) * 86_400,
+            is_ca: false,
+            server_auth: true,
+            client_auth: true,
+            acme_identifier_sha256: None,
+            serial: None,
+        },
+        &key,
     )
     .unwrap();
-    (cert, key, model)
+    let cert_pem = crate::crypto::encode_cert_pem(&der);
+    let key_pem = key.to_pkcs8_pem();
+    let model = Certificate::parse(&cert_pem, &key_pem).unwrap();
+    (TestCert(der), TestKey(key), model)
 }
 
 #[cfg(test)]
@@ -410,23 +411,25 @@ mod tests {
     use super::*;
 
     fn cert_with_unix_window(not_before_offset: i64, not_after_offset: i64) -> Result<Certificate> {
-        let now = k8s_openapi::chrono::Utc::now().timestamp();
-        let key = openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048)?)?;
-        let mut name = openssl::x509::X509NameBuilder::new()?;
-        name.append_entry_by_text("CN", "skew.test")?;
-        let name = name.build();
-        let mut builder = openssl::x509::X509::builder()?;
-        builder.set_version(2)?;
-        builder.set_subject_name(&name)?;
-        builder.set_issuer_name(&name)?;
-        builder.set_pubkey(&key)?;
-        let not_before = Asn1Time::from_unix(now + not_before_offset)?;
-        let not_after = Asn1Time::from_unix(now + not_after_offset)?;
-        builder.set_not_before(&not_before)?;
-        builder.set_not_after(&not_after)?;
-        builder.sign(&key, openssl::hash::MessageDigest::sha256())?;
-        let cert = builder.build();
-        Certificate::parse(&cert.to_pem()?, &key.private_key_to_pem_pkcs8()?)
+        let now = chrono::Utc::now().timestamp();
+        let key = crate::crypto::SigningKey::generate_p256()?;
+        let der = crate::crypto::build_self_signed_cert_der(
+            &crate::crypto::CertBuildParams {
+                common_name: Some("skew.test"),
+                dns_sans: &["skew.test"],
+                ip_sans: &[],
+                uri_sans: &[],
+                not_before_unix: now + not_before_offset,
+                not_after_unix: now + not_after_offset,
+                is_ca: false,
+                server_auth: true,
+                client_auth: false,
+                acme_identifier_sha256: None,
+                serial: None,
+            },
+            &key,
+        )?;
+        Certificate::parse(&crate::crypto::encode_cert_pem(&der), &key.to_pkcs8_pem())
     }
 
     #[test]

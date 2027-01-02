@@ -295,7 +295,7 @@ impl hyper::rt::Write for RlsIo {
 
 #[derive(Clone)]
 struct RlsConnector {
-    tls: Option<(String, openssl::ssl::SslConnector)>,
+    tls: Option<(String, tls::TlsConnector)>,
 }
 
 impl Service<Uri> for RlsConnector {
@@ -1164,29 +1164,40 @@ mod tests {
 
     #[tokio::test]
     async fn envoy_rls_client_supports_https_tls_with_custom_ca() {
-        use openssl::ssl::{AlpnError, SslAcceptor, SslMethod};
-
-        let (cert, key, _) =
+        let (cert, _, model_cert) =
             crate::certificates::test_self_signed("127.0.0.1", &[], &["127.0.0.1"], 1);
         let ca_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
 
-        let mut acc_b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        acc_b.set_certificate(&cert).unwrap();
-        acc_b.set_private_key(&key).unwrap();
-        acc_b.set_alpn_select_callback(|_, offered| {
-            openssl::ssl::select_next_proto(b"\x02h2", offered).ok_or(AlpnError::NOACK)
-        });
-        let acceptor = acc_b.build();
+        let provider = crate::tls_policy::TlsPolicy::default()
+            .rustls_provider()
+            .unwrap();
+        let certified = model_cert.to_rustls_certified_key(&provider).unwrap();
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(certified)));
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let srv_cfg = Arc::new(srv_cfg);
+
+        #[derive(Debug)]
+        struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for FixedCert {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let acc = acceptor.clone();
+                let cfg = srv_cfg.clone();
                 tokio::spawn(async move {
-                    if let Ok(ssl) = openssl::ssl::Ssl::new(acc.context())
-                        && let Ok(tls) = tls::accept_ssl(ssl, stream, Duration::from_secs(5)).await
-                    {
+                    if let Ok(tls) = tls::accept_rustls(cfg, stream, Duration::from_secs(5)).await {
                         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                             .serve_connection(
                                 TokioIo::new(tls),

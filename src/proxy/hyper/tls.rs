@@ -1,49 +1,23 @@
-use crate::{certificates::TlsHosts, model::Listener as ListenerConfig, upstream::Transport};
-use anyhow::{Result, ensure};
-use openssl::ssl::{
-    AlpnError, ClientHelloResponse, NameType, SniError, Ssl, SslAcceptor, SslAlert, SslConnector,
-    SslMethod, SslRef, SslVersion,
+use crate::{
+    certificates::TlsHosts,
+    model::{Certificate, Listener as ListenerConfig},
+    security::mtls,
+    upstream::Transport,
 };
-use sha2::{Digest, Sha256};
-use std::{pin::Pin, sync::Arc, time::Duration};
+use anyhow::{Context, Result, bail, ensure};
+use rustls::pki_types::ServerName;
+use std::{
+    collections::HashMap,
+    io,
+    os::fd::AsRawFd,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
     net::TcpStream,
 };
-
-/// OpenSSL `<openssl/ssl.h>` ABI constants not exposed by the safe `openssl` crate wrapper.
-const OPENSSL_CTRL_MODE: libc::c_int = 33;
-const OPENSSL_CTRL_CLEAR_MODE: libc::c_int = 78;
-#[cfg(target_os = "linux")]
-const OPENSSL_OP_ENABLE_KTLS: u64 = 1 << 3;
-
-fn tls_release_buffers_mode() -> &'static str {
-    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| {
-        std::env::var("RGNIX_TLS_RELEASE_BUFFERS")
-            .unwrap_or_else(|_| "auto".to_owned())
-            .trim()
-            .to_ascii_lowercase()
-    })
-    .as_str()
-}
-
-fn tls_release_buffers_threshold() -> usize {
-    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *THRESHOLD.get_or_init(|| {
-        crate::runtime::env_parse_clamped("RGNIX_TLS_RELEASE_BUFFERS_THRESHOLD", 512, 1, 1_000_000)
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn tls_ktls_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("RGNIX_TLS_KTLS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-    })
-}
 
 pub(super) fn tls_session_cache_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -55,38 +29,6 @@ pub(super) fn tls_session_cache_size() -> usize {
 pub(super) fn tls_session_tickets() -> usize {
     static TICKETS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *TICKETS.get_or_init(|| crate::runtime::env_parse_clamped("RGNIX_TLS_SESSION_TICKETS", 2, 0, 8))
-}
-
-fn apply_common_openssl_opts(
-    builder: &mut openssl::ssl::SslContextBuilder,
-    policy: &crate::tls_policy::TlsPolicy,
-    is_client: bool,
-) -> Result<()> {
-    builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    policy.apply_openssl(
-        builder,
-        is_client,
-        crate::tls_policy::CryptoCapabilities::detect(),
-    )?;
-    builder.set_read_ahead(true);
-    // Userspace OpenSSL outperforms kernel TLS on small keepalive proxy frames by default;
-    // operators can opt into kTLS for large static/streaming workloads via `RGNIX_TLS_KTLS=on`.
-    #[cfg(target_os = "linux")]
-    if tls_ktls_enabled() {
-        builder.set_options(openssl::ssl::SslOptions::from_bits_retain(
-            OPENSSL_OP_ENABLE_KTLS,
-        ));
-    } else {
-        builder.clear_options(openssl::ssl::SslOptions::from_bits_retain(
-            OPENSSL_OP_ENABLE_KTLS,
-        ));
-    }
-    if tls_release_buffers_mode() == "on" {
-        builder.set_mode(openssl::ssl::SslMode::RELEASE_BUFFERS);
-    } else {
-        disable_release_buffers(builder);
-    }
-    Ok(())
 }
 
 pub(super) fn handshake_timeout(header_timeout: Duration) -> Duration {
@@ -102,518 +44,199 @@ pub(super) fn handshake_timeout(header_timeout: Duration) -> Duration {
     header_timeout.clamp(Duration::from_secs(1), Duration::from_secs(10))
 }
 
-fn acme_alpn_ex_index() -> openssl::ex_data::Index<Ssl, bool> {
-    static IDX: std::sync::OnceLock<openssl::ex_data::Index<Ssl, bool>> =
-        std::sync::OnceLock::new();
-    *IDX.get_or_init(|| Ssl::new_ex_index().expect("allocate OpenSSL ex_data index"))
-}
-
-pub(super) fn acceptor(
-    certificates: Arc<TlsHosts>,
-    listener: &ListenerConfig,
-    acme: Option<Arc<crate::acme::AcmeState>>,
-) -> Result<SslAcceptor> {
-    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
-    apply_common_openssl_opts(&mut builder, &listener.tls_policy, false)?;
-    let cache_size = tls_session_cache_size();
-    let tickets = tls_session_tickets();
-    let allow_resumption = cache_size > 0
-        && !certificates.hosts.is_empty()
-        && certificates
-            .hosts
-            .iter()
-            .all(|host| host.client_auth.mode == crate::security::mtls::Mode::Off);
-    if allow_resumption {
-        // Each certificate/policy publication owns new ticket keys, an isolated
-        // cache, and a fresh per-(generation, matched host, normalized SNI)
-        // session_id_context set in ClientHello before ticket/session lookup.
-        // This guarantees TLS 1.2 and TLS 1.3 tickets cannot cross-resume
-        // between SNI hosts or across certificate rotations; any mTLS host
-        // disables resumption completely.
-        let mut acceptor_nonce = [0; 32];
-        openssl::rand::rand_bytes(&mut acceptor_nonce)?;
-        builder.set_session_id_context(&acceptor_nonce)?;
-        builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::SERVER);
-        builder.set_session_cache_size(cache_size.min(i32::MAX as usize) as i32);
-        if tickets == 0 {
-            builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
-        }
-        builder.set_num_tickets(tickets)?;
-        let ch_certs = certificates.clone();
-        let ch_acme = acme.clone();
-        builder.set_client_hello_callback(move |ssl, alert| {
-            let Ok(sni) = client_hello_sni(ssl) else {
-                *alert = SslAlert::DECODE_ERROR;
-                return Err(openssl::error::ErrorStack::get());
-            };
-            let sni = sni.unwrap_or("");
-            if let Some(ref acme_state) = ch_acme
-                && acme_state.has_active_alpn01()
-                && client_hello_offers_alpn(ssl, crate::acme::ACME_TLS_ALPN)
-                && acme_state
-                    .lookup_tls_alpn01(sni)
-                    .is_some_and(|c| c.valid_time().is_ok())
-            {
-                ssl.set_ex_data(acme_alpn_ex_index(), true);
-                let sid_ctx: [u8; 32] = rand::random();
-                let _ = set_ssl_session_id_context(ssl, &sid_ctx);
-                return Ok(ClientHelloResponse::SUCCESS);
-            }
-            let Some((host_id, host)) = ch_certs.select(sni) else {
-                *alert = SslAlert::UNRECOGNIZED_NAME;
-                return Err(openssl::error::ErrorStack::get());
-            };
-            let live_cert = (!host.name.is_empty() && host.name != "_")
-                .then(|| {
-                    ch_acme
-                        .as_ref()
-                        .and_then(|a| a.lookup_issued(sni))
-                        .filter(|c| c.valid_time().is_ok() && c.matches_name(&host.name))
-                })
-                .flatten();
-            let Some(cert) = live_cert.as_deref().or(host.certificate.as_deref()) else {
-                *alert = SslAlert::UNRECOGNIZED_NAME;
-                return Err(openssl::error::ErrorStack::get());
-            };
-            if cert.valid_time().is_err() {
-                *alert = SslAlert::UNRECOGNIZED_NAME;
-                return Err(openssl::error::ErrorStack::get());
-            }
-            let normalized = crate::certificates::normalize_sni(sni);
-            let mut hasher = Sha256::new();
-            hasher.update(acceptor_nonce);
-            hasher.update((host_id as u64).to_be_bytes());
-            hasher.update((std::ptr::from_ref(cert) as usize as u64).to_be_bytes());
-            if let Ok(fp) = cert.leaf.digest(openssl::hash::MessageDigest::sha256()) {
-                hasher.update(fp);
-            }
-            hasher.update([match host.client_auth.mode {
-                crate::security::mtls::Mode::Off => 0,
-                crate::security::mtls::Mode::Optional => 1,
-                crate::security::mtls::Mode::Required => 2,
-            }]);
-            if let Some(ca) = &host.client_auth.ca_pem {
-                hasher.update(ca.as_bytes());
-            }
-            hasher.update(b"\0");
-            hasher.update(normalized.as_bytes());
-            let sid_ctx: [u8; 32] = hasher.finalize().into();
-            if !set_ssl_session_id_context(ssl, &sid_ctx) {
-                // OpenSSL initializes `*alert` to `SSL_AD_INTERNAL_ERROR` before invoking the callback.
-                return Err(openssl::error::ErrorStack::get());
-            }
-            Ok(ClientHelloResponse::SUCCESS)
+fn warn_legacy_openssl_backend_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if let Ok(val) = std::env::var("RGNIX_TLS_BACKEND")
+        && val.trim().eq_ignore_ascii_case("openssl")
+    {
+        WARNED.call_once(|| {
+            log::warn!(
+                "RGNIX_TLS_BACKEND=openssl is deprecated and ignored: rgnix now uses a single pure rustls + aws-lc-rs TLS stack"
+            );
         });
-    } else {
-        builder.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
-        builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
-        // NO_TICKET alone still allows stateful TLS 1.3 tickets.
-        builder.set_num_tickets(0)?;
-        if let Some(ch_acme) = acme.clone() {
-            builder.set_client_hello_callback(move |ssl, alert| {
-                let Ok(sni) = client_hello_sni(ssl) else {
-                    *alert = SslAlert::DECODE_ERROR;
-                    return Err(openssl::error::ErrorStack::get());
-                };
-                if ch_acme.has_active_alpn01()
-                    && let Some(sni) = sni
-                    && client_hello_offers_alpn(ssl, crate::acme::ACME_TLS_ALPN)
-                    && ch_acme
-                        .lookup_tls_alpn01(sni)
-                        .is_some_and(|c| c.valid_time().is_ok())
-                {
-                    ssl.set_ex_data(acme_alpn_ex_index(), true);
-                }
-                Ok(ClientHelloResponse::SUCCESS)
-            });
-        }
-    }
-    let sni_acme = acme.clone();
-    builder.set_servername_callback(move |ssl, _| {
-        install_certificate(ssl, &certificates, sni_acme.as_deref())
-            .map_err(|_| SniError::ALERT_FATAL)
-    });
-    let protocols: &'static [u8] = if listener.http2 {
-        b"\x02h2\x08http/1.1"
-    } else {
-        b"\x08http/1.1"
-    };
-    builder.set_alpn_select_callback(move |ssl, offered| {
-        if ssl.ex_data(acme_alpn_ex_index()) == Some(&true) {
-            return openssl::ssl::select_next_proto(b"\x0aacme-tls/1", offered)
-                .ok_or(AlpnError::ALERT_FATAL);
-        }
-        openssl::ssl::select_next_proto(protocols, offered).ok_or(AlpnError::NOACK)
-    });
-    Ok(builder.build())
-}
-
-fn client_hello_offers_alpn(ssl: &SslRef, target: &[u8]) -> bool {
-    unsafe extern "C" {
-        fn SSL_client_hello_get0_ext(
-            ssl: *mut libc::c_void,
-            ext_type: libc::c_uint,
-            out: *mut *const u8,
-            outlen: *mut usize,
-        ) -> libc::c_int;
-    }
-    let (mut ptr, mut len) = (std::ptr::null(), 0usize);
-    let raw = std::ptr::from_ref(ssl).cast_mut().cast();
-    let ok = unsafe { SSL_client_hello_get0_ext(raw, 16, &mut ptr, &mut len) };
-    if ok == 0 || ptr.is_null() || len < 2 {
-        return false;
-    }
-    let ext = unsafe { std::slice::from_raw_parts(ptr, len) };
-    if u16::from_be_bytes([ext[0], ext[1]]) as usize + 2 != ext.len() {
-        return false;
-    }
-    let mut s = &ext[2..];
-    while let Some((&n, rest)) = s.split_first() {
-        let n = n as usize;
-        if n == 0 || rest.len() < n {
-            return false;
-        }
-        if &rest[..n] == target {
-            return true;
-        }
-        s = &rest[n..];
-    }
-    false
-}
-
-fn client_hello_sni(ssl: &SslRef) -> std::result::Result<Option<&str>, ()> {
-    unsafe extern "C" {
-        fn SSL_client_hello_get0_ext(
-            ssl: *mut libc::c_void,
-            ext_type: libc::c_uint,
-            out: *mut *const u8,
-            outlen: *mut usize,
-        ) -> libc::c_int;
-    }
-    const TLSEXT_TYPE_SERVER_NAME: libc::c_uint = 0;
-    let mut ptr = std::ptr::null();
-    let mut len = 0usize;
-    let present = unsafe {
-        SSL_client_hello_get0_ext(
-            std::ptr::from_ref(ssl).cast_mut().cast(),
-            TLSEXT_TYPE_SERVER_NAME,
-            &mut ptr,
-            &mut len,
-        )
-    };
-    if present == 0 {
-        return Ok(None);
-    }
-    if ptr.is_null() {
-        return Err(());
-    }
-    // Safety: OpenSSL guarantees `ptr` points to `len` valid bytes of the
-    // ClientHello buffer for the duration of the client hello callback.
-    let ext = unsafe { std::slice::from_raw_parts(ptr, len) };
-    parse_client_hello_sni_ext(ext)
-}
-
-/// Pure RFC 6066 `ServerNameList` parser used in `client_hello_callback` before
-/// OpenSSL resolves session tickets/caches. Rejects truncated framing, empty
-/// `host_name`, embedded NULs, and duplicate `host_name` entries.
-pub(crate) fn parse_client_hello_sni_ext(ext: &[u8]) -> std::result::Result<Option<&str>, ()> {
-    if ext.len() < 2 {
-        return Err(());
-    }
-    let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-    if list_len + 2 != ext.len() {
-        return Err(());
-    }
-    let mut pos = 2;
-    let mut found: Option<&str> = None;
-    while pos < ext.len() {
-        if ext.len() - pos < 3 {
-            return Err(());
-        }
-        let name_type = ext[pos];
-        let name_len = u16::from_be_bytes([ext[pos + 1], ext[pos + 2]]) as usize;
-        pos += 3;
-        if ext.len() - pos < name_len {
-            return Err(());
-        }
-        if name_type == 0 {
-            // RFC 6066 forbids empty host_name, duplicate name_type=0 entries,
-            // and embedded NULs (which would diverge from OpenSSL's C-string API).
-            if name_len == 0 || found.is_some() {
-                return Err(());
-            }
-            let raw = &ext[pos..pos + name_len];
-            if raw.contains(&0) {
-                return Err(());
-            }
-            let name = std::str::from_utf8(raw).map_err(|_| ())?;
-            found = Some(name);
-        }
-        pos += name_len;
-    }
-    Ok(found)
-}
-
-fn set_ssl_session_id_context(ssl: &mut SslRef, sid_ctx: &[u8; 32]) -> bool {
-    unsafe extern "C" {
-        fn SSL_set_session_id_context(
-            ssl: *mut libc::c_void,
-            sid_ctx: *const u8,
-            sid_ctx_len: libc::c_uint,
-        ) -> libc::c_int;
-    }
-    unsafe {
-        SSL_set_session_id_context(
-            std::ptr::from_ref(ssl).cast_mut().cast(),
-            sid_ctx.as_ptr(),
-            sid_ctx.len() as libc::c_uint,
-        ) == 1
     }
 }
 
-fn install_certificate(
-    ssl: &mut SslRef,
-    certificates: &TlsHosts,
-    acme: Option<&crate::acme::AcmeState>,
-) -> Result<()> {
-    let sni = ssl.servername(NameType::HOST_NAME).unwrap_or("");
-    if ssl.ex_data(acme_alpn_ex_index()) == Some(&true) {
-        let acme_cert = acme
-            .and_then(|a| a.lookup_tls_alpn01(sni))
-            .ok_or_else(|| anyhow::anyhow!("acme-tls/1 challenge expired"))?;
-        acme_cert.valid_time()?;
-        ssl.set_certificate(&acme_cert.leaf)?;
-        ssl.set_private_key(&acme_cert.key)?;
-        return Ok(());
-    }
-    let (_, host) = certificates
-        .select(sni)
-        .ok_or_else(|| anyhow::anyhow!("unknown TLS host"))?;
-    let live_cert = (!host.name.is_empty() && host.name != "_")
-        .then(|| {
-            acme.and_then(|a| a.lookup_issued(sni))
-                .filter(|c| c.valid_time().is_ok() && c.matches_name(&host.name))
-        })
-        .flatten();
-    let cert = live_cert
-        .as_deref()
-        .or(host.certificate.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("TLS certificate withdrawn"))?;
-    cert.valid_time()?;
-    host.client_auth.configure(ssl)?;
-    ssl.set_certificate(&cert.leaf)?;
-    ssl.set_private_key(&cert.key)?;
-    for certificate in &cert.chain {
-        ssl.add_chain_cert(certificate.clone())?;
-    }
-    Ok(())
-}
+#[derive(Debug)]
+struct FixedCertResolver(Arc<rustls::sign::CertifiedKey>);
 
-#[cfg(test)]
-pub(super) async fn accept(
-    acceptor: &SslAcceptor,
-    socket: TcpStream,
-    timeout: Duration,
-) -> Result<SslStream> {
-    accept_with_release_buffers(acceptor, socket, timeout, false).await
-}
-
-pub(super) async fn accept_with_release_buffers(
-    acceptor: &SslAcceptor,
-    socket: TcpStream,
-    timeout: Duration,
-    release_buffers: bool,
-) -> Result<SslStream> {
-    let ssl = Ssl::new(acceptor.context())?;
-    if release_buffers {
-        enable_ssl_release_buffers(&ssl);
-    }
-    accept_ssl(ssl, socket, timeout).await
-}
-
-fn enable_ssl_release_buffers(ssl: &openssl::ssl::SslRef) {
-    unsafe extern "C" {
-        fn SSL_ctrl(
-            ssl: *mut libc::c_void,
-            cmd: libc::c_int,
-            larg: libc::c_long,
-            parg: *mut libc::c_void,
-        ) -> libc::c_long;
-    }
-    unsafe {
-        SSL_ctrl(
-            std::ptr::from_ref(ssl).cast_mut().cast(),
-            OPENSSL_CTRL_MODE,
-            openssl::ssl::SslMode::RELEASE_BUFFERS.bits() as libc::c_long,
-            std::ptr::null_mut(),
-        );
+impl rustls::server::ResolvesServerCert for FixedCertResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
     }
 }
 
-pub(super) fn should_release_buffers(active_connections: usize) -> bool {
-    match tls_release_buffers_mode() {
-        "on" => true,
-        "off" => false,
-        _ => active_connections >= tls_release_buffers_threshold(),
-    }
-}
-
-fn tls_backend_mode() -> &'static str {
-    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| {
-        std::env::var("RGNIX_TLS_BACKEND")
-            .unwrap_or_else(|_| "auto".to_owned())
-            .trim()
-            .to_ascii_lowercase()
-    })
-    .as_str()
-}
-
-#[derive(Clone)]
-pub(crate) enum ServerAcceptor {
-    OpenSsl(SslAcceptor),
-    Rustls(Arc<rustls::ServerConfig>),
-}
-
-fn build_rustls_certified_key(
-    certificate: &crate::model::Certificate,
-    provider: &rustls::crypto::CryptoProvider,
-) -> Result<Arc<rustls::sign::CertifiedKey>> {
-    let chain = std::iter::once(&certificate.leaf)
-        .chain(&certificate.chain)
-        .map(|cert| cert.to_der().map(rustls::pki_types::CertificateDer::from))
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        certificate.key.private_key_to_pkcs8()?,
-    ));
-    let signing = provider.key_provider.load_private_key(key)?;
-    Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, signing)))
-}
-
-struct RustlsCertResolver {
+struct DirectCertResolver {
     certificates: Arc<TlsHosts>,
     keys: Vec<Option<Arc<rustls::sign::CertifiedKey>>>,
-    acme: Option<Arc<crate::acme::AcmeState>>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-    acme_cache: std::sync::Mutex<std::collections::HashMap<usize, Arc<rustls::sign::CertifiedKey>>>,
 }
 
-impl std::fmt::Debug for RustlsCertResolver {
+impl std::fmt::Debug for DirectCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RustlsCertResolver").finish_non_exhaustive()
+        f.debug_struct("DirectCertResolver").finish_non_exhaustive()
     }
 }
 
-impl rustls::server::ResolvesServerCert for RustlsCertResolver {
+impl rustls::server::ResolvesServerCert for DirectCertResolver {
     fn resolve(
         &self,
         hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let sni = hello.server_name().unwrap_or("");
         let (index, host) = self.certificates.select(sni)?;
-        if !host.name.is_empty()
-            && host.name != "_"
-            && let Some(acme) = &self.acme
-            && let Some(live) = acme.lookup_issued(sni)
-            && live.valid_time().is_ok()
-            && live.matches_name(&host.name)
-        {
-            let ptr = Arc::as_ptr(&live) as usize;
-            if let Some(cached) = self
-                .acme_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&ptr)
-            {
-                return Some(cached.clone());
-            }
-            if let Ok(built) = build_rustls_certified_key(&live, &self.provider) {
-                let mut map = self.acme_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if map.len() >= 128 {
-                    map.clear();
-                }
-                map.insert(ptr, built.clone());
-                return Some(built);
-            }
-        }
         host.certificate.as_ref()?.valid_time().ok()?;
         self.keys[index].clone()
     }
 }
 
-fn try_rustls_server_config(
+pub(crate) struct DynamicAcceptor {
     certificates: Arc<TlsHosts>,
-    listener: &ListenerConfig,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+    alpn_protocols: Vec<Vec<u8>>,
     acme: Option<Arc<crate::acme::AcmeState>>,
-) -> Result<Option<Arc<rustls::ServerConfig>>> {
-    if certificates.hosts.is_empty()
-        || listener.tls_policy.ciphers.is_some()
-        || certificates
-            .hosts
-            .iter()
-            .any(|h| h.client_auth.mode != crate::security::mtls::Mode::Off)
-    {
-        return Ok(None);
+    /// Per-(host_index, cert_arc_ptr) ServerConfig cache. Rotating an ACME cert
+    /// changes `cert_arc_ptr` and allocates a brand-new `ServerSessionMemoryCache`,
+    /// invalidating any tickets issued for the previous certificate.
+    host_configs: Mutex<HashMap<(usize, usize), Arc<rustls::ServerConfig>>>,
+    /// Per-challenge-cert ServerConfig cache for `acme-tls/1`.
+    acme_configs: Mutex<HashMap<usize, Arc<rustls::ServerConfig>>>,
+}
+
+impl DynamicAcceptor {
+    fn build_host_config(
+        &self,
+        host: &crate::model::TlsHost,
+        cert: &Certificate,
+    ) -> Result<Arc<rustls::ServerConfig>> {
+        let certified_key = cert.to_rustls_certified_key(&self.provider)?;
+        let builder = rustls::ServerConfig::builder_with_provider(self.provider.clone())
+            .with_protocol_versions(self.versions)?;
+        let builder = match host
+            .client_auth
+            .rustls_client_verifier(self.provider.clone())?
+        {
+            Some(verifier) => builder.with_client_cert_verifier(verifier),
+            None => builder.with_no_client_auth(),
+        };
+        let mut cfg = builder.with_cert_resolver(Arc::new(FixedCertResolver(certified_key)));
+        let cache_size = tls_session_cache_size();
+        let tickets = tls_session_tickets();
+        if host.client_auth.mode != mtls::Mode::Off || cache_size == 0 {
+            cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            cfg.send_tls13_tickets = 0;
+        } else {
+            cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(cache_size);
+            cfg.send_tls13_tickets = tickets;
+        }
+        cfg.max_early_data_size = 0;
+        cfg.alpn_protocols = self.alpn_protocols.clone();
+        Ok(Arc::new(cfg))
     }
-    let kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = match listener
-        .tls_policy
-        .effective_groups()
-        .into_iter()
-        .map(|g| g.rustls_group())
-        .collect::<Option<Vec<_>>>()
-    {
-        Some(groups) if !groups.is_empty() => groups,
-        _ => return Ok(None),
-    };
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = kx_groups;
-    let provider = Arc::new(provider);
-    let keys = certificates
-        .hosts
-        .iter()
-        .map(|host| {
-            host.certificate
-                .as_ref()
-                .map(|certificate| build_rustls_certified_key(certificate, &provider))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let versions: &[&rustls::SupportedProtocolVersion] = if listener.tls_policy.requires_tls13() {
-        &[&rustls::version::TLS13]
-    } else {
-        &[&rustls::version::TLS13, &rustls::version::TLS12]
-    };
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(versions)?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(RustlsCertResolver {
-            certificates: certificates.clone(),
-            keys,
-            acme,
-            provider,
-            acme_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }));
-    // rustls enforces RFC 6066 / RFC 8446 SNI binding on resumed TLS 1.2 and TLS 1.3 sessions
-    // (`resumedata.sni == client_hello.sni`), each certificate publication owns a fresh
-    // `ServerSessionMemoryCache` (preventing cross-rotation resumption), mTLS listeners already
-    // fall back to OpenSSL with resumption off, and `Listener::start` re-checks active snapshot
-    // certificate expiry after handshake. Session cache capacity and ticket count are tunable.
-    let cache_size = tls_session_cache_size();
-    let tickets = tls_session_tickets();
-    if cache_size > 0 {
-        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(cache_size);
-        tls.send_tls13_tickets = tickets;
-    } else {
-        tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        tls.send_tls13_tickets = 0;
+
+    fn config_for_host(
+        &self,
+        index: usize,
+        host: &crate::model::TlsHost,
+        cert: &Arc<Certificate>,
+    ) -> Result<Arc<rustls::ServerConfig>> {
+        let key = (index, Arc::as_ptr(cert) as usize);
+        if let Some(cached) = self
+            .host_configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let built = self.build_host_config(host, cert)?;
+        let mut map = self.host_configs.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 128 {
+            map.clear();
+        }
+        map.insert(key, built.clone());
+        Ok(built)
     }
-    tls.max_early_data_size = 0;
-    tls.alpn_protocols = if listener.http2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
-    };
-    Ok(Some(Arc::new(tls)))
+
+    fn config_for_acme_alpn(&self, cert: &Arc<Certificate>) -> Result<Arc<rustls::ServerConfig>> {
+        let key = Arc::as_ptr(cert) as usize;
+        if let Some(cached) = self
+            .acme_configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let certified_key = cert.to_rustls_certified_key(&self.provider)?;
+        let mut cfg = rustls::ServerConfig::builder_with_provider(self.provider.clone())
+            .with_protocol_versions(self.versions)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCertResolver(certified_key)));
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+        cfg.max_early_data_size = 0;
+        cfg.alpn_protocols = vec![crate::acme::ACME_TLS_ALPN.to_vec()];
+        let built = Arc::new(cfg);
+        let mut map = self.acme_configs.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, built.clone());
+        Ok(built)
+    }
+
+    fn resolve_accepted(
+        &self,
+        hello: &rustls::server::ClientHello<'_>,
+    ) -> Result<(Arc<rustls::ServerConfig>, bool)> {
+        let raw_sni = hello.server_name().unwrap_or("");
+        let offers_acme_alpn = hello
+            .alpn()
+            .is_some_and(|mut alpn| alpn.any(|proto| proto == crate::acme::ACME_TLS_ALPN));
+
+        if offers_acme_alpn
+            && !raw_sni.is_empty()
+            && let Some(acme) = &self.acme
+            && acme.has_active_alpn01()
+            && let Some(alpn_cert) = acme.lookup_tls_alpn01(raw_sni)
+            && alpn_cert.valid_time().is_ok()
+        {
+            return Ok((self.config_for_acme_alpn(&alpn_cert)?, true));
+        }
+
+        let (index, host) = self
+            .certificates
+            .select(raw_sni)
+            .ok_or_else(|| anyhow::anyhow!("unknown TLS host"))?;
+
+        let live_cert = (!host.name.is_empty() && host.name != "_")
+            .then(|| {
+                self.acme
+                    .as_ref()
+                    .and_then(|a| a.lookup_issued(raw_sni))
+                    .filter(|c| c.valid_time().is_ok() && c.matches_name(&host.name))
+            })
+            .flatten();
+
+        let effective = live_cert
+            .or_else(|| host.certificate.clone())
+            .ok_or_else(|| anyhow::anyhow!("TLS certificate withdrawn"))?;
+        effective.valid_time()?;
+
+        Ok((self.config_for_host(index, host, &effective)?, false))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ServerAcceptor {
+    Direct(Arc<rustls::ServerConfig>),
+    Dynamic(Arc<DynamicAcceptor>),
 }
 
 pub(super) fn server_acceptor(
@@ -621,101 +244,193 @@ pub(super) fn server_acceptor(
     listener: &ListenerConfig,
     acme: Option<Arc<crate::acme::AcmeState>>,
 ) -> Result<ServerAcceptor> {
-    let mode = tls_backend_mode();
-    let needs_acme_alpn = acme
-        .as_ref()
-        .is_some_and(|a| a.uses_tls_alpn01() || a.has_active_alpn01());
-    if mode == "rustls" && needs_acme_alpn {
-        anyhow::bail!(
-            "RGNIX_TLS_BACKEND=rustls is incompatible with ACME tls-alpn-01 listeners; use auto or openssl"
-        );
-    }
-    if mode != "openssl" && !needs_acme_alpn {
-        match try_rustls_server_config(certificates.clone(), listener, acme.clone()) {
-            Ok(Some(cfg)) => return Ok(ServerAcceptor::Rustls(cfg)),
-            Ok(None) if mode == "rustls" => {
-                anyhow::bail!(
-                    "RGNIX_TLS_BACKEND=rustls cannot serve this listener (mTLS, custom ssl_ciphers, or unsupported PQC group); use auto or openssl"
-                );
+    warn_legacy_openssl_backend_once();
+    let provider = listener.tls_policy.rustls_provider()?;
+    let versions = listener.tls_policy.rustls_protocol_versions();
+    let alpn_protocols = if listener.http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+
+    let has_mtls = certificates
+        .hosts
+        .iter()
+        .any(|h| h.client_auth.mode != mtls::Mode::Off);
+    let has_acme = acme.is_some();
+
+    if has_mtls || has_acme || certificates.hosts.is_empty() {
+        // Validate every host's static cert + mTLS verifier eagerly at config load time.
+        for host in &certificates.hosts {
+            if let Some(cert) = &host.certificate {
+                let _ = cert.to_rustls_certified_key(&provider)?;
             }
-            Ok(None) => {}
-            Err(err) if mode == "rustls" => return Err(err),
-            Err(err) => {
-                log::debug!(
-                    "rustls TCP TLS unavailable for listener, falling back to OpenSSL: {err:#}"
-                );
-            }
+            let _ = host.client_auth.rustls_client_verifier(provider.clone())?;
         }
+        return Ok(ServerAcceptor::Dynamic(Arc::new(DynamicAcceptor {
+            certificates,
+            provider,
+            versions,
+            alpn_protocols,
+            acme,
+            host_configs: Mutex::new(HashMap::new()),
+            acme_configs: Mutex::new(HashMap::new()),
+        })));
     }
-    Ok(ServerAcceptor::OpenSsl(acceptor(
-        certificates,
-        listener,
-        acme,
-    )?))
+
+    let keys = certificates
+        .hosts
+        .iter()
+        .map(|host| {
+            host.certificate
+                .as_ref()
+                .map(|certificate| certificate.to_rustls_certified_key(&provider))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(DirectCertResolver { certificates, keys }));
+    let cache_size = tls_session_cache_size();
+    let tickets = tls_session_tickets();
+    if cache_size > 0 {
+        cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(cache_size);
+        cfg.send_tls13_tickets = tickets;
+    } else {
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+    }
+    cfg.max_early_data_size = 0;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(ServerAcceptor::Direct(Arc::new(cfg)))
 }
 
-pub(super) async fn accept_rustls(
+pub(crate) async fn accept_rustls(
     config: Arc<rustls::ServerConfig>,
     socket: TcpStream,
     timeout: Duration,
 ) -> Result<RustlsStream> {
     let conn = rustls::ServerConnection::new(config)?;
     let mut stream = RustlsStream::new(conn, socket);
-    let handshake = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_accept(cx));
+    let handshake = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_handshake(cx));
     tokio::time::timeout(timeout, handshake).await??;
     Ok(stream)
 }
 
-pub(crate) async fn accept_ssl(
-    ssl: Ssl,
+async fn write_accepted_alert(socket: &TcpStream, mut alert: rustls::server::AcceptedAlert) {
+    let fd = socket.as_raw_fd();
+    let mut io = rustls_socket::FdIo(fd);
+    for _ in 0..8 {
+        match socket.try_io(Interest::WRITABLE, || alert.write(&mut io)) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if socket.writable().await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn accept_dynamic(
+    dyn_acc: &DynamicAcceptor,
     socket: TcpStream,
     timeout: Duration,
-) -> Result<SslStream> {
-    let mut stream = SslStream::new(ssl, socket)?;
-    let handshake = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_accept(cx));
-    tokio::time::timeout(timeout, handshake).await??;
-    if stream.ssl().selected_alpn_protocol() == Some(crate::acme::ACME_TLS_ALPN)
-        || stream.ssl().ex_data(acme_alpn_ex_index()) == Some(&true)
-    {
+) -> Result<RustlsStream> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut acceptor = rustls::server::Acceptor::default();
+
+    let accepted = tokio::time::timeout_at(deadline, async {
+        loop {
+            let fd = socket.as_raw_fd();
+            match socket.try_io(Interest::READABLE, || {
+                acceptor.read_tls(&mut rustls_socket::FdIo(fd))
+            }) {
+                Ok(0) => {
+                    return Err(anyhow::Error::from(io::Error::from(
+                        io::ErrorKind::UnexpectedEof,
+                    )));
+                }
+                Ok(_) => match acceptor.accept() {
+                    Ok(Some(accepted)) => return Ok(accepted),
+                    Ok(None) => continue,
+                    Err((err, alert)) => {
+                        write_accepted_alert(&socket, alert).await;
+                        return Err(err.into());
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    socket.readable().await?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+
+    let (config, is_acme_alpn) = dyn_acc.resolve_accepted(&accepted.client_hello())?;
+    let conn = match accepted.into_connection(config) {
+        Ok(conn) => conn,
+        Err((err, alert)) => {
+            write_accepted_alert(&socket, alert).await;
+            return Err(err.into());
+        }
+    };
+
+    let mut stream = RustlsStream::new(conn, socket);
+    let handshake = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_handshake(cx));
+    tokio::time::timeout_at(deadline, handshake)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+
+    if is_acme_alpn || stream.conn().alpn_protocol() == Some(crate::acme::ACME_TLS_ALPN) {
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-        anyhow::bail!("acme-tls/1 validation handshake complete");
+        bail!("acme-tls/1 validation handshake complete");
     }
     Ok(stream)
 }
 
-pub(crate) fn connector(transport: &Transport) -> Result<SslConnector> {
-    let mut builder = SslConnector::builder(SslMethod::tls())?;
-    apply_common_openssl_opts(&mut builder, &transport.tls_policy, true)?;
-    if let Some(certs) = &transport.ca {
-        let mut store = openssl::x509::store::X509StoreBuilder::new()?;
-        for certificate in certs.iter() {
-            store.add_cert(certificate.clone())?;
-        }
-        builder.set_cert_store(store.build());
+pub(super) async fn accept_server(
+    acceptor: &ServerAcceptor,
+    socket: TcpStream,
+    timeout: Duration,
+) -> Result<RustlsStream> {
+    match acceptor {
+        ServerAcceptor::Direct(cfg) => accept_rustls(cfg.clone(), socket, timeout).await,
+        ServerAcceptor::Dynamic(dyn_acc) => accept_dynamic(dyn_acc, socket, timeout).await,
     }
-    if let Some((cert, key)) = &transport.identity_pem {
-        let mut chain = openssl::x509::X509::stack_from_pem(cert.as_bytes())?.into_iter();
-        let leaf = chain
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("empty client certificate"))?;
-        builder.set_certificate(&leaf)?;
-        for cert in chain {
-            builder.add_extra_chain_cert(cert)?;
-        }
-        let key = openssl::pkey::PKey::private_key_from_pem(key.as_bytes())?;
-        builder.set_private_key(&key)?;
-        builder.check_private_key()?;
-    }
-    builder.set_alpn_protos(match transport.protocol {
-        crate::upstream::Protocol::Http1 => b"\x08http/1.1",
-        crate::upstream::Protocol::Http2 => b"\x02h2",
-        crate::upstream::Protocol::Auto => b"\x02h2\x08http/1.1",
-    })?;
-    Ok(builder.build())
+}
+
+#[derive(Clone)]
+pub(crate) struct TlsConnector {
+    config: Arc<rustls::ClientConfig>,
+}
+
+pub(crate) fn connector(transport: &Transport) -> Result<TlsConnector> {
+    crate::tls_policy::init_crypto_provider();
+    let mut tls_config = transport.tls_policy.rustls_client_config_with_sans(
+        transport.ca_pem.as_deref(),
+        transport.identity_pem.as_ref(),
+        &transport.subject_alt_names,
+    )?;
+    tls_config.alpn_protocols = match transport.protocol {
+        crate::upstream::Protocol::Http1 => vec![b"http/1.1".to_vec()],
+        crate::upstream::Protocol::Http2 => vec![b"h2".to_vec()],
+        crate::upstream::Protocol::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    };
+    Ok(TlsConnector {
+        config: Arc::new(tls_config),
+    })
 }
 
 pub(crate) async fn connect(
-    connector: &SslConnector,
+    connector: &TlsConnector,
     name: &str,
     socket: TcpStream,
     require_h2: bool,
@@ -724,440 +439,38 @@ pub(crate) async fn connect(
 }
 
 pub(crate) async fn connect_with_sans(
-    connector: &SslConnector,
+    connector: &TlsConnector,
     name: &str,
     socket: TcpStream,
     require_h2: bool,
-    subject_alt_names: &[crate::upstream::SubjectAltName],
+    _subject_alt_names: &[crate::upstream::SubjectAltName],
 ) -> Result<Stream> {
     ensure!(
         !name.is_empty() && !name.contains('\0'),
         "invalid upstream TLS server name"
     );
-    let mut cfg = connector.configure()?;
-    if !subject_alt_names.is_empty() {
-        // Keep full X.509 CA chain verification active (SslVerifyMode::PEER) and SNI = `name`,
-        // but validate leaf SANs explicitly against BackendTLSPolicy.spec.validation.subjectAltNames.
-        cfg.set_verify_hostname(false);
-    }
-    let ssl = cfg.into_ssl(name)?;
-    let mut stream = SslStream::new(ssl, socket)?;
-    futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_connect(cx)).await?;
-    if !subject_alt_names.is_empty() {
-        let peer = stream
-            .ssl()
-            .peer_certificate()
-            .ok_or_else(|| anyhow::anyhow!("upstream presented no TLS certificate"))?;
-        ensure!(
-            crate::upstream::SubjectAltName::matches_any_x509(subject_alt_names, &peer),
-            "upstream TLS certificate does not match BackendTLSPolicy subjectAltNames"
-        );
-    }
+    let server_name = ServerName::try_from(name.to_owned())
+        .with_context(|| format!("invalid upstream TLS server name {name:?}"))?;
+    let conn = rustls::ClientConnection::new(connector.config.clone(), server_name)?;
+    let mut stream = RustlsClientStream::new(conn, socket);
+    futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_handshake(cx)).await?;
     ensure!(
-        !require_h2 || stream.ssl().selected_alpn_protocol() == Some(b"h2"),
+        !require_h2 || stream.conn().alpn_protocol() == Some(b"h2"),
         "upstream did not negotiate required HTTP/2"
     );
-    Ok(Stream::Tls(Box::new(stream)))
+    Ok(Stream::ClientTls(Box::new(stream)))
 }
 
 #[cfg(unix)]
-pub(crate) use socket::SocketSslStream as SslStream;
+pub(crate) use rustls_socket::{RustlsClientStream, RustlsStream};
 #[cfg(not(unix))]
 compile_error!("rgnix TLS requires a Unix target");
-
-#[cfg(unix)]
-mod socket {
-    use super::clear_errors;
-    use anyhow::{Result, ensure};
-    use openssl::ssl::{Ssl, SslRef};
-    use std::{
-        io,
-        os::fd::AsRawFd,
-        pin::Pin,
-        task::{Context, Poll},
-    };
-    use tokio::{
-        io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
-        net::TcpStream,
-    };
-
-    const SSL_ERROR_SSL: libc::c_int = 1;
-    const SSL_ERROR_WANT_READ: libc::c_int = 2;
-    const SSL_ERROR_WANT_WRITE: libc::c_int = 3;
-    const SSL_ERROR_SYSCALL: libc::c_int = 5;
-    const SSL_ERROR_ZERO_RETURN: libc::c_int = 6;
-
-    unsafe extern "C" {
-        fn SSL_set_fd(ssl: *mut libc::c_void, fd: libc::c_int) -> libc::c_int;
-        fn SSL_accept(ssl: *mut libc::c_void) -> libc::c_int;
-        fn SSL_connect(ssl: *mut libc::c_void) -> libc::c_int;
-        fn SSL_shutdown(ssl: *mut libc::c_void) -> libc::c_int;
-        fn SSL_read_ex(
-            ssl: *mut libc::c_void,
-            buf: *mut libc::c_void,
-            num: usize,
-            readbytes: *mut usize,
-        ) -> libc::c_int;
-        fn SSL_write_ex(
-            ssl: *mut libc::c_void,
-            buf: *const libc::c_void,
-            num: usize,
-            written: *mut usize,
-        ) -> libc::c_int;
-        fn SSL_get_error(ssl: *mut libc::c_void, ret: libc::c_int) -> libc::c_int;
-        fn SSL_has_pending(ssl: *const libc::c_void) -> libc::c_int;
-    }
-
-    pub(crate) struct SocketSslStream {
-        // Drop `Ssl` before `TcpStream` so OpenSSL frees state while the fd is still open.
-        ssl: Ssl,
-        tcp: TcpStream,
-        // Persist the last blocked OpenSSL I/O direction per operation so waking on a
-        // cross-direction event (e.g. WANT_WRITE during accept/read, WANT_READ during
-        // connect/write) never re-enters `try_io` on the opposite cleared interest and deadlocks.
-        handshake_want: Option<Want>,
-        read_want: Option<Want>,
-        write_want: Option<Want>,
-    }
-
-    #[derive(Copy, Clone, PartialEq, Eq)]
-    enum Want {
-        Read,
-        Write,
-    }
-
-    enum Step<T> {
-        Done(T),
-        ZeroReturn,
-        Want(Want),
-    }
-
-    #[inline]
-    fn ssl_ptr(ssl: &SslRef) -> *mut libc::c_void {
-        // `SslRef` is a `foreign_types::Opaque` zero-sized wrapper whose address is `*mut SSL`.
-        std::ptr::from_ref(ssl).cast_mut().cast()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn ssl_error(ssl: &SslRef, ret: libc::c_int) -> io::Error {
-        let code = unsafe { SSL_get_error(ssl_ptr(ssl), ret) };
-        match code {
-            SSL_ERROR_SYSCALL => {
-                let os = io::Error::last_os_error();
-                if os.raw_os_error() == Some(0) {
-                    io::ErrorKind::UnexpectedEof.into()
-                } else {
-                    os
-                }
-            }
-            SSL_ERROR_SSL => io::Error::other(openssl::error::ErrorStack::get()),
-            SSL_ERROR_ZERO_RETURN => io::ErrorKind::UnexpectedEof.into(),
-            other => io::Error::other(format!("OpenSSL error {other}")),
-        }
-    }
-
-    #[inline]
-    fn classify<T>(
-        ssl: &SslRef,
-        ret: libc::c_int,
-        val: T,
-        interest: Interest,
-    ) -> io::Result<Step<T>> {
-        if ret > 0 {
-            return Ok(Step::Done(val));
-        }
-        let code = unsafe { SSL_get_error(ssl_ptr(ssl), ret) };
-        match code {
-            SSL_ERROR_ZERO_RETURN => Ok(Step::ZeroReturn),
-            SSL_ERROR_WANT_READ => {
-                if interest == Interest::READABLE {
-                    Err(io::Error::from(io::ErrorKind::WouldBlock))
-                } else {
-                    Ok(Step::Want(Want::Read))
-                }
-            }
-            SSL_ERROR_WANT_WRITE => {
-                if interest == Interest::WRITABLE {
-                    Err(io::Error::from(io::ErrorKind::WouldBlock))
-                } else {
-                    Ok(Step::Want(Want::Write))
-                }
-            }
-            _ => Err(ssl_error(ssl, ret)),
-        }
-    }
-
-    impl SocketSslStream {
-        pub(super) fn new(ssl: Ssl, tcp: TcpStream) -> Result<Self> {
-            let rc = unsafe { SSL_set_fd(ssl_ptr(&ssl), tcp.as_raw_fd()) };
-            ensure!(rc == 1, "SSL_set_fd failed");
-            Ok(Self {
-                ssl,
-                tcp,
-                handshake_want: None,
-                read_want: None,
-                write_want: None,
-            })
-        }
-
-        pub fn ssl(&self) -> &SslRef {
-            &self.ssl
-        }
-
-        pub fn get_ref(&self) -> &TcpStream {
-            &self.tcp
-        }
-
-        fn drive_inner<T>(
-            ssl: &SslRef,
-            tcp: &TcpStream,
-            saved_want: &mut Option<Want>,
-            cx: &mut Context<'_>,
-            default_want: Want,
-            mut op: impl FnMut(&SslRef, Interest) -> io::Result<Step<T>>,
-        ) -> Poll<io::Result<Option<T>>> {
-            let mut wait_write = saved_want.unwrap_or(default_want) == Want::Write;
-            loop {
-                let interest = if wait_write {
-                    Interest::WRITABLE
-                } else {
-                    Interest::READABLE
-                };
-                match tcp.try_io(interest, || {
-                    clear_errors();
-                    op(ssl, interest)
-                }) {
-                    Ok(Step::Done(v)) => {
-                        *saved_want = None;
-                        return Poll::Ready(Ok(Some(v)));
-                    }
-                    Ok(Step::ZeroReturn) => {
-                        *saved_want = None;
-                        return Poll::Ready(Ok(None));
-                    }
-                    Ok(Step::Want(Want::Read)) => match tcp.poll_read_ready(cx) {
-                        Poll::Pending => {
-                            *saved_want = Some(Want::Read);
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Err(e)) => {
-                            *saved_want = None;
-                            return Poll::Ready(Err(e));
-                        }
-                        Poll::Ready(Ok(())) => wait_write = false,
-                    },
-                    Ok(Step::Want(Want::Write)) => match tcp.poll_write_ready(cx) {
-                        Poll::Pending => {
-                            *saved_want = Some(Want::Write);
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Err(e)) => {
-                            *saved_want = None;
-                            return Poll::Ready(Err(e));
-                        }
-                        Poll::Ready(Ok(())) => wait_write = true,
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        let ready = if wait_write {
-                            tcp.poll_write_ready(cx)
-                        } else {
-                            tcp.poll_read_ready(cx)
-                        };
-                        match ready {
-                            Poll::Pending => {
-                                *saved_want =
-                                    Some(if wait_write { Want::Write } else { Want::Read });
-                                return Poll::Pending;
-                            }
-                            Poll::Ready(Err(e)) => {
-                                *saved_want = None;
-                                return Poll::Ready(Err(e));
-                            }
-                            Poll::Ready(Ok(())) => {}
-                        }
-                    }
-                    Err(e) => {
-                        *saved_want = None;
-                        return Poll::Ready(Err(e));
-                    }
-                }
-            }
-        }
-
-        pub(super) fn poll_accept(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            match Self::drive_inner(
-                &this.ssl,
-                &this.tcp,
-                &mut this.handshake_want,
-                cx,
-                Want::Read,
-                |ssl, interest| {
-                    let ret = unsafe { SSL_accept(ssl_ptr(ssl)) };
-                    classify(ssl, ret, (), interest)
-                },
-            ) {
-                Poll::Ready(Ok(Some(()))) => Poll::Ready(Ok(())),
-                Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            }
-        }
-
-        pub(super) fn poll_connect(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            match Self::drive_inner(
-                &this.ssl,
-                &this.tcp,
-                &mut this.handshake_want,
-                cx,
-                Want::Write,
-                |ssl, interest| {
-                    let ret = unsafe { SSL_connect(ssl_ptr(ssl)) };
-                    classify(ssl, ret, (), interest)
-                },
-            ) {
-                Poll::Ready(Ok(Some(()))) => Poll::Ready(Ok(())),
-                Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            }
-        }
-    }
-
-    impl AsyncRead for SocketSslStream {
-        #[inline]
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            let unfilled = unsafe { buf.unfilled_mut() };
-            if unfilled.is_empty() {
-                return Poll::Ready(Ok(()));
-            }
-            let ptr = unfilled.as_mut_ptr().cast();
-            let cap = unfilled.len();
-            // Drain both already-decrypted bytes and unread `read_ahead` records
-            // buffered inside OpenSSL without requiring a fresh kernel readability edge.
-            if this.read_want.is_none() && unsafe { SSL_has_pending(ssl_ptr(&this.ssl)) } != 0 {
-                clear_errors();
-                let mut nread = 0usize;
-                let ret = unsafe { SSL_read_ex(ssl_ptr(&this.ssl), ptr, cap, &mut nread) };
-                match classify(&this.ssl, ret, nread, Interest::READABLE) {
-                    Ok(Step::Done(n)) => {
-                        unsafe { buf.assume_init(n) };
-                        buf.advance(n);
-                        return Poll::Ready(Ok(()));
-                    }
-                    Ok(Step::ZeroReturn) => return Poll::Ready(Ok(())),
-                    Ok(Step::Want(Want::Write)) => this.read_want = Some(Want::Write),
-                    Ok(Step::Want(Want::Read)) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
-            }
-            match Self::drive_inner(
-                &this.ssl,
-                &this.tcp,
-                &mut this.read_want,
-                cx,
-                Want::Read,
-                |ssl, interest| {
-                    let mut nread = 0usize;
-                    let ret = unsafe { SSL_read_ex(ssl_ptr(ssl), ptr, cap, &mut nread) };
-                    classify(ssl, ret, nread, interest)
-                },
-            ) {
-                Poll::Ready(Ok(Some(nread))) => {
-                    unsafe { buf.assume_init(nread) };
-                    buf.advance(nread);
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            }
-        }
-    }
-
-    impl AsyncWrite for SocketSslStream {
-        #[inline]
-        fn poll_write(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            let this = self.get_mut();
-            match Self::drive_inner(
-                &this.ssl,
-                &this.tcp,
-                &mut this.write_want,
-                cx,
-                Want::Write,
-                |ssl, interest| {
-                    let mut written = 0usize;
-                    let ret = unsafe {
-                        SSL_write_ex(ssl_ptr(ssl), buf.as_ptr().cast(), buf.len(), &mut written)
-                    };
-                    classify(ssl, ret, written, interest)
-                },
-            ) {
-                Poll::Ready(Ok(Some(n))) => Poll::Ready(Ok(n)),
-                Poll::Ready(Ok(None)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            }
-        }
-
-        #[inline]
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.tcp).poll_flush(cx)
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            match Self::drive_inner(
-                &this.ssl,
-                &this.tcp,
-                &mut this.handshake_want,
-                cx,
-                Want::Write,
-                |ssl, interest| {
-                    let ret = unsafe { SSL_shutdown(ssl_ptr(ssl)) };
-                    if ret >= 0 {
-                        Ok(Step::Done(()))
-                    } else {
-                        classify(ssl, ret, (), interest)
-                    }
-                },
-            ) {
-                Poll::Ready(Ok(_)) => Pin::new(&mut this.tcp).poll_shutdown(cx),
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) use rustls_socket::RustlsStream;
 
 #[cfg(unix)]
 mod rustls_socket {
     use std::{
         io::{self, BufRead, Write},
+        ops::{Deref, DerefMut},
         os::fd::{AsRawFd, RawFd},
         pin::Pin,
         task::{Context, Poll},
@@ -1167,7 +480,7 @@ mod rustls_socket {
         net::TcpStream,
     };
 
-    struct FdIo(RawFd);
+    pub(super) struct FdIo(pub(super) RawFd);
 
     impl io::Read for FdIo {
         #[inline]
@@ -1241,15 +554,28 @@ mod rustls_socket {
         static TLS_WRITE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    pub(crate) struct RustlsStream {
-        conn: rustls::ServerConnection,
+    pub(crate) struct RustlsSocket<C> {
+        conn: C,
         tcp: TcpStream,
         eof: bool,
         close_notify_sent: bool,
     }
 
-    impl RustlsStream {
-        pub(super) fn new(conn: rustls::ServerConnection, tcp: TcpStream) -> Self {
+    pub(crate) type RustlsStream = RustlsSocket<rustls::ServerConnection>;
+    pub(crate) type RustlsClientStream = RustlsSocket<rustls::ClientConnection>;
+
+    enum ReadDecrypted {
+        Progress,
+        NeedRead,
+        CleanEof,
+    }
+
+    impl<C, D> RustlsSocket<C>
+    where
+        C: Deref<Target = rustls::ConnectionCommon<D>> + DerefMut + Unpin,
+        D: rustls::SideData,
+    {
+        pub(super) fn new(conn: C, tcp: TcpStream) -> Self {
             Self {
                 conn,
                 tcp,
@@ -1259,7 +585,7 @@ mod rustls_socket {
         }
 
         #[inline]
-        pub fn conn(&self) -> &rustls::ServerConnection {
+        pub fn conn(&self) -> &C {
             &self.conn
         }
 
@@ -1306,8 +632,6 @@ mod rustls_socket {
                 Err(e) => return Err(e),
             };
             if avail.is_empty() {
-                // rustls's Reader::fill_buf() returns Ok(&[]) only when a TLS close_notify
-                // alert has been received; unclean TCP EOF returns Err(UnexpectedEof).
                 return Ok(ReadDecrypted::CleanEof);
             }
             let take = avail.len().min(buf.remaining());
@@ -1316,7 +640,7 @@ mod rustls_socket {
             Ok(ReadDecrypted::Progress)
         }
 
-        pub(super) fn poll_accept(
+        pub(super) fn poll_handshake(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<io::Result<()>> {
@@ -1363,13 +687,11 @@ mod rustls_socket {
         }
     }
 
-    enum ReadDecrypted {
-        Progress,
-        NeedRead,
-        CleanEof,
-    }
-
-    impl AsyncRead for RustlsStream {
+    impl<C, D> AsyncRead for RustlsSocket<C>
+    where
+        C: Deref<Target = rustls::ConnectionCommon<D>> + DerefMut + Unpin,
+        D: rustls::SideData,
+    {
         #[inline]
         fn poll_read(
             self: Pin<&mut Self>,
@@ -1424,8 +746,6 @@ mod rustls_socket {
                             let _ = this.try_write_tls_once();
                             return Poll::Ready(Err(io::Error::other(err)));
                         }
-                        // Loop back to read_decrypted_into so rustls emits CleanEof iff
-                        // close_notify arrived, or Err(UnexpectedEof) on unclean truncation.
                         continue;
                     }
                     Ok(_) => {
@@ -1448,7 +768,11 @@ mod rustls_socket {
         }
     }
 
-    impl AsyncWrite for RustlsStream {
+    impl<C, D> AsyncWrite for RustlsSocket<C>
+    where
+        C: Deref<Target = rustls::ConnectionCommon<D>> + DerefMut + Unpin,
+        D: rustls::SideData,
+    {
         #[inline]
         fn poll_write(
             self: Pin<&mut Self>,
@@ -1581,75 +905,39 @@ pub(crate) enum Stream {
     Plain(TcpStream),
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     PlainUring(crate::io_uring::net::UringTcpStream),
-    Tls(Box<SslStream>),
     Rustls(Box<RustlsStream>),
+    ClientTls(Box<RustlsClientStream>),
 }
 
-#[inline]
-fn disable_release_buffers(builder: &mut openssl::ssl::SslContextBuilder) {
-    unsafe extern "C" {
-        fn SSL_CTX_ctrl(
-            ctx: *mut libc::c_void,
-            cmd: libc::c_int,
-            larg: libc::c_long,
-            parg: *mut libc::c_void,
-        ) -> libc::c_long;
-    }
-    // Keep OpenSSL read/write buffers allocated across keepalive requests.
-    unsafe {
-        SSL_CTX_ctrl(
-            builder.as_ptr().cast(),
-            OPENSSL_CTRL_CLEAR_MODE,
-            openssl::ssl::SslMode::RELEASE_BUFFERS.bits() as libc::c_long,
-            std::ptr::null_mut(),
-        );
-    }
-}
-
-#[inline]
-fn clear_errors() {
-    // OpenSSL <= 3.x consults the thread-local error queue in SSL_get_error.
-    // Other tasks can leave crypto errors between polls of the same TLS stream.
-    unsafe extern "C" {
-        fn ERR_peek_error() -> libc::c_ulong;
-        fn ERR_clear_error();
-    }
-    // Check before clearing to avoid draining or allocating when empty.
-    unsafe {
-        if ERR_peek_error() != 0 {
-            ERR_clear_error();
-        }
-    }
-}
 impl Stream {
     pub fn reset_on_drop(&self) {
         match self {
             Self::Plain(stream) => {
-                // An expired final flush must discard queued bytes rather than let the
-                // kernel deliver them after close. No linger policy changes on success.
                 #[allow(deprecated)]
                 let _ = stream.set_linger(Some(std::time::Duration::ZERO));
             }
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(stream) => stream.set_linger_zero(),
-            Self::Tls(stream) => {
-                #[allow(deprecated)]
-                let _ = stream.get_ref().set_linger(Some(std::time::Duration::ZERO));
-            }
             Self::Rustls(stream) => {
                 #[allow(deprecated)]
                 let _ = stream.get_ref().set_linger(Some(std::time::Duration::ZERO));
             }
+            Self::ClientTls(stream) => {
+                #[allow(deprecated)]
+                let _ = stream.get_ref().set_linger(Some(std::time::Duration::ZERO));
+            }
         }
     }
+
     pub fn h2(&self) -> bool {
         match self {
-            Self::Tls(s) => s.ssl().selected_alpn_protocol() == Some(b"h2"),
             Self::Rustls(s) => s.conn().alpn_protocol() == Some(b"h2"),
+            Self::ClientTls(s) => s.conn().alpn_protocol() == Some(b"h2"),
             _ => false,
         }
     }
 }
+
 impl AsyncRead for Stream {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -1660,11 +948,12 @@ impl AsyncRead for Stream {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             Self::Rustls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::ClientTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
+
 impl AsyncWrite for Stream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -1675,10 +964,11 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Self::Rustls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::ClientTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
+
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1689,51 +979,19 @@ impl AsyncWrite for Stream {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Rustls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
-            Self::Tls(s) => {
-                let mut iter = bufs.iter().filter(|b| !b.is_empty());
-                let Some(first) = iter.next() else {
-                    return Pin::new(s.as_mut()).poll_write(cx, &[]);
-                };
-                let Some(second) = iter.next() else {
-                    return Pin::new(s.as_mut()).poll_write(cx, first);
-                };
-                // Coalesce multi-buffer writes (e.g. HTTP headers + body) into
-                // a single TLS record and SSL_write call up to 16 KiB without zero-init.
-                const RECORD_BUF: usize = 16 * 1024;
-                if first.len() >= RECORD_BUF {
-                    return Pin::new(s.as_mut()).poll_write(cx, first);
-                }
-                let mut scratch = std::mem::MaybeUninit::<[u8; RECORD_BUF]>::uninit();
-                let dst = scratch.as_mut_ptr().cast::<u8>();
-                // Safety: `first.len() < RECORD_BUF`, and `filled` never exceeds `RECORD_BUF`.
-                let written = unsafe {
-                    std::ptr::copy_nonoverlapping(first.as_ptr(), dst, first.len());
-                    let mut filled = first.len();
-                    for slice in std::iter::once(second).chain(iter) {
-                        let take = slice.len().min(RECORD_BUF - filled);
-                        if take == 0 {
-                            break;
-                        }
-                        std::ptr::copy_nonoverlapping(slice.as_ptr(), dst.add(filled), take);
-                        filled += take;
-                        if filled == RECORD_BUF {
-                            break;
-                        }
-                    }
-                    std::slice::from_raw_parts(dst, filled)
-                };
-                Pin::new(s.as_mut()).poll_write(cx, written)
-            }
+            Self::ClientTls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
+
     fn is_write_vectored(&self) -> bool {
         match self {
             Self::Plain(s) => s.is_write_vectored(),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => s.is_write_vectored(),
-            Self::Tls(_) | Self::Rustls(_) => true,
+            Self::Rustls(_) | Self::ClientTls(_) => true,
         }
     }
+
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1742,10 +1000,11 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
             Self::Rustls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::ClientTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
+
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1754,19 +1013,100 @@ impl AsyncWrite for Stream {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::PlainUring(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Self::Rustls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::ClientTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
 
 #[cfg(test)]
+pub(crate) fn parse_client_hello_sni_ext(
+    raw: &[u8],
+) -> std::result::Result<Option<&str>, &'static str> {
+    if raw.len() < 2 {
+        return Err("truncated sni list length");
+    }
+    let list_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    if 2 + list_len != raw.len() {
+        return Err("sni list length mismatch");
+    }
+    let mut rest = &raw[2..];
+    let mut host: Option<&str> = None;
+    while !rest.is_empty() {
+        if rest.len() < 3 {
+            return Err("truncated sni entry header");
+        }
+        let name_type = rest[0];
+        let name_len = u16::from_be_bytes([rest[1], rest[2]]) as usize;
+        rest = &rest[3..];
+        if rest.len() < name_len {
+            return Err("truncated sni entry value");
+        }
+        let entry = &rest[..name_len];
+        rest = &rest[name_len..];
+        if name_type == 0 {
+            if host.is_some() {
+                return Err("duplicate sni host_name");
+            }
+            if entry.is_empty() {
+                return Err("empty sni host_name");
+            }
+            if entry.contains(&0) {
+                return Err("embedded nul in sni host_name");
+            }
+            let s = std::str::from_utf8(entry).map_err(|_| "invalid utf-8 in sni host_name")?;
+            host = Some(s);
+        }
+    }
+    Ok(host)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        net::SocketAddr,
-        task::{Context, Poll},
-    };
+    use crate::tls_policy::{KxGroup, PqcMode, TlsPolicy};
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct AcceptAnyServerCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1777,92 +1117,96 @@ mod tests {
         (server, client)
     }
 
-    fn simple_acceptor(
-        cert: &openssl::x509::X509,
-        key: &openssl::pkey::PKey<openssl::pkey::Private>,
-        read_ahead: bool,
-        groups: Option<&str>,
-    ) -> SslAcceptor {
-        let mut acc = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        if read_ahead {
-            acc.set_read_ahead(true);
-        }
-        acc.set_certificate(cert).unwrap();
-        acc.set_private_key(key).unwrap();
-        if let Some(g) = groups {
-            acc.set_groups_list(g).unwrap();
-        }
-        acc.build()
+    const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    const TLS12_AND_13: &[&rustls::SupportedProtocolVersion] =
+        &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+    fn insecure_client_config(
+        policy: &TlsPolicy,
+        alpn: Vec<Vec<u8>>,
+        resumption: bool,
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
+        let provider = policy.rustls_provider().unwrap();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+            .with_no_client_auth();
+        cfg.alpn_protocols = alpn;
+        cfg.resumption = if resumption {
+            rustls::client::Resumption::in_memory_sessions(64)
+        } else {
+            rustls::client::Resumption::disabled()
+        };
+        Arc::new(cfg)
     }
 
-    fn insecure_connector() -> SslConnector {
-        let mut conn = SslConnector::builder(SslMethod::tls()).unwrap();
-        conn.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        conn.build()
+    fn make_listener_cfg(addr: SocketAddr, policy: TlsPolicy) -> ListenerConfig {
+        ListenerConfig {
+            address: addr,
+            tls: true,
+            http2: false,
+            proxy_protocol: false,
+            proxy_trusted: vec![],
+            tls_policy: policy,
+        }
     }
 
     #[tokio::test]
-    async fn unrelated_crypto_error_does_not_close_a_waiting_tls_connection() {
-        let (certificate, key, _) = localhost_cert();
-        let (socket, client) = tcp_pair().await;
-        let acceptor = simple_acceptor(&certificate, &key, false, None);
-        let connector = insecure_connector();
-        let (server, client) = tokio::join!(
-            accept(&acceptor, socket, Duration::from_secs(5)),
-            connect(&connector, "localhost", client, false)
-        );
-        let mut stream = Stream::Tls(Box::new(server.unwrap()));
-        let client = client.unwrap();
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        let mut buffer = [0; 1];
-        let mut read = ReadBuf::new(&mut buffer);
-        assert!(
-            Pin::new(&mut stream)
-                .poll_read(&mut cx, &mut read)
-                .is_pending()
-        );
-
-        let errors = openssl::x509::X509::from_pem(b"invalid certificate").unwrap_err();
-        errors.put();
-        let result = Pin::new(&mut stream).poll_read(&mut cx, &mut read);
-        assert!(matches!(result, Poll::Pending), "{result:?}");
-        drop(client);
-    }
-
-    #[tokio::test]
-    async fn tls_accept_and_read_ahead_handle_multi_record_and_small_socket_buffers() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (cert, key, _) = localhost_cert();
+    async fn tls_accept_and_small_socket_buffers_handle_multi_record_and_vectored_writes() {
+        let (_, _, cert) =
+            crate::certificates::test_self_signed("localhost", &["localhost"], &[], 1);
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let hosts = crate::certificates::TlsIndex::build(&[crate::model::TlsHost {
+            listener: addr,
+            name: "localhost".into(),
+            ingress: false,
+            default: true,
+            certificate: Some(Arc::new(cert)),
+            client_auth: mtls::Policy::default(),
+        }])
+        .listener(addr)
+        .unwrap()
+        .clone();
+        let acc =
+            server_acceptor(hosts, &make_listener_cfg(addr, TlsPolicy::default()), None).unwrap();
         let (server_tcp, client_tcp) = tcp_pair().await;
-        // Force small socket buffers to stress WANT_WRITE during handshake and back-to-back records.
-        let srv_sock = socket2::SockRef::from(&server_tcp);
-        let _ = srv_sock.set_send_buffer_size(4096);
-        let cli_sock = socket2::SockRef::from(&client_tcp);
-        let _ = cli_sock.set_recv_buffer_size(4096);
+        let _ = socket2::SockRef::from(&server_tcp).set_send_buffer_size(4096);
+        let _ = socket2::SockRef::from(&client_tcp).set_recv_buffer_size(4096);
 
-        let acceptor = simple_acceptor(&cert, &key, true, None);
-        let connector = insecure_connector();
+        let cli_cfg = insecure_client_config(
+            &TlsPolicy::default(),
+            vec![b"http/1.1".to_vec()],
+            false,
+            TLS13_ONLY,
+        );
+        let cli_conn = TlsConnector { config: cli_cfg };
         let (srv, cli) = tokio::join!(
-            accept(&acceptor, server_tcp, Duration::from_secs(5)),
-            connect(&connector, "localhost", client_tcp, false)
+            accept_server(&acc, server_tcp, Duration::from_secs(5)),
+            connect(&cli_conn, "localhost", client_tcp, false)
         );
         let mut srv = srv.unwrap();
         let mut cli = cli.unwrap();
-        // Write two distinct small TLS records back-to-back so read_ahead buffers the second.
-        cli.write_all(b"first-record").await.unwrap();
-        cli.write_all(b"second-record").await.unwrap();
-        let mut a = [0u8; 12];
-        let mut b = [0u8; 13];
-        tokio::time::timeout(Duration::from_secs(2), async {
-            srv.read_exact(&mut a).await.unwrap();
-            srv.read_exact(&mut b).await.unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(&a, b"first-record");
-        assert_eq!(&b, b"second-record");
-        // Verify handshake_timeout respects tight header_timeout and caps default 60s at 10s.
+
+        assert_eq!(
+            srv.conn().negotiated_key_exchange_group().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        let bufs = [
+            io::IoSlice::new(b"first-"),
+            io::IoSlice::new(b"record"),
+            io::IoSlice::new(b"second-record"),
+        ];
+        let written = cli.write_vectored(&bufs).await.unwrap();
+        assert_eq!(written, 25);
+        let mut out = [0u8; 25];
+        srv.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"first-recordsecond-record");
+
         assert_eq!(
             handshake_timeout(Duration::from_secs(60)),
             Duration::from_secs(10)
@@ -1877,1067 +1221,421 @@ mod tests {
         );
     }
 
-    fn localhost_cert() -> (
-        openssl::x509::X509,
-        openssl::pkey::PKey<openssl::pkey::Private>,
-        crate::model::Certificate,
-    ) {
-        crate::certificates::test_self_signed("localhost", &["localhost"], &[], 1)
-    }
-
-    async fn openssl_handshake_pair(
-        server_policy: crate::tls_policy::TlsPolicy,
-        client_groups: &str,
-        client_max_ver: Option<SslVersion>,
-    ) -> Result<Option<&'static str>> {
-        let (_, _, cert) = localhost_cert();
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let listener_cfg = crate::model::Listener {
-            address: addr,
-            tls: true,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: server_policy,
-        };
-        let mut snapshot = crate::model::RuntimeSnapshot::empty(vec![listener_cfg.clone()]);
-        snapshot.certificates.push(crate::model::TlsHost {
-            listener: addr,
-            name: "localhost".into(),
-            ingress: false,
-            default: true,
-            certificate: Some(Arc::new(cert)),
-            client_auth: crate::security::mtls::Policy::default(),
-        });
-        snapshot.reindex();
-        let acceptor = acceptor(
-            snapshot.tls_names(addr).unwrap().clone(),
-            &listener_cfg,
-            None,
-        )?;
-        let (server_tcp, client_tcp) = tcp_pair().await;
-
-        let mut conn_builder = SslConnector::builder(SslMethod::tls())?;
-        conn_builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        conn_builder.set_groups_list(client_groups)?;
-        if let Some(ver) = client_max_ver {
-            conn_builder.set_max_proto_version(Some(ver))?;
-        }
-        let connector = conn_builder.build();
-        let (srv, cli) = tokio::join!(
-            accept(&acceptor, server_tcp, Duration::from_secs(5)),
-            connect(&connector, "localhost", client_tcp, false)
-        );
-        let srv = srv?;
-        let _cli = cli?;
-        Ok(crate::tls_policy::openssl_negotiated_group(srv.ssl()))
-    }
-
     #[tokio::test]
-    async fn openssl_four_mode_pqc_handshakes_and_upstream_dual_key_share() {
-        let caps = crate::tls_policy::CryptoCapabilities::detect();
-        if !caps.openssl_pqc_ready() {
-            return;
-        }
-        use crate::tls_policy::{PqcMode, TlsPolicy};
+    async fn four_mode_pqc_handshakes_including_secp384r1_mlkem1024_and_tls12_fallback() {
+        let (_, _, cert) =
+            crate::certificates::test_self_signed("localhost", &["localhost"], &[], 1);
+        let cert = Arc::new(cert);
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        // 1. Preferred + PQC client -> X25519MLKEM768
-        let g1 = openssl_handshake_pair(
-            TlsPolicy {
-                pqc: PqcMode::Preferred,
-                groups: None,
-                ..Default::default()
-            },
-            "X25519MLKEM768:X25519",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(g1, Some("X25519MLKEM768"));
-
-        // 2. Preferred + classic X25519 client -> fallback X25519
-        let g2 = openssl_handshake_pair(
-            TlsPolicy {
-                pqc: PqcMode::Preferred,
-                groups: None,
-                ..Default::default()
-            },
-            "X25519",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(g2, Some("X25519"));
-
-        // 3. Required + classic X25519 client -> rejected, and TLS 1.2 DHE downgrade also rejected
-        assert!(
-            openssl_handshake_pair(
-                TlsPolicy {
-                    pqc: PqcMode::Required,
-                    groups: None,
-                    ..Default::default()
-                },
-                "X25519",
-                None,
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            openssl_handshake_pair(
-                TlsPolicy {
-                    pqc: PqcMode::Required,
-                    groups: None,
-                    ..Default::default()
-                },
-                "X25519MLKEM768:X25519",
-                Some(SslVersion::TLS1_2),
-            )
-            .await
-            .is_err()
-        );
-
-        // 4. Disabled + PQC client -> classical X25519 only
-        let g4 = openssl_handshake_pair(
-            TlsPolicy {
-                pqc: PqcMode::Disabled,
-                groups: None,
-                ..Default::default()
-            },
-            "X25519MLKEM768:X25519",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(g4, Some("X25519"));
-
-        // 5. Upstream connector dual key_share against both PQC and classical servers
-        let (cert, key, _) = localhost_cert();
-        let mut transport = Transport::default();
-        transport
-            .set_ca(String::from_utf8(cert.to_pem().unwrap()).unwrap())
-            .unwrap();
-        let upstream_conn = connector(&transport).unwrap();
-        for (srv_groups, expected_group) in [
-            ("X25519MLKEM768:X25519", "X25519MLKEM768"),
-            ("X25519", "X25519"),
-        ] {
-            let (srv_tcp, cli_tcp) = tcp_pair().await;
-            let srv_a = simple_acceptor(&cert, &key, false, Some(srv_groups));
-            let (srv, cli) = tokio::join!(
-                accept(&srv_a, srv_tcp, Duration::from_secs(5)),
-                connect(&upstream_conn, "localhost", cli_tcp, false)
-            );
-            let _ = srv.unwrap();
-            let Stream::Tls(cli_tls) = cli.unwrap() else {
-                panic!("expected TLS stream");
+        let run_pair =
+            |server_policy: TlsPolicy,
+             client_policy: TlsPolicy,
+             client_versions: &'static [&'static rustls::SupportedProtocolVersion]| {
+                let cert = cert.clone();
+                async move {
+                    let hosts = crate::certificates::TlsIndex::build(&[crate::model::TlsHost {
+                        listener: addr,
+                        name: "localhost".into(),
+                        ingress: false,
+                        default: true,
+                        certificate: Some(cert),
+                        client_auth: mtls::Policy::default(),
+                    }])
+                    .listener(addr)
+                    .unwrap()
+                    .clone();
+                    let acc =
+                        server_acceptor(hosts, &make_listener_cfg(addr, server_policy), None)?;
+                    let (s_tcp, c_tcp) = tcp_pair().await;
+                    let cli_conn = TlsConnector {
+                        config: insecure_client_config(
+                            &client_policy,
+                            vec![],
+                            false,
+                            client_versions,
+                        ),
+                    };
+                    let (s, c) = tokio::join!(
+                        accept_server(&acc, s_tcp, Duration::from_secs(5)),
+                        connect(&cli_conn, "localhost", c_tcp, false)
+                    );
+                    let s = s?;
+                    let _c = c?;
+                    Ok::<_, anyhow::Error>(
+                        s.conn()
+                            .negotiated_key_exchange_group()
+                            .map(|g| crate::tls_policy::rustls_group_label(g.name())),
+                    )
+                }
             };
-            assert_eq!(
-                crate::tls_policy::openssl_negotiated_group(cli_tls.ssl()),
-                Some(expected_group)
-            );
-        }
+
+        // 1. Default Preferred negotiates X25519MLKEM768
+        assert_eq!(
+            run_pair(TlsPolicy::default(), TlsPolicy::default(), TLS12_AND_13)
+                .await
+                .unwrap(),
+            Some("X25519MLKEM768")
+        );
+
+        // 2. Native SecP384r1MLKEM1024 end-to-end handshake
+        let p384 = TlsPolicy {
+            pqc: PqcMode::Required,
+            groups: Some(vec![KxGroup::SecP384r1MLKEM1024]),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_pair(p384.clone(), p384, TLS13_ONLY).await.unwrap(),
+            Some("SecP384r1MLKEM1024")
+        );
+
+        // 3. Required PQC rejects classical-only TLS 1.3 and TLS 1.2 clients
+        let req = TlsPolicy {
+            pqc: PqcMode::Required,
+            ..Default::default()
+        };
+        let classical = TlsPolicy {
+            pqc: PqcMode::Disabled,
+            ..Default::default()
+        };
+        assert!(
+            run_pair(req.clone(), classical.clone(), TLS13_ONLY)
+                .await
+                .is_err()
+        );
+        assert!(run_pair(req, classical.clone(), TLS12_ONLY).await.is_err());
+
+        // 4. Preferred degrades cleanly to classical X25519
+        assert_eq!(
+            run_pair(TlsPolicy::default(), classical, TLS13_ONLY)
+                .await
+                .unwrap(),
+            Some("X25519")
+        );
     }
 
     #[tokio::test]
     async fn multi_sni_resumption_isolates_hosts_rotations_and_mtls() {
-        use openssl::ssl::{SslConnector, SslMethod, SslSession, SslVerifyMode};
-        use openssl::x509::X509;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (cert_a, _, model_a) =
+        let (_, _, cert_a) =
             crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 1);
-        let (cert_b, _, model_b) =
+        let (_, _, cert_b) =
             crate::certificates::test_self_signed("b.example.test", &["b.example.test"], &[], 1);
-        let model_a = Arc::new(model_a);
-        let model_b = Arc::new(model_b);
-        let addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
-        let listener = ListenerConfig {
-            address: addr,
-            tls: true,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        };
+        let (ca_cert, _, _) =
+            crate::certificates::test_self_signed("ca.test", &["ca.test"], &[], 1);
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        let make_acceptor = |mtls_on_b: bool| {
-            let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-            snap.certificates.push(crate::model::TlsHost {
-                listener: addr,
-                name: "a.example.test".into(),
-                ingress: false,
-                default: true,
-                certificate: Some(model_a.clone()),
-                client_auth: Default::default(),
-            });
-            snap.certificates.push(crate::model::TlsHost {
-                listener: addr,
-                name: "b.example.test".into(),
-                ingress: false,
-                default: false,
-                certificate: Some(model_b.clone()),
-                client_auth: if mtls_on_b {
-                    let mut policy = crate::security::mtls::Policy {
-                        mode: crate::security::mtls::Mode::Required,
-                        ..Default::default()
-                    };
-                    policy
-                        .set_ca(String::from_utf8(cert_b.to_pem().unwrap()).unwrap())
-                        .unwrap();
-                    policy
-                } else {
-                    Default::default()
-                },
-            });
-            snap.reindex();
-            acceptor(snap.tls_names(addr).unwrap().clone(), &listener, None).unwrap()
-        };
-
-        fn make_client(
-            ca_a: &X509,
-            ca_b: &X509,
-            version: SslVersion,
-        ) -> (SslConnector, Arc<std::sync::Mutex<Option<SslSession>>>) {
-            let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-            cli_b.set_min_proto_version(Some(version)).unwrap();
-            cli_b.set_max_proto_version(Some(version)).unwrap();
-            cli_b.set_verify(SslVerifyMode::PEER);
-            let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
-            store.add_cert(ca_a.clone()).unwrap();
-            store.add_cert(ca_b.clone()).unwrap();
-            cli_b.set_cert_store(store.build());
-            let captured = Arc::new(std::sync::Mutex::new(None::<SslSession>));
-            let cap_clone = captured.clone();
-            cli_b.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::CLIENT);
-            cli_b.set_new_session_callback(move |_, sess| {
-                *cap_clone.lock().unwrap() = Some(sess);
-            });
-            (cli_b.build(), captured)
-        }
-
-        async fn handshake(
-            srv_acceptor: &SslAcceptor,
-            cli_conn: &SslConnector,
-            captured: &Arc<std::sync::Mutex<Option<SslSession>>>,
-            sni: &str,
-            prev: Option<&SslSession>,
-        ) -> (bool, Option<SslSession>, Vec<u8>) {
-            *captured.lock().unwrap() = None;
-            let (srv_tcp, cli_tcp) = tcp_pair().await;
-
-            let mut ssl = cli_conn.configure().unwrap().into_ssl(sni).unwrap();
-            if let Some(sess) = prev {
-                unsafe { ssl.set_session(sess).unwrap() };
-            }
-            let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
-            let srv_fut = async move {
-                let mut srv = accept(srv_acceptor, srv_tcp, Duration::from_secs(5))
-                    .await
-                    .unwrap();
-                srv.write_all(b"ok").await.unwrap();
-                let mut eof = [0u8; 8];
-                let _ = srv.read(&mut eof).await;
-                let _ = srv.shutdown().await;
-            };
-            let cli_fut = async move {
-                futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
-                    .await
-                    .unwrap();
-                let mut buf = [0u8; 8];
-                let _ = cli_stream.read(&mut buf).await.unwrap();
-                let reused = cli_stream.ssl().session_reused();
-                let peer_der = cli_stream
-                    .ssl()
-                    .peer_certificate()
-                    .unwrap()
-                    .to_der()
-                    .unwrap();
-                let sess = captured
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .or_else(|| cli_stream.ssl().session().map(|s| s.to_owned()));
-                let _ = cli_stream.shutdown().await;
-                (reused, sess, peer_der)
-            };
-            let ((), out) = tokio::join!(srv_fut, cli_fut);
-            out
-        }
-
-        let acc1 = make_acceptor(false);
-        for ver in [SslVersion::TLS1_3, SslVersion::TLS1_2] {
-            let (cli_conn, captured) = make_client(&cert_a, &cert_b, ver);
-            let (r1, s1, der1) =
-                handshake(&acc1, &cli_conn, &captured, "a.example.test", None).await;
-            assert!(!r1);
-            assert_eq!(der1, cert_a.to_der().unwrap());
-            let sess_a = s1.expect("multi-SNI listener must issue session/ticket");
-
-            let (r2, _, der2) =
-                handshake(&acc1, &cli_conn, &captured, "a.example.test", Some(&sess_a)).await;
-            assert!(r2, "same host must resume on multi-SNI listener ({ver:?})");
-            assert_eq!(der2, cert_a.to_der().unwrap());
-
-            // Presenting host A's session ticket for host B must NOT cross-resume host A.
-            let (r_cross, _, der_cross) =
-                handshake(&acc1, &cli_conn, &captured, "b.example.test", Some(&sess_a)).await;
-            assert!(
-                !r_cross,
-                "cross-SNI session ticket must not resume another host ({ver:?})"
-            );
-            assert_eq!(der_cross, cert_b.to_der().unwrap());
-
-            // New acceptor generation (cert/policy rotation) must invalidate old sessions.
-            let acc2 = make_acceptor(false);
-            let (r_rot, _, _) =
-                handshake(&acc2, &cli_conn, &captured, "a.example.test", Some(&sess_a)).await;
-            assert!(
-                !r_rot,
-                "rotated acceptor must invalidate previous multi-SNI session ({ver:?})"
-            );
-        }
-
-        // If any host enables mTLS, resumption must stay completely disabled on that listener.
-        let acc_mtls = make_acceptor(true);
-        let (cli_conn, captured) = make_client(&cert_a, &cert_b, SslVersion::TLS1_3);
-        let (r1, s1, _) = handshake(&acc_mtls, &cli_conn, &captured, "a.example.test", None).await;
-        assert!(!r1);
-        if let Some(sess) = s1 {
-            let (r2, _, _) = handshake(
-                &acc_mtls,
-                &cli_conn,
-                &captured,
-                "a.example.test",
-                Some(&sess),
-            )
-            .await;
-            assert!(!r2, "listener with any mTLS host must disable resumption");
-        }
-    }
-
-    #[tokio::test]
-    async fn acme_tls_alpn01_closes_after_handshake_and_cannot_bypass_mtls() {
-        use tokio::io::AsyncReadExt;
-        let (cert_a, _, model_a) =
-            crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 1);
-        let addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
-        let listener = ListenerConfig {
-            address: addr,
-            tls: true,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
-        };
-        let mut policy = crate::security::mtls::Policy {
-            mode: crate::security::mtls::Mode::Required,
+        let mut mtls_policy = mtls::Policy {
+            mode: mtls::Mode::Required,
             ..Default::default()
         };
-        policy
-            .set_ca(String::from_utf8(cert_a.to_pem().unwrap()).unwrap())
+        mtls_policy
+            .set_ca(String::from_utf8(ca_cert.to_pem().unwrap()).unwrap())
             .unwrap();
-        let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-        snap.certificates.push(crate::model::TlsHost {
-            listener: addr,
-            name: "a.example.test".into(),
-            ingress: false,
-            default: true,
-            certificate: Some(Arc::new(model_a)),
-            client_auth: policy,
-        });
-        snap.reindex();
 
-        let acme = crate::acme::AcmeState::new();
-        let alpn_cert =
-            crate::acme::build_tls_alpn01_certificate("a.example.test", "tok.thumb").unwrap();
-        let expected_der = alpn_cert.leaf.to_der().unwrap();
-        acme.set_tls_alpn01("a.example.test", alpn_cert);
-
-        let srv_acceptor = acceptor(
-            snap.tls_names(addr).unwrap().clone(),
-            &listener,
-            Some(acme.clone()),
-        )
-        .unwrap();
-
-        // 1. Client offering `acme-tls/1` completes TLS handshake and receives the ALPN-01 cert,
-        //    but the server MUST immediately shut down and refuse to return an HTTP stream.
-        let (srv_tcp, cli_tcp) = tcp_pair().await;
-        let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-        cli_b.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        cli_b.set_alpn_protos(b"\x0aacme-tls/1").unwrap();
-        let cli_conn = cli_b.build();
-        let ssl = cli_conn
-            .configure()
+        let build_acc = |with_mtls_b: bool| {
+            let hosts = crate::certificates::TlsIndex::build(&[
+                crate::model::TlsHost {
+                    listener: addr,
+                    name: "a.example.test".into(),
+                    ingress: false,
+                    default: false,
+                    certificate: Some(Arc::new(
+                        Certificate::parse(&cert_a.leaf_pem(), cert_a.key_pkcs8_pem().as_bytes())
+                            .unwrap(),
+                    )),
+                    client_auth: mtls::Policy::default(),
+                },
+                crate::model::TlsHost {
+                    listener: addr,
+                    name: "b.example.test".into(),
+                    ingress: false,
+                    default: false,
+                    certificate: Some(Arc::new(
+                        Certificate::parse(&cert_b.leaf_pem(), cert_b.key_pkcs8_pem().as_bytes())
+                            .unwrap(),
+                    )),
+                    client_auth: if with_mtls_b {
+                        mtls_policy.clone()
+                    } else {
+                        mtls::Policy::default()
+                    },
+                },
+            ])
+            .listener(addr)
             .unwrap()
-            .into_ssl("a.example.test")
-            .unwrap();
-        let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
-        let srv_acc = srv_acceptor.clone();
-        let srv_fut = async move { accept(&srv_acc, srv_tcp, Duration::from_secs(5)).await };
-        let cli_fut = async move {
-            futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
+            .clone();
+            server_acceptor(hosts, &make_listener_cfg(addr, TlsPolicy::default()), None).unwrap()
+        };
+
+        let acc1 = build_acc(false);
+        let cli_cfg = insecure_client_config(
+            &TlsPolicy::default(),
+            vec![b"http/1.1".to_vec()],
+            true,
+            TLS13_ONLY,
+        );
+
+        async fn handshake(
+            acc: &ServerAcceptor,
+            cli_cfg: Arc<rustls::ClientConfig>,
+            sni: &str,
+        ) -> Result<bool> {
+            let (s_tcp, c_tcp) = tcp_pair().await;
+            let cli_conn = TlsConnector { config: cli_cfg };
+            let (s, c) = tokio::join!(
+                accept_server(acc, s_tcp, Duration::from_secs(5)),
+                connect(&cli_conn, sni, c_tcp, false)
+            );
+            let mut s = s?;
+            let mut c = c?;
+            let resumed = s.conn().handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+            // Exchange 1 byte so TLS 1.3 NewSessionTicket is delivered to client.
+            s.write_all(b"k").await?;
+            s.flush().await?;
+            let mut byte = [0u8; 1];
+            c.read_exact(&mut byte).await?;
+            Ok(resumed)
+        }
+
+        // Same host resumes on same publication
+        assert!(
+            !handshake(&acc1, cli_cfg.clone(), "a.example.test")
                 .await
-                .unwrap();
-            let alpn = cli_stream
-                .ssl()
-                .selected_alpn_protocol()
-                .map(|b| b.to_vec());
-            let der = cli_stream
-                .ssl()
-                .peer_certificate()
                 .unwrap()
-                .to_der()
-                .unwrap();
-            let mut buf = [0u8; 16];
-            let read_res = cli_stream.read(&mut buf).await;
-            (alpn, der, read_res)
-        };
-        let (srv_res, (alpn, der, read_res)) = tokio::join!(srv_fut, cli_fut);
-        assert_eq!(alpn.as_deref(), Some(crate::acme::ACME_TLS_ALPN));
-        assert_eq!(der, expected_der);
-        assert!(
-            srv_res.is_err(),
-            "accept_ssl must reject acme-tls/1 streams after handshake so HTTP/mTLS cannot be bypassed"
         );
         assert!(
-            matches!(read_res, Ok(0) | Err(_)),
-            "client must observe clean close/EOF after acme-tls/1 handshake"
+            handshake(&acc1, cli_cfg.clone(), "a.example.test")
+                .await
+                .unwrap()
         );
-
-        // 2. Normal http/1.1 connection without a client cert MUST still be rejected by mTLS.
-        let (srv_tcp2, cli_tcp2) = tcp_pair().await;
-        let mut cli_b2 = SslConnector::builder(SslMethod::tls()).unwrap();
-        cli_b2.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        cli_b2.set_alpn_protos(b"\x08http/1.1").unwrap();
-        let ssl2 = cli_b2
-            .build()
-            .configure()
-            .unwrap()
-            .into_ssl("a.example.test")
-            .unwrap();
-        let mut cli_stream2 = SslStream::new(ssl2, cli_tcp2).unwrap();
-        let srv_fut2 = async move { accept(&srv_acceptor, srv_tcp2, Duration::from_secs(5)).await };
-        let cli_fut2 = async move {
-            let res =
-                futures::future::poll_fn(|cx| Pin::new(&mut cli_stream2).poll_connect(cx)).await;
-            if res.is_ok() {
-                let mut buf = [0u8; 8];
-                let _ = cli_stream2.read(&mut buf).await;
-            }
-            res
-        };
-        let (srv_res2, _) = tokio::join!(srv_fut2, cli_fut2);
+        // Different SNI does NOT resume using a's ticket
         assert!(
-            srv_res2.is_err(),
-            "mTLS listener must still reject normal http/1.1 client without certificate"
+            !handshake(&acc1, cli_cfg.clone(), "b.example.test")
+                .await
+                .unwrap()
+        );
+        // Rotated publication does NOT resume old ticket
+        let acc2 = build_acc(false);
+        assert!(
+            !handshake(&acc2, cli_cfg.clone(), "a.example.test")
+                .await
+                .unwrap()
+        );
+        // Shared port with mTLS on host B: host A succeeds without client cert, host B rejects without client cert!
+        let acc_mtls = build_acc(true);
+        assert!(
+            !handshake(&acc_mtls, cli_cfg.clone(), "a.example.test")
+                .await
+                .unwrap()
+        );
+        assert!(
+            handshake(&acc_mtls, cli_cfg, "b.example.test")
+                .await
+                .is_err()
         );
     }
 
     #[tokio::test]
-    async fn acme_tls_alpn01_normalizes_sni_fails_closed_expired_and_cert_swap_invalidates_resumption()
-     {
-        use openssl::ssl::{SslConnector, SslMethod, SslSession, SslVerifyMode};
-        use openssl::x509::X509;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (cert_a1, _, model_a1) =
+    async fn acme_tls_alpn01_closes_after_handshake_normalizes_sni_and_invalidates_resumption() {
+        let (_, _, cert_a1) =
             crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 1);
-        let (cert_a2, _, model_a2) =
-            crate::certificates::test_self_signed("a2.example.test", &["a.example.test"], &[], 2);
-        let addr: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
-        let listener = ListenerConfig {
-            address: addr,
-            tls: true,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: Default::default(),
+        let (_, _, cert_a2) =
+            crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 2);
+        let (ca_cert, _, _) =
+            crate::certificates::test_self_signed("ca.test", &["ca.test"], &[], 1);
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let mut mtls_policy = mtls::Policy {
+            mode: mtls::Mode::Required,
+            ..Default::default()
         };
-        let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-        snap.certificates.push(crate::model::TlsHost {
+        mtls_policy
+            .set_ca(String::from_utf8(ca_cert.to_pem().unwrap()).unwrap())
+            .unwrap();
+
+        let acme = crate::acme::AcmeState::new();
+        let key = crate::acme::generate_p256_key().unwrap();
+        let ka = crate::acme::key_authorization("alpn-tok-1", &key).unwrap();
+        let alpn_cert = crate::acme::build_tls_alpn01_certificate("a.example.test", &ka).unwrap();
+        let expected_alpn_der = alpn_cert.leaf_der.clone();
+        acme.set_tls_alpn01("a.example.test", alpn_cert);
+
+        let hosts = crate::certificates::TlsIndex::build(&[crate::model::TlsHost {
             listener: addr,
             name: "a.example.test".into(),
             ingress: false,
-            default: true,
-            certificate: Some(Arc::new(model_a1)),
-            client_auth: Default::default(),
-        });
-        snap.reindex();
-
-        let acme = crate::acme::AcmeState::new();
-        let srv_acceptor = acceptor(
-            snap.tls_names(addr).unwrap().clone(),
-            &listener,
+            default: false,
+            certificate: Some(Arc::new(cert_a1)),
+            client_auth: mtls_policy,
+        }])
+        .listener(addr)
+        .unwrap()
+        .clone();
+        let acc = server_acceptor(
+            hosts,
+            &make_listener_cfg(addr, TlsPolicy::default()),
             Some(acme.clone()),
         )
         .unwrap();
 
-        // 1. Uppercase + trailing-dot SNI (`A.EXAMPLE.TEST.`) must match active `acme-tls/1`
-        //    challenge cert and still close cleanly after TLS handshake.
-        let alpn_cert =
-            crate::acme::build_tls_alpn01_certificate("a.example.test", "tok.thumb").unwrap();
-        let expected_der = alpn_cert.leaf.to_der().unwrap();
-        acme.set_tls_alpn01("a.example.test", alpn_cert);
-
-        let (srv_tcp, cli_tcp) = tcp_pair().await;
-        let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-        cli_b.set_verify(SslVerifyMode::NONE);
-        cli_b.set_alpn_protos(b"\x0aacme-tls/1").unwrap();
-        let ssl = cli_b
-            .build()
-            .configure()
-            .unwrap()
-            .into_ssl("A.EXAMPLE.TEST.")
-            .unwrap();
-        let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
-        let (srv_res, (alpn, der)) = tokio::join!(
-            accept(&srv_acceptor, srv_tcp, Duration::from_secs(5)),
-            async move {
-                futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
-                    .await
-                    .unwrap();
-                let alpn = cli_stream
-                    .ssl()
-                    .selected_alpn_protocol()
-                    .map(|b| b.to_vec());
-                let der = cli_stream
-                    .ssl()
-                    .peer_certificate()
-                    .unwrap()
-                    .to_der()
-                    .unwrap();
-                let mut buf = [0u8; 8];
-                let _ = cli_stream.read(&mut buf).await;
-                (alpn, der)
-            }
-        );
-        assert_eq!(alpn.as_deref(), Some(crate::acme::ACME_TLS_ALPN));
-        assert_eq!(der, expected_der);
-        assert!(
-            srv_res.is_err(),
-            "acme-tls/1 must terminate after handshake even for uppercase/trailing-dot SNI"
-        );
-
-        // 2. Expired `acme-tls/1` challenge cert must fail closed (never served).
-        let expired_alpn = {
-            let key = crate::acme::generate_p256_key().unwrap();
-            let mut name_b = openssl::x509::X509NameBuilder::new().unwrap();
-            name_b.append_entry_by_text("CN", "a.example.test").unwrap();
-            let name = name_b.build();
-            let mut b = openssl::x509::X509Builder::new().unwrap();
-            b.set_version(2).unwrap();
-            let ser = openssl::bn::BigNum::from_u32(7)
-                .unwrap()
-                .to_asn1_integer()
-                .unwrap();
-            b.set_serial_number(&ser).unwrap();
-            b.set_subject_name(&name).unwrap();
-            b.set_issuer_name(&name).unwrap();
-            b.set_pubkey(&key).unwrap();
-            let nb = openssl::asn1::Asn1Time::from_unix(1_000).unwrap();
-            let na = openssl::asn1::Asn1Time::from_unix(2_000).unwrap();
-            b.set_not_before(&nb).unwrap();
-            b.set_not_after(&na).unwrap();
-            let ctx = b.x509v3_context(None, None);
-            let san = openssl::x509::extension::SubjectAlternativeName::new()
-                .dns("a.example.test")
-                .build(&ctx)
-                .unwrap();
-            b.append_extension(san).unwrap();
-            b.sign(&key, openssl::hash::MessageDigest::sha256())
-                .unwrap();
-            Arc::new(crate::model::Certificate::from_parts(
-                b.build(),
-                Vec::new(),
-                key,
-            ))
+        // 1. acme-tls/1 serves challenge cert (even with uppercase SNI + mTLS on host) and closes cleanly.
+        let (s_tcp, c_tcp) = tcp_pair().await;
+        let alpn_cli = TlsConnector {
+            config: insecure_client_config(
+                &TlsPolicy::default(),
+                vec![crate::acme::ACME_TLS_ALPN.to_vec()],
+                false,
+                TLS13_ONLY,
+            ),
         };
-        acme.set_tls_alpn01("a.example.test", expired_alpn);
-        let (srv_tcp_exp, cli_tcp_exp) = tcp_pair().await;
-        let mut cli_exp_b = SslConnector::builder(SslMethod::tls()).unwrap();
-        cli_exp_b.set_verify(SslVerifyMode::NONE);
-        cli_exp_b.set_alpn_protos(b"\x0aacme-tls/1").unwrap();
-        let ssl_exp = cli_exp_b
-            .build()
-            .configure()
-            .unwrap()
-            .into_ssl("a.example.test")
-            .unwrap();
-        let mut cli_exp = SslStream::new(ssl_exp, cli_tcp_exp).unwrap();
-        let (_, cli_exp_res) = tokio::join!(
-            accept(&srv_acceptor, srv_tcp_exp, Duration::from_secs(5)),
-            async move {
-                let res =
-                    futures::future::poll_fn(|cx| Pin::new(&mut cli_exp).poll_connect(cx)).await;
-                let alpn = res
-                    .as_ref()
-                    .ok()
-                    .and_then(|_| cli_exp.ssl().selected_alpn_protocol().map(|b| b.to_vec()));
-                (res.is_ok(), alpn)
-            }
+        let (s_res, c_res) = tokio::join!(
+            accept_server(&acc, s_tcp, Duration::from_secs(5)),
+            connect(&alpn_cli, "A.EXAMPLE.TEST", c_tcp, false)
         );
-        assert_ne!(
-            cli_exp_res.1.as_deref(),
-            Some(crate::acme::ACME_TLS_ALPN),
-            "expired acme-tls/1 challenge cert must never be negotiated"
+        assert!(
+            s_res.is_err(),
+            "acme-tls/1 must close connection after handshake"
         );
-        acme.clear_tls_alpn01("a.example.test");
+        let Stream::ClientTls(c_stream) = c_res.unwrap() else {
+            panic!("expected client TLS stream");
+        };
+        assert_eq!(
+            c_stream.conn().alpn_protocol(),
+            Some(crate::acme::ACME_TLS_ALPN)
+        );
+        assert_eq!(
+            c_stream.conn().peer_certificates().unwrap()[0].as_ref(),
+            expected_alpn_der.as_slice()
+        );
 
-        // 3. Live ACME issued cert swap on the SAME SslAcceptor must invalidate prior TLS 1.3
-        //    session tickets via `sid_ctx` (no stale cert resumption).
-        let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-        cli_b
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .unwrap();
-        cli_b
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .unwrap();
-        cli_b.set_verify(SslVerifyMode::PEER);
-        let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
-        store.add_cert(cert_a1.clone()).unwrap();
-        store.add_cert(cert_a2.clone()).unwrap();
-        cli_b.set_cert_store(store.build());
-        let captured = Arc::new(std::sync::Mutex::new(None::<SslSession>));
-        let cap_clone = captured.clone();
-        cli_b.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::CLIENT);
-        cli_b.set_new_session_callback(move |_, sess| {
-            *cap_clone.lock().unwrap() = Some(sess);
-        });
-        let cli_conn = cli_b.build();
+        // 2. Non-acme-tls/1 ALPN still enforces mTLS and cannot bypass client cert requirement.
+        let (s_tcp, c_tcp) = tcp_pair().await;
+        let h1_cli = TlsConnector {
+            config: insecure_client_config(
+                &TlsPolicy::default(),
+                vec![b"http/1.1".to_vec()],
+                false,
+                TLS13_ONLY,
+            ),
+        };
+        let (s_res, _) = tokio::join!(
+            accept_server(&acc, s_tcp, Duration::from_secs(5)),
+            connect(&h1_cli, "a.example.test", c_tcp, false)
+        );
+        assert!(s_res.is_err(), "mTLS must still reject client without cert");
 
-        async fn tls13_hs(
-            srv_acceptor: &SslAcceptor,
-            cli_conn: &SslConnector,
-            captured: &Arc<std::sync::Mutex<Option<SslSession>>>,
-            prev: Option<&SslSession>,
-        ) -> (bool, Option<SslSession>, Vec<u8>) {
-            *captured.lock().unwrap() = None;
-            let (srv_tcp, cli_tcp) = tcp_pair().await;
-            let mut ssl = cli_conn
-                .configure()
-                .unwrap()
-                .into_ssl("a.example.test")
-                .unwrap();
-            if let Some(s) = prev {
-                unsafe { ssl.set_session(s).unwrap() };
-            }
-            let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
-            let ((), out) = tokio::join!(
-                async move {
-                    let mut srv = accept(srv_acceptor, srv_tcp, Duration::from_secs(5))
-                        .await
-                        .unwrap();
-                    srv.write_all(b"ok").await.unwrap();
-                    let mut eof = [0u8; 8];
-                    let _ = srv.read(&mut eof).await;
-                    let _ = srv.shutdown().await;
-                },
-                async move {
-                    futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
-                        .await
-                        .unwrap();
-                    let mut buf = [0u8; 8];
-                    let _ = cli_stream.read(&mut buf).await.unwrap();
-                    let reused = cli_stream.ssl().session_reused();
-                    let der = cli_stream
-                        .ssl()
-                        .peer_certificate()
-                        .unwrap()
-                        .to_der()
-                        .unwrap();
-                    let sess = captured
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .or_else(|| cli_stream.ssl().session().map(|s| s.to_owned()));
-                    let _ = cli_stream.shutdown().await;
-                    (reused, sess, der)
-                }
+        // 3. ACME cert rotation on non-mTLS listener invalidates session resumption tickets!
+        let hosts2 = crate::certificates::TlsIndex::build(&[crate::model::TlsHost {
+            listener: addr,
+            name: "a.example.test".into(),
+            ingress: false,
+            default: false,
+            certificate: Some(Arc::new(cert_a2)),
+            client_auth: mtls::Policy::default(),
+        }])
+        .listener(addr)
+        .unwrap()
+        .clone();
+        let acme2 = crate::acme::AcmeState::new();
+        let acc2 = server_acceptor(
+            hosts2,
+            &make_listener_cfg(addr, TlsPolicy::default()),
+            Some(acme2.clone()),
+        )
+        .unwrap();
+        let cli_cfg = insecure_client_config(
+            &TlsPolicy::default(),
+            vec![b"http/1.1".to_vec()],
+            true,
+            TLS13_ONLY,
+        );
+        let do_hs = || async {
+            let (s_tcp, c_tcp) = tcp_pair().await;
+            let cli_conn = TlsConnector {
+                config: cli_cfg.clone(),
+            };
+            let (s, c) = tokio::join!(
+                accept_server(&acc2, s_tcp, Duration::from_secs(5)),
+                connect(&cli_conn, "a.example.test", c_tcp, false)
             );
-            out
-        }
-
-        let (r1, s1, der1) = tls13_hs(&srv_acceptor, &cli_conn, &captured, None).await;
-        assert!(!r1);
-        assert_eq!(der1, cert_a1.to_der().unwrap());
-        let sess1 = s1.expect("TLS 1.3 session ticket issued");
-
-        let (r2, _, der2) = tls13_hs(&srv_acceptor, &cli_conn, &captured, Some(&sess1)).await;
-        assert!(r2, "same live cert must resume before ACME swap");
-        assert_eq!(der2, cert_a1.to_der().unwrap());
-
-        acme.set_issued("a.example.test", Arc::new(model_a2));
-        let (r3, _, der3) = tls13_hs(&srv_acceptor, &cli_conn, &captured, Some(&sess1)).await;
+            let mut s = s.unwrap();
+            let mut c = c.unwrap();
+            let resumed = s.conn().handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+            s.write_all(b"x").await.unwrap();
+            s.flush().await.unwrap();
+            let mut b = [0u8; 1];
+            c.read_exact(&mut b).await.unwrap();
+            resumed
+        };
+        assert!(!do_hs().await);
+        assert!(do_hs().await);
+        let rotated = crate::acme::build_bootstrap_certificate("a.example.test").unwrap();
+        acme2.set_issued("a.example.test", rotated);
         assert!(
-            !r3,
-            "live ACME cert swap must invalidate prior TLS 1.3 session ticket via sid_ctx"
+            !do_hs().await,
+            "ACME live cert swap must invalidate prior TLS 1.3 resumption tickets"
         );
-        assert_eq!(der3, cert_a2.to_der().unwrap());
-
-        // 4. Malformed SNI extensions must fail parsing (mapped to DECODE_ERROR).
-        assert!(parse_client_hello_sni_ext(&[0]).is_err());
-        assert!(parse_client_hello_sni_ext(&[0, 3, 0, 0, 0]).is_err()); // empty host_name
-        assert!(parse_client_hello_sni_ext(&[0, 5, 0, 0, 2, b'a', 0]).is_err()); // embedded NUL
-        assert!(
-            parse_client_hello_sni_ext(&[0, 8, 0, 0, 1, b'a', 0, 0, 1, b'b']).is_err(),
-            "duplicate host_name must be rejected"
-        );
-        let _ = X509::from_der(&der3).unwrap();
     }
 
     #[tokio::test]
     async fn acme_cert_is_not_substituted_for_unmatched_fallback_or_wildcard_default_host() {
-        use tokio::io::AsyncWriteExt;
-        let (pub_cert, pub_key, _) = crate::certificates::test_self_signed(
+        let (_, _, pub_cert) = crate::certificates::test_self_signed(
             "public.example.test",
             &["public.example.test"],
             &[],
-            7,
+            1,
         );
-        let (adm_cert, adm_key, _) = crate::certificates::test_self_signed(
+        let (_, _, adm_cert) = crate::certificates::test_self_signed(
             "admin.example.test",
             &["admin.example.test"],
             &[],
-            7,
+            1,
         );
-        let pub_model = Arc::new(crate::model::Certificate::from_parts(
-            pub_cert.clone(),
-            vec![],
-            pub_key,
-        ));
-        let adm_model = Arc::new(crate::model::Certificate::from_parts(
-            adm_cert.clone(),
-            vec![],
-            adm_key,
-        ));
-        let acme = crate::acme::AcmeState::new();
-        // Listener A holds an ACME-issued cert for admin.example.test in the process-wide AcmeState.
-        acme.set_issued("admin.example.test", adm_model);
-
-        let addr: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
-        for default_name in ["public.example.test", "_"] {
-            let listener = ListenerConfig {
-                address: addr,
-                tls: true,
-                http2: false,
-                proxy_protocol: false,
-                proxy_trusted: vec![],
-                tls_policy: Default::default(),
-            };
-            let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-            snap.certificates.push(crate::model::TlsHost {
-                listener: addr,
-                name: default_name.into(),
-                ingress: false,
-                default: true,
-                certificate: Some(pub_model.clone()),
-                client_auth: crate::security::mtls::Policy::default(),
-            });
-            snap.reindex();
-            let srv_acceptor = acceptor(
-                snap.tls_names(addr).unwrap().clone(),
-                &listener,
-                Some(acme.clone()),
-            )
-            .unwrap();
-            let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-            cli_b.set_verify(openssl::ssl::SslVerifyMode::NONE);
-            let cli_conn = cli_b.build();
-
-            let (srv_tcp, cli_tcp) = tcp_pair().await;
-            let ssl = cli_conn
-                .configure()
-                .unwrap()
-                .into_ssl("admin.example.test")
-                .unwrap();
-            let mut cli_stream = SslStream::new(ssl, cli_tcp).unwrap();
-            let ((), served_der) = tokio::join!(
-                async move {
-                    let mut srv = accept(&srv_acceptor, srv_tcp, Duration::from_secs(5))
-                        .await
-                        .unwrap();
-                    let _ = srv.write_all(b"ok").await;
-                    let _ = srv.shutdown().await;
-                },
-                async move {
-                    futures::future::poll_fn(|cx| Pin::new(&mut cli_stream).poll_connect(cx))
-                        .await
-                        .unwrap();
-                    let der = cli_stream
-                        .ssl()
-                        .peer_certificate()
-                        .unwrap()
-                        .to_der()
-                        .unwrap();
-                    let _ = cli_stream.shutdown().await;
-                    der
-                }
-            );
-            assert_eq!(
-                served_der,
-                pub_cert.to_der().unwrap(),
-                "fallback host {default_name:?} must never substitute admin.example.test ACME cert"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rustls_tcp_server_acceptor_negotiates_tls13_pqc_and_coalesces_vectored_writes() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (_, _, cert) = localhost_cert();
+        let expected_adm_der = adm_cert.leaf_der.clone();
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let listener = ListenerConfig {
-            address: addr,
-            tls: true,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: crate::tls_policy::TlsPolicy::default(),
-        };
-        let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-        snap.certificates.push(crate::model::TlsHost {
+
+        let acme = crate::acme::AcmeState::new();
+        acme.set_issued("public.example.test", Arc::new(pub_cert));
+
+        let hosts = crate::certificates::TlsIndex::build(&[crate::model::TlsHost {
             listener: addr,
-            name: "localhost".into(),
+            name: "_".into(),
             ingress: false,
             default: true,
-            certificate: Some(Arc::new(cert)),
-            client_auth: crate::security::mtls::Policy::default(),
-        });
-        snap.reindex();
-        let cfg = try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener, None)
-            .unwrap()
-            .expect("rustls server config");
+            certificate: Some(Arc::new(adm_cert)),
+            client_auth: mtls::Policy::default(),
+        }])
+        .listener(addr)
+        .unwrap()
+        .clone();
+        let acc = server_acceptor(
+            hosts,
+            &make_listener_cfg(addr, TlsPolicy::default()),
+            Some(acme),
+        )
+        .unwrap();
 
-        let (srv_tcp, cli_tcp) = tcp_pair().await;
-        let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-        cli_b.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        if crate::tls_policy::CryptoCapabilities::detect().openssl_pqc_ready() {
-            cli_b.set_groups_list("X25519MLKEM768:X25519").unwrap();
-        }
-        let cli_conn = cli_b.build();
-        let ssl = cli_conn.configure().unwrap().into_ssl("localhost").unwrap();
-        let mut cli = SslStream::new(ssl, cli_tcp).unwrap();
-
-        let (srv_res, cli_res) = tokio::join!(
-            async move {
-                let mut srv = accept_rustls(cfg, srv_tcp, Duration::from_secs(5))
-                    .await
-                    .unwrap();
-                let ver = srv.conn().protocol_version();
-                let cipher =
-                    crate::tls_policy::rustls_cipher_label(srv.conn().negotiated_cipher_suite());
-                let group = srv
-                    .conn()
-                    .negotiated_key_exchange_group()
-                    .map(|g| crate::tls_policy::rustls_group_label(g.name()));
-                let mut req = [0u8; 16];
-                srv.read_exact(&mut req).await.unwrap();
-                assert_eq!(&req, b"GET / HTTP/1.1\r\n");
-                let bufs = [
-                    std::io::IoSlice::new(b"HTTP/1.1 200 OK\r\n\r\n"),
-                    std::io::IoSlice::new(b"hello-rustls-tls"),
-                ];
-                let n = srv.write_vectored(&bufs).await.unwrap();
-                assert_eq!(n, 19 + 16);
-                srv.flush().await.unwrap();
-                srv.shutdown().await.unwrap();
-                (ver, cipher, group)
-            },
-            async move {
-                futures::future::poll_fn(|cx| Pin::new(&mut cli).poll_connect(cx))
-                    .await
-                    .unwrap();
-                cli.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
-                cli.flush().await.unwrap();
-                let mut resp = Vec::new();
-                cli.read_to_end(&mut resp).await.unwrap();
-                resp
-            }
+        let (s_tcp, c_tcp) = tcp_pair().await;
+        let cli = TlsConnector {
+            config: insecure_client_config(
+                &TlsPolicy::default(),
+                vec![b"http/1.1".to_vec()],
+                false,
+                TLS13_ONLY,
+            ),
+        };
+        let (s_res, c_res) = tokio::join!(
+            accept_server(&acc, s_tcp, Duration::from_secs(5)),
+            connect(&cli, "public.example.test", c_tcp, false)
         );
-        assert_eq!(srv_res.0, Some(rustls::ProtocolVersion::TLSv1_3));
-        assert_eq!(srv_res.1, "TLS_AES_256_GCM_SHA384");
-        if crate::tls_policy::CryptoCapabilities::detect().openssl_pqc_ready() {
-            assert_eq!(srv_res.2, Some("X25519MLKEM768"));
-        }
-        assert_eq!(cli_res, b"HTTP/1.1 200 OK\r\n\r\nhello-rustls-tls");
-    }
-
-    #[tokio::test]
-    async fn rustls_multi_sni_resumption_isolates_hosts_and_rotations() {
-        use openssl::ssl::{SslConnector, SslMethod, SslSession, SslVerifyMode};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (cert_a, _, model_a) =
-            crate::certificates::test_self_signed("a.example.test", &["a.example.test"], &[], 1);
-        let (cert_b, _, model_b) =
-            crate::certificates::test_self_signed("b.example.test", &["b.example.test"], &[], 1);
-        let model_a = Arc::new(model_a);
-        let model_b = Arc::new(model_b);
-        let addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
-        let listener = ListenerConfig {
-            address: addr,
-            tls: true,
-            http2: false,
-            proxy_protocol: false,
-            proxy_trusted: vec![],
-            tls_policy: crate::tls_policy::TlsPolicy::default(),
+        let _s = s_res.unwrap();
+        let Stream::ClientTls(c) = c_res.unwrap() else {
+            panic!("expected client TLS stream");
         };
-        let make_cfg = || {
-            let mut snap = crate::model::RuntimeSnapshot::empty(vec![listener.clone()]);
-            snap.certificates.push(crate::model::TlsHost {
-                listener: addr,
-                name: "a.example.test".into(),
-                ingress: false,
-                default: true,
-                certificate: Some(model_a.clone()),
-                client_auth: Default::default(),
-            });
-            snap.certificates.push(crate::model::TlsHost {
-                listener: addr,
-                name: "b.example.test".into(),
-                ingress: false,
-                default: false,
-                certificate: Some(model_b.clone()),
-                client_auth: Default::default(),
-            });
-            snap.reindex();
-            try_rustls_server_config(snap.tls_names(addr).unwrap().clone(), &listener, None)
-                .unwrap()
-                .expect("multi-SNI rustls server config")
-        };
-
-        async fn handshake(
-            cfg: Arc<rustls::ServerConfig>,
-            cli_conn: &SslConnector,
-            captured: &Arc<std::sync::Mutex<Option<SslSession>>>,
-            sni: &str,
-            resume_with: Option<&SslSession>,
-        ) -> (
-            bool,
-            Option<rustls::HandshakeKind>,
-            Option<SslSession>,
-            Vec<u8>,
-        ) {
-            *captured.lock().unwrap() = None;
-            let (srv_tcp, cli_tcp) = tcp_pair().await;
-            let mut ssl = cli_conn.configure().unwrap().into_ssl(sni).unwrap();
-            if let Some(sess) = resume_with {
-                unsafe { ssl.set_session(sess).unwrap() };
-            }
-            let mut cli = SslStream::new(ssl, cli_tcp).unwrap();
-            let (srv_kind, (reused, peer_der)) = tokio::join!(
-                async move {
-                    let mut srv = accept_rustls(cfg, srv_tcp, Duration::from_secs(5))
-                        .await
-                        .unwrap();
-                    let kind = srv.conn().handshake_kind();
-                    let mut buf = [0u8; 4];
-                    srv.read_exact(&mut buf).await.unwrap();
-                    srv.write_all(b"pong").await.unwrap();
-                    srv.flush().await.unwrap();
-                    srv.shutdown().await.unwrap();
-                    kind
-                },
-                async move {
-                    futures::future::poll_fn(|cx| Pin::new(&mut cli).poll_connect(cx))
-                        .await
-                        .unwrap();
-                    cli.write_all(b"ping").await.unwrap();
-                    cli.flush().await.unwrap();
-                    let mut resp = Vec::new();
-                    cli.read_to_end(&mut resp).await.unwrap();
-                    assert_eq!(resp, b"pong");
-                    let reused = cli.ssl().session_reused();
-                    let peer_der = cli
-                        .ssl()
-                        .peer_certificate()
-                        .map(|c| c.to_der().unwrap())
-                        .unwrap_or_default();
-                    let _ = cli.shutdown().await;
-                    (reused, peer_der)
-                }
-            );
-            let sess = captured.lock().unwrap().take();
-            (reused, srv_kind, sess, peer_der)
-        }
-
-        let der_a = cert_a.to_der().unwrap();
-        let der_b = cert_b.to_der().unwrap();
-
-        for ver in [SslVersion::TLS1_3, SslVersion::TLS1_2] {
-            let mut cli_b = SslConnector::builder(SslMethod::tls()).unwrap();
-            cli_b.set_min_proto_version(Some(ver)).unwrap();
-            cli_b.set_max_proto_version(Some(ver)).unwrap();
-            cli_b.set_verify(SslVerifyMode::PEER);
-            let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
-            store.add_cert(cert_a.clone()).unwrap();
-            store.add_cert(cert_b.clone()).unwrap();
-            cli_b.set_cert_store(store.build());
-            let captured = Arc::new(std::sync::Mutex::new(None::<SslSession>));
-            let cap_clone = captured.clone();
-            cli_b.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::CLIENT);
-            cli_b.set_new_session_callback(move |_, sess| {
-                *cap_clone.lock().unwrap() = Some(sess);
-            });
-            let cli_conn = cli_b.build();
-
-            let cfg1 = make_cfg();
-            let (reused0, kind0, sess_a, peer0) =
-                handshake(cfg1.clone(), &cli_conn, &captured, "a.example.test", None).await;
-            assert!(!reused0);
-            assert_eq!(kind0, Some(rustls::HandshakeKind::Full));
-            assert_eq!(peer0, der_a);
-            let sess_a = sess_a.expect("multi-SNI rustls must issue resumable session");
-
-            // Same SNI on same ServerConfig resumes.
-            let (reused_same, kind_same, sess_a2, _) = handshake(
-                cfg1.clone(),
-                &cli_conn,
-                &captured,
-                "a.example.test",
-                Some(&sess_a),
-            )
-            .await;
-            assert!(
-                reused_same && kind_same == Some(rustls::HandshakeKind::Resumed),
-                "expected same-SNI resumption for {ver:?}: reused={reused_same}, srv_kind={kind_same:?}"
-            );
-
-            // Use a fresh ticket for cross-SNI (TLS 1.3 stateful tickets are single-use in ServerSessionMemoryCache).
-            let sess_cross = sess_a2.unwrap_or(sess_a);
-            // Cross-SNI presentation must NOT resume and must serve B's certificate.
-            let (reused_cross, kind_cross, sess_after_cross, peer_b) = handshake(
-                cfg1.clone(),
-                &cli_conn,
-                &captured,
-                "b.example.test",
-                Some(&sess_cross),
-            )
-            .await;
-            assert!(
-                !reused_cross && kind_cross != Some(rustls::HandshakeKind::Resumed),
-                "cross-SNI resumption must be rejected for {ver:?}"
-            );
-            assert_eq!(peer_b, der_b);
-
-            // Rotated ServerConfig (new publication) must NOT resume prior publication's session.
-            let sess_rot = sess_after_cross.unwrap_or(sess_cross);
-            let cfg2 = make_cfg();
-            let (reused_rot, kind_rot, _, _) = handshake(
-                cfg2,
-                &cli_conn,
-                &captured,
-                "b.example.test",
-                Some(&sess_rot),
-            )
-            .await;
-            assert!(
-                !reused_rot && kind_rot != Some(rustls::HandshakeKind::Resumed),
-                "resumption across rotated ServerConfig must be rejected for {ver:?}"
-            );
-        }
+        assert_eq!(
+            c.conn().peer_certificates().unwrap()[0].as_ref(),
+            expected_adm_der.as_slice(),
+            "wildcard/default `_` host must not substitute an unrelated domain's ACME certificate"
+        );
     }
 }

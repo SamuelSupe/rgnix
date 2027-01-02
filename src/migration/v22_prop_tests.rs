@@ -1379,7 +1379,7 @@ fn prop_ui_html_xss_csp_and_api_field_conformance() {
         .0;
     let expected_hash = format!(
         "script-src 'sha256-{}'",
-        openssl::base64::encode_block(&Sha256::digest(js.as_bytes()))
+        crate::crypto::base64_encode(&Sha256::digest(js.as_bytes()))
     );
     assert!(
         csp.contains(&expected_hash),

@@ -101,25 +101,8 @@ async fn prop_b59_b65_io_deadlines_gateway_budgets_and_request_budget() {
 }
 
 fn self_signed_cert(cn: &str) -> Arc<Certificate> {
-    let rsa = openssl::rsa::Rsa::generate(1024).unwrap();
-    let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
-    let mut b = openssl::x509::X509::builder().unwrap();
-    b.set_version(2).unwrap();
-    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", cn).unwrap();
-    let name = name.build();
-    b.set_subject_name(&name).unwrap();
-    b.set_issuer_name(&name).unwrap();
-    b.set_pubkey(&pkey).unwrap();
-    let nb = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
-    let na = openssl::asn1::Asn1Time::days_from_now(30).unwrap();
-    b.set_not_before(&nb).unwrap();
-    b.set_not_after(&na).unwrap();
-    b.sign(&pkey, openssl::hash::MessageDigest::sha256())
-        .unwrap();
-    let cert_pem = b.build().to_pem().unwrap();
-    let key_pem = pkey.private_key_to_pem_pkcs8().unwrap();
-    Arc::new(Certificate::parse(&cert_pem, &key_pem).unwrap())
+    let (_, _, cert) = crate::certificates::test_self_signed(cn, &[cn], &[], 30);
+    Arc::new(cert)
 }
 
 #[derive(Clone, Debug)]

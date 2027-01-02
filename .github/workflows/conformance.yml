@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libssl-dev openssl curl python3 clang
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config openssl curl python3 clang
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -43,7 +43,7 @@ jobs:
           key: conformance-amd64
       - name: Build release binary
         run: |
-          cargo build --release --locked --features http3,jemalloc,io-uring --bin rgnix -j 2
+          RGNIX_XDP_REQUIRE_BUILTIN=1 cargo build --release --locked --features http3,jemalloc,io-uring --bin rgnix -j 2
           mkdir -p dist/linux-amd64
           cp target/release/rgnix dist/linux-amd64/rgnix
       - uses: azure/setup-helm@v4

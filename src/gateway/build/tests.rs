@@ -973,8 +973,8 @@ fn gateway_supports_frontend_mtls_l4_tlsroute_tcproute_and_multiple_mirrors() {
     );
     let (ca_cert, _, _) =
         crate::certificates::test_self_signed("client-ca", &["client-ca"], &[], 30);
-    let cert_b64 = openssl::base64::encode_block(&srv_cert.to_pem().unwrap());
-    let key_b64 = openssl::base64::encode_block(&srv_key.private_key_to_pem_pkcs8().unwrap());
+    let cert_b64 = crate::crypto::base64_encode(&srv_cert.to_pem().unwrap());
+    let key_b64 = crate::crypto::base64_encode(&srv_key.private_key_to_pem_pkcs8().unwrap());
     let ca_pem = String::from_utf8(ca_cert.to_pem().unwrap()).unwrap();
 
     let mut initial = RuntimeSnapshot::empty(vec![
@@ -1670,7 +1670,7 @@ fn gateway_access_baseline_enforces_auth_tls_exceptions_and_deletion_guard() {
     let shared = shared_listener("127.0.0.1:18080", false);
     let opts = test_opts(Default::default());
     let (_, _, jwks_bytes) = crate::security::jwt::test_rsa_jwks();
-    let jwks_b64 = openssl::base64::encode_block(&jwks_bytes);
+    let jwks_b64 = crate::crypto::base64_encode(&jwks_bytes);
 
     let mut r = Resources::new();
     r.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
@@ -2804,7 +2804,7 @@ fn gateway_audit_fixes_domain_ownership_mirror_quota_baseline_and_rls() {
             metrics: Default::default(),
         }));
     let (_, _, jwks_bytes) = crate::security::jwt::test_rsa_jwks();
-    let jwks_b64 = openssl::base64::encode_block(&jwks_bytes);
+    let jwks_b64 = crate::crypto::base64_encode(&jwks_bytes);
     let mut r2 = Resources::new();
     r2.insert("GatewayClass".into(), vec![gateway_class("rgnix")]);
     r2.insert(
@@ -2919,7 +2919,7 @@ fn gateway_audit_fixes_domain_ownership_mirror_quota_baseline_and_rls() {
 
 #[test]
 fn gateway_conformance_v161_status_reasons_and_cert_selection() {
-    use openssl::base64::encode_block;
+    use crate::crypto::base64_encode as encode_block;
 
     // 1. HTTPS listener accepts a valid TLS Secret whose SAN does not literally match hostname
     // (e.g. conformance wildcard-all "*" cert) and reports NoValidCACertificate + InvalidCACertificateKind / RefNotPermitted.

@@ -248,7 +248,6 @@ pub(crate) struct Listener {
 }
 
 pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
-    let caps = crate::tls_policy::CryptoCapabilities::detect();
     for listener in &snapshot.listeners {
         let enabled = snapshot
             .hosts
@@ -266,16 +265,13 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
         );
         listener.tls_policy.validate(enabled && listener.tls)?;
         if listener.tls {
-            listener.tls_policy.openssl_groups(false, caps)?;
+            listener.tls_policy.rustls_kx_groups()?;
         }
     }
     for backend in snapshot.backends.values() {
         backend.profile.tls_policy.validate(false)?;
         if backend.tls {
-            backend.profile.tls_policy.openssl_groups(true, caps)?;
-            if backend.options.health.is_some() {
-                backend.profile.tls_policy.rustls_client_kx_groups()?;
-            }
+            backend.profile.tls_policy.rustls_client_kx_groups()?;
         }
     }
     for host in &snapshot.hosts {
@@ -289,7 +285,7 @@ pub(crate) fn validate(snapshot: &RuntimeSnapshot) -> Result<()> {
         for route in &host.routes {
             let s = &route.settings;
             s.upstream.tls_policy.validate(false)?;
-            s.upstream.tls_policy.openssl_groups(true, caps)?;
+            s.upstream.tls_policy.rustls_client_kx_groups()?;
             ensure!(
                 !matches!(route.action, Action::Return { status, .. } if status < 200),
                 "Hyper cannot use informational status as a final response: {}",
@@ -605,102 +601,44 @@ impl BackgroundService for Listener {
                                         return;
                                     };
                                     let hs_timeout = tls::handshake_timeout(header_timeout);
-                                    let accepted = match acceptor {
-                                        tls::ServerAcceptor::OpenSsl(acc) => {
-                                            let active = listener
-                                                .shared
-                                                .telemetry
-                                                .traffic
-                                                .hyper_connections
-                                                .get()
-                                                .max(0) as usize;
-                                            tls::accept_with_release_buffers(
-                                                acc,
-                                                stream,
-                                                hs_timeout,
-                                                tls::should_release_buffers(active),
+                                    let accepted = tls::accept_server(acceptor, stream, hs_timeout)
+                                        .await
+                                        .map(|s| {
+                                            let c = s.conn();
+                                            let sni = c.server_name().unwrap_or("").to_owned();
+                                            let client_cert = c
+                                                .peer_certificates()
+                                                .and_then(crate::security::mtls::Peer::from_rustls_certs);
+                                            let ver = crate::tls_policy::rustls_version_label(
+                                                c.protocol_version(),
+                                            );
+                                            let ver_short =
+                                                crate::tls_policy::rustls_version_short(
+                                                    c.protocol_version(),
+                                                );
+                                            let cipher = crate::tls_policy::rustls_cipher_label(
+                                                c.negotiated_cipher_suite(),
+                                            );
+                                            let group =
+                                                c.negotiated_key_exchange_group().map(|g| {
+                                                    crate::tls_policy::rustls_group_label(g.name())
+                                                });
+                                            let proto = if c.alpn_protocol() == Some(b"h2") {
+                                                "h2"
+                                            } else {
+                                                "h1"
+                                            };
+                                            (
+                                                tls::Stream::Rustls(Box::new(s)),
+                                                sni,
+                                                client_cert,
+                                                ver,
+                                                ver_short,
+                                                cipher,
+                                                group,
+                                                proto,
                                             )
-                                            .await
-                                            .map(|s| {
-                                                let ssl = s.ssl();
-                                                let sni = ssl
-                                                    .servername(openssl::ssl::NameType::HOST_NAME)
-                                                    .unwrap_or("")
-                                                    .to_owned();
-                                                let client_cert =
-                                                    crate::security::mtls::peer(ssl);
-                                                let ver =
-                                                    crate::tls_policy::openssl_version_label(ssl);
-                                                let ver_short =
-                                                    crate::tls_policy::openssl_version_short(ssl);
-                                                let cipher =
-                                                    crate::tls_policy::openssl_cipher_label(ssl);
-                                                let group =
-                                                    crate::tls_policy::openssl_negotiated_group(ssl);
-                                                let proto = if ssl.selected_alpn_protocol()
-                                                    == Some(b"h2")
-                                                {
-                                                    "h2"
-                                                } else {
-                                                    "h1"
-                                                };
-                                                (
-                                                    tls::Stream::Tls(Box::new(s)),
-                                                    sni,
-                                                    client_cert,
-                                                    ver,
-                                                    ver_short,
-                                                    cipher,
-                                                    group,
-                                                    proto,
-                                                )
-                                            })
-                                        }
-                                        tls::ServerAcceptor::Rustls(cfg) => {
-                                            tls::accept_rustls(cfg.clone(), stream, hs_timeout)
-                                                .await
-                                                .map(|s| {
-                                                    let c = s.conn();
-                                                    let sni =
-                                                        c.server_name().unwrap_or("").to_owned();
-                                                    let ver =
-                                                        crate::tls_policy::rustls_version_label(
-                                                            c.protocol_version(),
-                                                        );
-                                                    let ver_short =
-                                                        crate::tls_policy::rustls_version_short(
-                                                            c.protocol_version(),
-                                                        );
-                                                    let cipher =
-                                                        crate::tls_policy::rustls_cipher_label(
-                                                            c.negotiated_cipher_suite(),
-                                                        );
-                                                    let group = c
-                                                        .negotiated_key_exchange_group()
-                                                        .map(|g| {
-                                                            crate::tls_policy::rustls_group_label(
-                                                                g.name(),
-                                                            )
-                                                        });
-                                                    let proto =
-                                                        if c.alpn_protocol() == Some(b"h2") {
-                                                            "h2"
-                                                        } else {
-                                                            "h1"
-                                                        };
-                                                    (
-                                                        tls::Stream::Rustls(Box::new(s)),
-                                                        sni,
-                                                        None,
-                                                        ver,
-                                                        ver_short,
-                                                        cipher,
-                                                        group,
-                                                        proto,
-                                                    )
-                                                })
-                                        }
-                                    };
+                                        });
                                     match accepted {
                                         Ok((
                                             tls_stream,

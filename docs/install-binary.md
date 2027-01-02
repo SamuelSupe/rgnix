@@ -6,7 +6,8 @@ v2.4.0 正式版为 Linux amd64 和 arm64 分别提供安装包。两个安装�
 
 - 按机器架构选择 `amd64`（x86-64）或 `arm64`（AArch64）。发行包以 Debian 13 的 glibc 2.41 为基准，适用于满足动态库要求的 glibc Linux。macOS 和 Alpine/musl 需要其他构建。
 - 安装提供 `libgcc_s.so.1` 的软件包，例如 Debian 的 `libgcc-s1`。使用系统信任库验证 HTTPS 上游时，安装并更新 `ca-certificates`。
-- 安装 OpenSSL 3.5 LTS 或兼容的更新版本，提供 `libssl.so.3` 与 `libcrypto.so.3`。Debian 13 对应软件包为 `libssl3t64`。每个安装包中的 `ELF-INFO.txt` 列出了该二进制的动态库和符号版本。升级或使用其他 Linux 发行版时，请按这个文件核对实际环境。
+- **零 OpenSSL 运行时依赖：** rgnix 统一使用静态链接的纯 `rustls + aws-lc-rs` TLS 与密码学单栈，不依赖 `libssl.so` 或 `libcrypto.so`。每个安装包中的 `ELF-INFO.txt` 列出了实际动态库和 glibc 符号版本。
+- 发行二进制默认剥离符号表（`strip = "symbols"`）。如需为 `perf`、`bpftrace` 或崩溃回溯还原符号，可下载配套的 `rgnix-<version>-linux-<arch>.debug.tar.gz` 调试符号归档，或在本地使用 `cargo build --profile profiling` 构建。
 
 ## 下载、校验并启动 { #verify-and-run }
 

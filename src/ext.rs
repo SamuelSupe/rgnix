@@ -9,19 +9,19 @@
 use std::sync::Arc;
 
 pub use crate::acme::{AcmeStorage, FileAcmeStorage};
-pub use crate::admission::{
-    AdmissionContext, AdmissionDecision, AdmissionHook,
-    tls::{CertificatePemBundle, CertificateSource},
-};
+#[cfg(feature = "kubernetes")]
+pub use crate::admission::{AdmissionContext, AdmissionDecision, AdmissionHook};
 pub use crate::audit::{Audit, AuditRecord, AuditSink};
+#[cfg(feature = "cli-tools")]
+pub use crate::cli::run_with_extensions as run_cli_with_extensions;
 pub use crate::cli::{
-    Cli, Command, run as run_cli, run_with_extensions as run_cli_with_extensions,
-    run_with_runtime_extensions as run_cli_with_runtime_extensions,
+    Cli, Command, run as run_cli, run_with_runtime_extensions as run_cli_with_runtime_extensions,
 };
 pub use crate::diagnostics::{
     AdminExtension, AdminRequest, AdminResponse,
     auth::{AuthDecision, AuthIdentity, AuthVerifier, Principal, Role},
 };
+#[cfg(feature = "kubernetes")]
 pub use crate::gateway::operator::{DesiredGatewayResources, ManifestMutator};
 pub use crate::history::{
     ENCRYPTED_HISTORY_FORMAT, EncryptedEnvelope, HISTORY_JOURNAL_AAD_PURPOSE, HistoryCipher,
@@ -31,7 +31,9 @@ pub use crate::history::{
 pub use crate::rollout::metrics::MetricProvider;
 pub use crate::runtime::{
     BackgroundContext, BackgroundService, ShutdownWatch, serve_with_extensions,
+    tls::{CertificatePemBundle, CertificateSource},
 };
+#[cfg(feature = "cli-tools")]
 pub use crate::script::agent::{
     McpBeforeDecision, McpCallContext, McpCallOutcome, McpGovernanceHook, McpPolicy, McpToolSpec,
     builtin_mcp_tools, handle_mcp_message_async, handle_mcp_message_with_hook,
@@ -50,10 +52,13 @@ pub struct RuntimeExtensions {
     pub auth_verifier: Option<Arc<dyn AuthVerifier>>,
     pub history_cipher: Option<Arc<dyn HistoryCipher>>,
     pub admin_extension: Option<Arc<dyn AdminExtension>>,
+    #[cfg(feature = "kubernetes")]
     pub admission_hook: Option<Arc<dyn AdmissionHook>>,
     pub admin_tls_source: Option<Arc<dyn CertificateSource>>,
     pub admission_tls_source: Option<Arc<dyn CertificateSource>>,
+    #[cfg(feature = "cli-tools")]
     pub mcp_hook: Option<Arc<dyn McpGovernanceHook>>,
+    #[cfg(feature = "kubernetes")]
     pub operator_mutator: Option<Arc<dyn ManifestMutator>>,
     pub acme_storage: Option<Arc<dyn AcmeStorage>>,
     pub metric_provider: Option<Arc<dyn MetricProvider>>,
@@ -85,6 +90,7 @@ impl RuntimeExtensions {
         self
     }
 
+    #[cfg(feature = "kubernetes")]
     pub fn with_admission_hook(mut self, hook: Arc<dyn AdmissionHook>) -> Self {
         self.admission_hook = Some(hook);
         self
@@ -100,11 +106,13 @@ impl RuntimeExtensions {
         self
     }
 
+    #[cfg(feature = "cli-tools")]
     pub fn with_mcp_hook(mut self, hook: Arc<dyn McpGovernanceHook>) -> Self {
         self.mcp_hook = Some(hook);
         self
     }
 
+    #[cfg(feature = "kubernetes")]
     pub fn with_operator_mutator(mut self, mutator: Arc<dyn ManifestMutator>) -> Self {
         self.operator_mutator = Some(mutator);
         self
@@ -130,7 +138,7 @@ impl RuntimeExtensions {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
     use crate::runtime::http::{Handler, Session as ServerSession};

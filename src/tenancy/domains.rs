@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+#[cfg(feature = "kubernetes")]
 use k8s_openapi::api::networking::v1::IngressSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,6 +114,7 @@ impl Domains {
         }
         Ok(())
     }
+    #[cfg(feature = "kubernetes")]
     pub fn authorize(&self, namespace: &str, spec: &IngressSpec) -> Result<()> {
         for host in hosts(spec) {
             let direct = self.0.get(&host).is_some_and(|o| o.contains(namespace));
@@ -128,6 +130,7 @@ impl Domains {
         Ok(())
     }
 }
+#[cfg(feature = "kubernetes")]
 pub fn hosts(spec: &IngressSpec) -> BTreeSet<String> {
     let mut names: BTreeSet<_> = spec
         .rules
@@ -148,6 +151,7 @@ pub fn hosts(spec: &IngressSpec) -> BTreeSet<String> {
     names
 }
 
+#[cfg(feature = "kubernetes")]
 /// Without explicit grants, domains belong to the first namespace, across all path types.
 pub fn claim(
     namespace: &str,

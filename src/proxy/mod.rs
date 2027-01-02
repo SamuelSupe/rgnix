@@ -667,12 +667,10 @@ pub(crate) fn tls_plain_verify_host_with_acme(
     if Arc::ptr_eq(&sni_cert, &req_cert) {
         return Some((nb, na));
     }
-    match (
-        sni_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
-        req_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
-    ) {
-        (Ok(a), Ok(b)) if a.as_ref() == b.as_ref() => Some((nb, na)),
-        _ => None,
+    if sni_cert.leaf_sha256() == req_cert.leaf_sha256() {
+        Some((nb, na))
+    } else {
+        None
     }
 }
 
@@ -737,13 +735,7 @@ pub(crate) fn tls_sni_matches_host_with_acme(
     if Arc::ptr_eq(&sni_cert, &req_cert) {
         return true;
     }
-    match (
-        sni_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
-        req_cert.leaf.digest(openssl::hash::MessageDigest::sha256()),
-    ) {
-        (Ok(a), Ok(b)) => a.as_ref() == b.as_ref(),
-        _ => false,
-    }
+    sni_cert.leaf_sha256() == req_cert.leaf_sha256()
 }
 
 #[cfg(test)]

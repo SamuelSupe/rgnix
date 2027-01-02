@@ -24,8 +24,6 @@ use k8s_openapi::api::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{ResourceExt, core::DynamicObject};
-use openssl::ec::{EcGroup, EcKey};
-use openssl::nid::Nid;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -211,30 +209,9 @@ fn prop_bug2_compression_post_finish_error_and_headers() {
 /// across concurrent worker threads while enforcing monotonic staleness checks for `https://`.
 #[test]
 fn prop_bug3_jwt_lockfree_verify_and_concurrency() {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let ec = EcKey::generate(&group).unwrap();
-    let pem = openssl::pkey::PKey::from_ec_key(ec.clone())
-        .unwrap()
-        .private_key_to_pem_pkcs8()
-        .unwrap();
-    let point = ec.public_key();
-    let mut ctx = openssl::bn::BigNumContext::new().unwrap();
-    let mut x = openssl::bn::BigNum::new().unwrap();
-    let mut y = openssl::bn::BigNum::new().unwrap();
-    point
-        .affine_coordinates_gfp(&group, &mut x, &mut y, &mut ctx)
-        .unwrap();
-    let b64u = |bn: &openssl::bn::BigNum| {
-        let mut raw = bn.to_vec();
-        while raw.len() < 32 {
-            raw.insert(0, 0);
-        }
-        openssl::base64::encode_block(&raw)
-            .replace('+', "-")
-            .replace('/', "_")
-            .trim_end_matches('=')
-            .to_owned()
-    };
+    let key = crate::crypto::SigningKey::generate_p256().unwrap();
+    let pem = key.to_pkcs8_pem();
+    let (x, y) = key.p256_jwk_xy().unwrap();
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "EC",
@@ -242,8 +219,8 @@ fn prop_bug3_jwt_lockfree_verify_and_concurrency() {
             "kid": "k1",
             "use": "sig",
             "alg": "ES256",
-            "x": b64u(&x),
-            "y": b64u(&y)
+            "x": crate::crypto::base64url_encode(&x),
+            "y": crate::crypto::base64url_encode(&y)
         }]
     })
     .to_string();

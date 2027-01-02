@@ -1,11 +1,13 @@
 pub mod bundle;
 mod cache;
+#[cfg(feature = "kubernetes")]
 pub(crate) use cache::{
     validate_condition as validate_cache_condition, validate_key as validate_cache_key,
     validate_lock_timeout as validate_cache_lock_timeout, validate_stale as validate_cache_stale,
 };
 mod policy;
 mod request;
+#[cfg(feature = "kubernetes")]
 pub(crate) use request::{validate_buffer_size, validate_next_upstream, validate_retry_tries};
 mod security;
 pub(crate) mod syntax;
@@ -1654,16 +1656,25 @@ mod pqc_tests {
         );
         assert!(load(&conflict_conf, &compiler, 1).is_err());
 
-        // HTTP/3 listener with OpenSSL-only SecP384r1MLKEM1024 must be rejected cleanly.
+        // Unified rustls + aws-lc-rs supports SecP384r1MLKEM1024 natively on HTTP/3 as well,
+        // while inconsistent PQC-required + classical-only curves are still rejected cleanly.
         #[cfg(feature = "http3")]
         {
-            let h3_conflict = write_conf(
-                "h3_conflict.conf",
+            let h3_p384 = write_conf(
+                "h3_p384.conf",
                 &format!(
                     "server {{ listen 127.0.0.1:8443 ssl; http3 on; ssl_ecdh_curve SecP384r1MLKEM1024:X25519; {tls} return 200 ok; }}"
                 ),
             );
-            assert!(load(&h3_conflict, &compiler, 1).is_err());
+            assert!(load(&h3_p384, &compiler, 1).is_ok());
+
+            let h3_invalid_pqc = write_conf(
+                "h3_invalid_pqc.conf",
+                &format!(
+                    "server {{ listen 127.0.0.1:8443 ssl; http3 on; ssl_pqc required; ssl_ecdh_curve X25519; {tls} return 200 ok; }}"
+                ),
+            );
+            assert!(load(&h3_invalid_pqc, &compiler, 1).is_err());
         }
     }
 }

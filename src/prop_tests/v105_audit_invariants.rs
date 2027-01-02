@@ -46,25 +46,8 @@ use std::{
 };
 
 fn self_signed_cert(cn: &str) -> Arc<Certificate> {
-    let rsa = openssl::rsa::Rsa::generate(1024).unwrap();
-    let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
-    let mut b = openssl::x509::X509::builder().unwrap();
-    b.set_version(2).unwrap();
-    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", cn).unwrap();
-    let name = name.build();
-    b.set_subject_name(&name).unwrap();
-    b.set_issuer_name(&name).unwrap();
-    b.set_pubkey(&pkey).unwrap();
-    let nb = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
-    let na = openssl::asn1::Asn1Time::days_from_now(30).unwrap();
-    b.set_not_before(&nb).unwrap();
-    b.set_not_after(&na).unwrap();
-    b.sign(&pkey, openssl::hash::MessageDigest::sha256())
-        .unwrap();
-    let cert_pem = b.build().to_pem().unwrap();
-    let key_pem = pkey.private_key_to_pem_pkcs8().unwrap();
-    Arc::new(Certificate::parse(&cert_pem, &key_pem).unwrap())
+    let (_, _, cert) = crate::certificates::test_self_signed(cn, &[cn], &[], 30);
+    Arc::new(cert)
 }
 
 // ===========================================================================
@@ -695,14 +678,13 @@ fn identity_cidr_canonicalization_rtl_xff_traffic_rls_and_ingress_port() {
     assert!(crate::ingress::policy::auth_service("app:080/auth").is_err());
     assert!(crate::ingress::policy::auth_service("app:+80/auth").is_err());
 
-    // TLS policy: Preferred mode with OpenSSL-only SecP384r1MLKEM1024 degrades cleanly
-    // for rustls upstream probes while strict validate(true) still rejects it for HTTP/3.
+    // TLS policy: SecP384r1MLKEM1024 is now natively supported across H1/H2/H3 in pure rustls!
     let pqc_policy = TlsPolicy {
         pqc: PqcMode::Preferred,
         groups: Some(vec![KxGroup::SecP384r1MLKEM1024, KxGroup::X25519]),
         ..Default::default()
     };
-    assert!(pqc_policy.validate(true).is_err());
+    assert!(pqc_policy.validate(true).is_ok());
     assert!(pqc_policy.rustls_client_kx_groups().is_ok());
 }
 

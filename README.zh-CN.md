@@ -88,8 +88,17 @@ AI Coding Agent（Antigravity、Claude Code、Cursor、Codex CLI）可直接挂�
 ### 方式二：独立 NGINX 风格代理（含正则与 Rewrite）
 
 ```sh
-# 在 Linux 构建（发行构建使用 Rust 1.100.1、cmake、pkg-config、libssl-dev）
+# 在 Linux 构建（发行构建使用 Rust 1.100.1、cmake、pkg-config；纯 rustls + aws-lc-rs 单栈，零 OpenSSL 依赖）
+# 在 Linux 上安装 clang 可内嵌预编译 CO-RE XDP 目标矩阵（可通过 RGNIX_XDP_REQUIRE_BUILTIN=1 强制校验）
 cargo build --release --locked --features http3,jemalloc,io-uring
+
+# 也可按部署角色通过细粒度 Cargo features 构建裁剪二进制：
+#   精简数据面代理（不含 kube/wasmtime/aya/otlp/UI）：
+#     cargo build --release --locked --no-default-features --features http3,jemalloc,io-uring --bin rgnix-proxy
+#   轻量 Kubernetes Operator（不含 wasmtime/http3/aya/otlp/UI）：
+#     cargo build --release --locked --no-default-features --features kubernetes,jemalloc --bin rgnix-operator
+#   独立 CLI 与 MCP 工具：
+#     cargo build --release --locked --no-default-features --features cli-tools,wasm-jit,kubernetes --bin rgnixctl
 
 # 校验并运行示例（含正则 location、rewrite 与 RGL 插件）
 ./target/release/rgnix check -c examples/rewrite-regex.conf

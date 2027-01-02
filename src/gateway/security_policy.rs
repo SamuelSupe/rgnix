@@ -1,24 +1,35 @@
 //! Independent Gateway API Policy Attachment CRD (`rgnix.io/v1beta1`, kind `SecurityPolicy`).
 
+use super::access_baseline::AccessBaselineSpec;
+#[cfg(feature = "kubernetes")]
+use super::access_baseline::CompiledAccessBaseline;
+#[cfg(feature = "kubernetes")]
 use super::{
     GROUP,
-    access_baseline::{AccessBaselineSpec, CompiledAccessBaseline},
     controller::{Options, Resources},
     references::{find, objects, permitted_from_group},
     status::{Update, condition},
 };
+#[cfg(feature = "kubernetes")]
 use crate::defense::{
-    CompiledDefense, DefenseMode, DefensePolicy, DefenseTemplate, DefenseTemplates,
-    FreshnessPolicy, TaintPolicy, WafPolicy,
-    deception::{BackendObjectRef, DeceptionPolicy, MAX_DECOY_BODY_BYTES},
-    forensic::ForensicPolicy,
+    CompiledDefense, DefenseTemplate, DefenseTemplates,
+    deception::{BackendObjectRef, MAX_DECOY_BODY_BYTES},
+};
+use crate::defense::{
+    DefenseMode, DefensePolicy, FreshnessPolicy, TaintPolicy, WafPolicy,
+    deception::DeceptionPolicy, forensic::ForensicPolicy,
 };
 use crate::model::MirrorPlatformPolicy;
+#[cfg(feature = "kubernetes")]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "kubernetes")]
 use k8s_openapi::api::networking::v1::{IngressServiceBackend, ServiceBackendPort};
+#[cfg(feature = "kubernetes")]
 use kube::{ResourceExt, core::DynamicObject};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "kubernetes")]
 use serde_json::json;
+#[cfg(feature = "kubernetes")]
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const SECURITY_POLICY_GROUP: &str = "rgnix.io";
@@ -95,10 +106,14 @@ impl Spec {
     }
 }
 
+#[cfg(feature = "kubernetes")]
 type Slot = std::result::Result<Validated, String>;
+#[cfg(feature = "kubernetes")]
 type RouteMap = BTreeMap<String, BTreeMap<String, BTreeMap<String, Slot>>>;
+#[cfg(feature = "kubernetes")]
 type DeferredRoute = ((String, String, String), Arc<DynamicObject>, Arc<Spec>);
 
+#[cfg(feature = "kubernetes")]
 struct Validated {
     template: Arc<DefenseTemplate>,
     declared_digest: String,
@@ -108,13 +123,16 @@ struct Validated {
     access_baseline: Option<Arc<CompiledAccessBaseline>>,
     mirror_baseline: Option<MirrorPlatformPolicy>,
 }
+#[cfg(feature = "kubernetes")]
 pub(crate) struct Policies {
     gateway: Option<Slot>,
     routes: RouteMap,
 }
 
+#[cfg(feature = "kubernetes")]
 type ServiceBinding = (String, Arc<crate::backend::Backend>);
 
+#[cfg(feature = "kubernetes")]
 fn service_binding(
     bidx: &crate::ingress::BackendResources<'_>,
     backend: Option<&BackendObjectRef>,
@@ -143,6 +161,7 @@ fn service_binding(
     )))
 }
 
+#[cfg(feature = "kubernetes")]
 fn prepare(
     spec: &Spec,
     res: &Resources,
@@ -334,6 +353,7 @@ fn prepare(
     })
 }
 
+#[cfg(feature = "kubernetes")]
 fn policy_status(
     obj: &DynamicObject,
     anc: &serde_json::Value,
@@ -371,10 +391,12 @@ fn policy_status(
     st
 }
 
+#[cfg(feature = "kubernetes")]
 struct Sink<'a> {
     upd: &'a mut Vec<Update>,
     opt: &'a Options,
 }
+#[cfg(feature = "kubernetes")]
 impl Sink<'_> {
     fn emit(&mut self, obj: &Arc<DynamicObject>, rsn: &str, msg: &str, v: Option<&Validated>) {
         let anc = json!({ "group": GROUP, "kind": "Gateway", "name": self.opt.name, "namespace": self.opt.namespace });
@@ -403,6 +425,7 @@ impl Sink<'_> {
     }
 }
 
+#[cfg(feature = "kubernetes")]
 impl Policies {
     #[cfg(test)]
     pub(crate) fn build(

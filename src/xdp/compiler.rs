@@ -70,7 +70,7 @@ pub(crate) fn translate_with_config(
                     next_local: 0,
                     rate_slots: 0,
                     nodes: 0,
-                    metadata: Metadata { abi: config::ABI, compiler: env!("CARGO_PKG_VERSION").into(), source_sha256: config::digest(source.as_bytes()), rules: vec![], sets: vec![], keyed_rates: false, rate_ids: vec![], syncookie_compiled, per_cpu_rates_compiled, hook, dispatcher_config: dispatcher_cfg.cloned() },
+                    metadata: Metadata { abi: config::ABI, compiler: env!("CARGO_PKG_VERSION").into(), source_sha256: config::digest(source.as_bytes()), rules: vec![], sets: vec![], keyed_rates: false, rate_ids: vec![], syncookie_compiled, per_cpu_rates_compiled, hook, dispatcher_config: dispatcher_cfg.cloned(), builtin: false },
                     locations, statement: 0, location: (1, 1), hook,
                 };
                 let body = builder.block(&ast[0].body, &BTreeMap::new(), 0)?;

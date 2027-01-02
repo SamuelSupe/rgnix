@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::Engine;
 use super::EngineOptions;
+#[cfg(feature = "kubernetes")]
 use crate::ingress;
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -197,6 +198,8 @@ impl Limits {
 
 pub enum Source {
     File(PathBuf),
+    #[cfg(feature = "kubernetes")]
     Ingress(ingress::Options),
+    #[cfg(feature = "kubernetes")]
     Gateway(crate::gateway::Options),
 }

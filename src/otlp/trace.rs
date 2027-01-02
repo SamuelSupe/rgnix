@@ -1,16 +1,15 @@
-use super::{
-    Exporter, propagation,
-    record::{attribute, string_attribute},
-};
+#[cfg(feature = "otlp")]
+use super::record::{attribute, string_attribute};
+use super::{Exporter, propagation};
+#[cfg(feature = "otlp")]
 use opentelemetry_proto::tonic::{
     common::v1::{KeyValue, any_value::Value},
     trace::v1::{Span, SpanFlags, Status, span::SpanKind, status::StatusCode},
 };
 use rand::RngCore;
-use std::{
-    borrow::Cow,
-    time::{SystemTime, UNIX_EPOCH},
-};
+#[cfg(feature = "otlp")]
+use std::borrow::Cow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -25,10 +24,13 @@ pub struct Trace {
     state: String,
     forwarded_parent: Option<http::HeaderValue>,
     pub upstream: Option<ClientSpan>,
+    #[cfg(feature = "otlp")]
     custom_attributes: Vec<KeyValue>,
+    #[cfg(feature = "otlp")]
     experiment_attributes: Vec<KeyValue>,
 }
 
+#[cfg(feature = "otlp")]
 struct ClientSpanExport {
     parent_span_id: Option<[u8; 8]>,
     method: Cow<'static, str>,
@@ -44,6 +46,7 @@ pub struct ClientSpan {
     flags: u8,
     trace_state: String,
     forwarded_parent: Option<http::HeaderValue>,
+    #[cfg(feature = "otlp")]
     export: Option<Box<ClientSpanExport>>,
     pub status: Option<u16>,
 }
@@ -74,11 +77,14 @@ impl Trace {
                 .map_or_else(String::new, |p| p.state.clone()),
             forwarded_parent: parent.filter(|_| !enabled).map(|p| p.header),
             upstream: None,
+            #[cfg(feature = "otlp")]
             custom_attributes: Vec::new(),
+            #[cfg(feature = "otlp")]
             experiment_attributes: Vec::new(),
         })
     }
 
+    #[cfg(feature = "otlp")]
     pub fn push_custom_attribute(&mut self, key: &str, value: &str) {
         static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let cap = *CAP.get_or_init(|| {
@@ -89,9 +95,16 @@ impl Trace {
         }
     }
 
+    #[cfg(not(feature = "otlp"))]
+    pub fn push_custom_attribute(&mut self, _key: &str, _value: &str) {}
+
+    #[cfg(feature = "otlp")]
     pub fn set_experiment_attribute(&mut self, key: &str, value: &str) {
         upsert_attr(&mut self.experiment_attributes, key, value, Some(16));
     }
+
+    #[cfg(not(feature = "otlp"))]
+    pub fn set_experiment_attribute(&mut self, _key: &str, _value: &str) {}
 
     /// Synthesize a force-sampled W3C trace context even when no OTLP exporter is
     /// configured and the incoming request carried no valid `traceparent`.
@@ -107,7 +120,9 @@ impl Trace {
             state: String::new(),
             forwarded_parent: None,
             upstream: None,
+            #[cfg(feature = "otlp")]
             custom_attributes: Vec::new(),
+            #[cfg(feature = "otlp")]
             experiment_attributes: Vec::new(),
         }
     }
@@ -129,6 +144,7 @@ impl Trace {
         self.client_with_options(method, backend, role, false, false, &[])
     }
 
+    #[allow(unused_variables)]
     pub fn client_with_options(
         &self,
         method: &str,
@@ -157,6 +173,7 @@ impl Trace {
         if force_sample {
             force_sample_traceparent(&mut forwarded);
         }
+        #[cfg(feature = "otlp")]
         let export = self.enabled.then(|| {
             let mut extra_attributes = Vec::with_capacity(extra_attrs.len());
             for &(k, v) in extra_attrs {
@@ -177,11 +194,25 @@ impl Trace {
             flags: u8::from(sampled),
             trace_state: self.state.clone(),
             forwarded_parent: forwarded,
+            #[cfg(feature = "otlp")]
             export,
             status: None,
         }
     }
 
+    #[cfg(not(feature = "otlp"))]
+    pub fn export(
+        &self,
+        _exporter: &Exporter,
+        _route: (&str, Option<&str>),
+        _method: &str,
+        _result: (u16, Option<u16>),
+        _error: Option<&crate::error::Error>,
+    ) {
+        let _ = self.start;
+    }
+
+    #[cfg(feature = "otlp")]
     pub fn export(
         &self,
         exporter: &Exporter,
@@ -265,11 +296,15 @@ impl ClientSpan {
         force_sample_traceparent(&mut self.forwarded_parent);
     }
 
+    #[cfg(feature = "otlp")]
     pub fn set_attribute(&mut self, key: &str, value: &str) {
         if let Some(exp) = &mut self.export {
             upsert_attr(&mut exp.extra_attributes, key, value, None);
         }
     }
+
+    #[cfg(not(feature = "otlp"))]
+    pub fn set_attribute(&mut self, _key: &str, _value: &str) {}
 
     pub fn inject(&self, headers: &mut http::HeaderMap) {
         let value = if let Some(parent) = &self.forwarded_parent {
@@ -297,6 +332,10 @@ impl ClientSpan {
         }
     }
 
+    #[cfg(not(feature = "otlp"))]
+    pub fn export(&self, _exporter: &Exporter, _error: Option<&str>, _grpc_status: Option<u16>) {}
+
+    #[cfg(feature = "otlp")]
     pub fn export(&self, exporter: &Exporter, error: Option<&str>, grpc_status: Option<u16>) {
         let Some(exp) = self.export.as_deref() else {
             return;
@@ -363,6 +402,7 @@ fn force_sample_traceparent(forwarded: &mut Option<http::HeaderValue>) {
     }
 }
 
+#[cfg(feature = "otlp")]
 fn upsert_attr(attrs: &mut Vec<KeyValue>, key: &str, value: &str, limit: Option<usize>) {
     if let Some(existing) = attrs.iter_mut().find(|kv| kv.key == key) {
         *existing = string_attribute(key, value);
@@ -371,20 +411,24 @@ fn upsert_attr(attrs: &mut Vec<KeyValue>, key: &str, value: &str, limit: Option<
     }
 }
 
+#[cfg(feature = "otlp")]
 const STANDARD_METHODS: [&str; 9] = [
     "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE",
 ];
 
+#[cfg(feature = "otlp")]
 fn standard_method(method: &str) -> Option<&'static str> {
     STANDARD_METHODS.iter().copied().find(|&m| m == method)
 }
 
+#[cfg(feature = "otlp")]
 fn cow_method(method: &str) -> Cow<'static, str> {
     standard_method(method)
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(method.to_owned()))
 }
 
+#[cfg(feature = "otlp")]
 fn cow_role(role: &str) -> Cow<'static, str> {
     match role {
         "primary" => Cow::Borrowed("primary"),
@@ -396,9 +440,11 @@ fn cow_role(role: &str) -> Cow<'static, str> {
     }
 }
 
+#[cfg(feature = "otlp")]
 fn known_method(method: &str) -> &str {
     standard_method(method).unwrap_or("_OTHER")
 }
+#[cfg(feature = "otlp")]
 fn method_attributes(method: &str) -> Vec<KeyValue> {
     let mut attributes = vec![string_attribute(
         "http.request.method",
@@ -409,6 +455,7 @@ fn method_attributes(method: &str) -> Vec<KeyValue> {
     }
     attributes
 }
+#[cfg(feature = "otlp")]
 fn grpc_attribute(attributes: &mut Vec<KeyValue>, status: Option<u16>) {
     if let Some(code) = status {
         attributes.push(attribute(
@@ -417,9 +464,11 @@ fn grpc_attribute(attributes: &mut Vec<KeyValue>, status: Option<u16>) {
         ));
     }
 }
+#[cfg(feature = "otlp")]
 fn grpc_error(status: Option<u16>) -> Option<String> {
     status.filter(|s| *s != 0).map(|s| format!("grpc_{s}"))
 }
+#[cfg(feature = "otlp")]
 fn span_status(attributes: &mut Vec<KeyValue>, error: Option<String>) -> Status {
     let failed = error.is_some();
     if let Some(reason) = error {

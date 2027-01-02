@@ -22,10 +22,17 @@ pub(crate) fn elf_map_names(object: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
+pub const BUILTIN_SOURCE_SENTINEL: &str = "builtin";
+
+pub fn is_builtin_source(path: &Path) -> bool {
+    path == Path::new(BUILTIN_SOURCE_SENTINEL)
+}
+
 #[derive(Clone)]
 pub struct Candidate {
     pub object: Arc<Vec<u8>>,
     pub metadata: Metadata,
+    pub builtin_program: Option<super::builtin::BuiltinProgram>,
     pub config: Config,
     pub digest: String,
     pub object_digest: String,
@@ -62,47 +69,75 @@ pub struct Inputs {
     pub config: Config,
     pub path: PathBuf,
     pub bytes: Vec<u8>,
+    pub builtin: bool,
     pub digest: String,
 }
 impl Inputs {
     pub fn read(source: &Path, config_path: Option<&Path>) -> Result<Self> {
         let config = Config::read(config_path)?;
         let path = config.source(source, config_path);
-        let bytes = config::read_bounded(&path, 4 * 1024 * 1024)?;
+        let builtin = is_builtin_source(&path);
+        let bytes = if builtin {
+            Vec::new()
+        } else {
+            config::read_bounded(&path, 4 * 1024 * 1024)?
+        };
         let mut fingerprint = serde_json::to_vec(&config)?;
-        fingerprint.extend_from_slice(&bytes);
+        if builtin {
+            fingerprint.extend_from_slice(b":builtin:");
+        } else {
+            fingerprint.extend_from_slice(&bytes);
+        }
         let digest = config::digest(&fingerprint);
         Ok(Self {
             config,
             path,
             bytes,
+            builtin,
             digest,
         })
     }
     pub fn prepare(self, clang: &Path, cached: Option<&Candidate>) -> Result<Candidate> {
-        let input_hash = config::digest(&self.bytes);
         let want_syncookie = self.config.syncookie.enabled;
         let want_per_cpu = matches!(self.config.rate_mode, config::RateMode::PerCpu);
-        let is_precompiled = self.path.extension().is_some_and(|s| s == "o");
-        let object = if is_precompiled {
+        let is_precompiled = !self.builtin && self.path.extension().is_some_and(|s| s == "o");
+        let object = if self.builtin {
+            let want_keyed = super::builtin::needs_keyed_rates(&self.config);
+            if let Some(old) = cached.filter(|old| {
+                old.metadata.builtin
+                    && old.metadata.keyed_rates == want_keyed
+                    && old.metadata.per_cpu_rates_compiled == want_per_cpu
+                    && old.metadata.syncookie_compiled == want_syncookie
+            }) {
+                old.object.clone()
+            } else {
+                let embedded =
+                    super::builtin::select_object(want_keyed, want_per_cpu, want_syncookie)?;
+                Arc::new(embedded.to_vec())
+            }
+        } else if is_precompiled {
             Arc::new(self.bytes)
-        } else if let Some(old) = cached.filter(|old| {
-            old.metadata.source_sha256 == input_hash
-                && old.metadata.syncookie_compiled == want_syncookie
-                && old.metadata.per_cpu_rates_compiled == want_per_cpu
-        }) {
-            old.object.clone()
         } else {
-            Arc::new(
-                super::compiler::compile_with_config(
-                    std::str::from_utf8(&self.bytes)?,
-                    clang,
-                    Some(&self.config),
-                    false,
-                    config::HookKind::Xdp,
+            let input_hash = config::digest(&self.bytes);
+            if let Some(old) = cached.filter(|old| {
+                !old.metadata.builtin
+                    && old.metadata.source_sha256 == input_hash
+                    && old.metadata.syncookie_compiled == want_syncookie
+                    && old.metadata.per_cpu_rates_compiled == want_per_cpu
+            }) {
+                old.object.clone()
+            } else {
+                Arc::new(
+                    super::compiler::compile_with_config(
+                        std::str::from_utf8(&self.bytes)?,
+                        clang,
+                        Some(&self.config),
+                        false,
+                        config::HookKind::Xdp,
+                    )
+                    .with_context(|| self.path.display().to_string())?,
                 )
-                .with_context(|| self.path.display().to_string())?,
-            )
+            }
         };
         let object_digest = config::digest(&object);
         if let Some(expected) = &self.config.policy_sha256 {
@@ -111,7 +146,7 @@ impl Inputs {
                 "object digest does not match policy_sha256"
             );
         }
-        let metadata = metadata(&object)?;
+        let mut metadata = metadata(&object)?;
         let mut effective_config = self.config;
         if let Some(embedded) = &metadata.dispatcher_config {
             ensure!(
@@ -134,6 +169,18 @@ impl Inputs {
                 "precompiled XDP object was built without per_cpu rate maps; recompile with --config enabling rate_mode: per_cpu"
             );
         }
+        let builtin_program = if metadata.builtin {
+            let (prog, resolved_meta) =
+                super::builtin::build_program(&effective_config, &metadata)?;
+            metadata = resolved_meta;
+            Some(prog)
+        } else {
+            ensure!(
+                effective_config.rules.is_empty(),
+                "declarative `rules` in XDP config are only supported with built-in CO-RE mode (`builtin` / `--builtin`)"
+            );
+            None
+        };
         for set in &metadata.sets {
             ensure!(
                 effective_config.sets.contains_key(set),
@@ -149,6 +196,7 @@ impl Inputs {
             digest: config::digest(&fingerprint),
             object,
             metadata,
+            builtin_program,
             config: effective_config,
             object_digest,
             input_digest: self.digest,

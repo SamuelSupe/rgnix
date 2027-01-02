@@ -755,7 +755,6 @@ struct PolicyProbe {
     pqc: PqcMode,
     groups: Option<Vec<KxGroup>>,
     for_h3: bool,
-    old_openssl: bool,
 }
 impl Shrink for PolicyProbe {}
 
@@ -771,18 +770,16 @@ fn prop_invariant_tls_pqc_no_downgrade_and_bounded_cardinality() {
         KxGroup::SecP256r1,
         KxGroup::SecP384r1,
     ];
-    let old_caps = CryptoCapabilities {
-        openssl_version: "OpenSSL 3.0.15".into(),
-        openssl_x25519_mlkem768: false,
-        openssl_secp256r1_mlkem768: false,
-        openssl_secp384r1_mlkem1024: false,
-        openssl_mlkem768: false,
-        openssl_mlkem1024: false,
-        openssl_multi_key_share: false,
+    let no_pqc_caps = CryptoCapabilities {
+        tls_engine: "rustls",
         rustls_provider: "aws-lc-rs",
-        rustls_x25519_mlkem768: true,
-        rustls_secp256r1_mlkem768: true,
+        rustls_x25519_mlkem768: false,
+        rustls_secp256r1_mlkem768: false,
+        rustls_secp384r1_mlkem1024: false,
+        rustls_mlkem768: false,
+        rustls_mlkem1024: false,
     };
+    assert!(no_pqc_caps.verify_require_pqc().is_err());
 
     forall(
         "invariant_tls_pqc_no_downgrade",
@@ -799,7 +796,6 @@ fn prop_invariant_tls_pqc_no_downgrade_and_bounded_cardinality() {
                 pqc,
                 groups,
                 for_h3: rng.bool(),
-                old_openssl: rng.bool(),
             }
         },
         |inp| {
@@ -827,18 +823,9 @@ fn prop_invariant_tls_pqc_no_downgrade_and_bounded_cardinality() {
                     }
                     PqcMode::Preferred => {}
                 }
-                if inp.for_h3 {
-                    prop_check(
-                        eff.iter().all(|g| g.rustls_group().is_some()),
-                        "H3 allowed unsupported rustls group",
-                    )?;
-                }
-            }
-
-            if inp.old_openssl && eff.iter().all(|g| g.is_pqc()) {
                 prop_check(
-                    policy.openssl_groups(false, &old_caps).is_err(),
-                    "old OpenSSL silently downgraded all-PQC policy",
+                    eff.iter().all(|g| g.rustls_group().is_some()),
+                    "validated policy contained unsupported rustls group",
                 )?;
             }
 

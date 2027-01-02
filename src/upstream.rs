@@ -55,24 +55,18 @@ impl SubjectAltName {
         false
     }
 
-    pub fn matches_x509(&self, cert: &openssl::x509::X509Ref) -> bool {
-        let Some(sans) = cert.subject_alt_names() else {
-            return false;
-        };
+    pub fn matches_parsed(&self, cert: &crate::crypto::ParsedX509) -> bool {
         match self {
-            Self::Hostname { hostname } => sans
+            Self::Hostname { hostname } => cert
+                .dns_sans
                 .iter()
-                .filter_map(|gn| gn.dnsname())
                 .any(|dns| Self::dns_san_matches(dns, hostname)),
-            Self::Uri { uri } => sans
-                .iter()
-                .filter_map(|gn| gn.uri())
-                .any(|cert_uri| cert_uri == uri),
+            Self::Uri { uri } => cert.uri_sans.iter().any(|cert_uri| cert_uri == uri),
         }
     }
 
-    pub fn matches_any_x509(expected: &[Self], cert: &openssl::x509::X509Ref) -> bool {
-        expected.iter().any(|san| san.matches_x509(cert))
+    pub fn matches_any_parsed(expected: &[Self], cert: &crate::crypto::ParsedX509) -> bool {
+        expected.iter().any(|san| san.matches_parsed(cert))
     }
 }
 
@@ -82,7 +76,7 @@ pub struct Transport {
     pub server_name: Option<String>,
     pub ca_pem: Option<String>,
     #[serde(skip)]
-    pub ca: Option<Arc<Box<[openssl::x509::X509]>>>,
+    pub ca: Option<Arc<Box<[Vec<u8>]>>>,
     #[serde(skip)]
     pub identity_pem: Option<(String, String)>,
     pub identity_digest: Option<String>,
@@ -167,7 +161,7 @@ impl Transport {
             "upstream identity exceeds 1 MiB"
         );
         let parsed = crate::model::Certificate::parse(cert.as_bytes(), key.as_bytes())?;
-        let normalized_key = String::from_utf8(parsed.key.private_key_to_pem_pkcs8()?)?;
+        let normalized_key = parsed.key_pkcs8_pem();
         use sha2::Digest;
         self.identity_digest = Some(format!(
             "{:x}",
@@ -204,7 +198,7 @@ impl Transport {
     }
     pub fn set_ca(&mut self, pem: String) -> Result<()> {
         ensure!(pem.len() <= 1024 * 1024, "upstream CA exceeds 1 MiB");
-        let certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())?;
+        let certs = crate::crypto::parse_pem_certificates(pem.as_bytes())?;
         ensure!(!certs.is_empty(), "empty upstream CA bundle");
         use sha2::Digest;
         self.ca_digest = sha2::Sha256::digest(pem.as_bytes()).into();

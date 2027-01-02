@@ -1,4 +1,6 @@
-use super::{History, collect_declared_backends};
+use super::History;
+#[cfg(feature = "wasm-jit")]
+use super::collect_declared_backends;
 use crate::gateway::{
     checkpoint,
     controller::{Options, Resources},
@@ -461,16 +463,26 @@ pub(super) fn resolve_script(
     let static_check = if !format.is_wasm()
         && let Some(ps) = owner.2
     {
-        let allowed = collect_declared_backends(&spec, &ns);
-        let capabilities = ps.capabilities.clone().unwrap_or_default();
-        let opts = crate::script::CompileOptions {
-            strict_null_check: ps.strict_null_check,
-            allowed_backends: (!allowed.is_empty()).then_some(allowed),
-            capabilities: Some(capabilities),
-        };
-        std::str::from_utf8(&source_bytes)
-            .map_err(anyhow::Error::from)
-            .and_then(|src| crate::script::compile_with_options(src, &opts).map(|_| ()))
+        #[cfg(feature = "wasm-jit")]
+        {
+            let allowed = collect_declared_backends(&spec, &ns);
+            let capabilities = ps.capabilities.clone().unwrap_or_default();
+            let opts = crate::script::CompileOptions {
+                strict_null_check: ps.strict_null_check,
+                allowed_backends: (!allowed.is_empty()).then_some(allowed),
+                capabilities: Some(capabilities),
+            };
+            std::str::from_utf8(&source_bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|src| crate::script::compile_with_options(src, &opts).map(|_| ()))
+        }
+        #[cfg(not(feature = "wasm-jit"))]
+        {
+            let _ = ps;
+            Err(anyhow::anyhow!(
+                "RoutePolicy RGL static compilation requires building rgnix with `--features wasm-jit`"
+            ))
+        }
     } else {
         Ok(())
     };

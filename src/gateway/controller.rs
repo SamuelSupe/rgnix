@@ -49,18 +49,6 @@ pub struct Options {
     pub manage_gateway_class_status: bool,
 }
 
-pub fn validate_controller_name(name: &str) -> Result<()> {
-    let trimmed = name.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty()
-            && trimmed.len() <= 253
-            && trimmed.contains('/')
-            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
-        "controller-name must be a valid domain/path identifier (e.g. example.io/gateway-controller)"
-    );
-    Ok(())
-}
-
 pub fn validate_secret_label_selector(selector: &str) -> Result<()> {
     let trimmed = selector.trim();
     anyhow::ensure!(

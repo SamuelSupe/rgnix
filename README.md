@@ -88,8 +88,17 @@ The release includes two optional plugins, `rgnix-traffic-experiment-plugin.tar.
 ### Option 2: Standalone NGINX-style proxy (with regex & rewrite)
 
 ```sh
-# Build from source on Linux (release toolchain: Rust 1.100.1, cmake, pkg-config, libssl-dev)
+# Build from source on Linux (release toolchain: Rust 1.100.1, cmake, pkg-config; pure rustls + aws-lc-rs, zero OpenSSL)
+# Add clang on Linux to embed precompiled CO-RE XDP objects (enforced with RGNIX_XDP_REQUIRE_BUILTIN=1).
 cargo build --release --locked --features http3,jemalloc,io-uring
+
+# Or build focused role binaries with granular Cargo features:
+#   Lean proxy data plane (no kube/wasmtime/aya/otlp/UI):
+#     cargo build --release --locked --no-default-features --features http3,jemalloc,io-uring --bin rgnix-proxy
+#   Thin Kubernetes Operator (no wasmtime/http3/aya/otlp/UI):
+#     cargo build --release --locked --no-default-features --features kubernetes,jemalloc --bin rgnix-operator
+#   Standalone CLI & MCP tool:
+#     cargo build --release --locked --no-default-features --features cli-tools,wasm-jit,kubernetes --bin rgnixctl
 
 ./target/release/rgnix check -c examples/rewrite-regex.conf
 ./target/release/rgnix check -c examples/nginx.conf

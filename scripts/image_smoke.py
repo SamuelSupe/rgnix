@@ -57,8 +57,8 @@ with tempfile.TemporaryDirectory(prefix="rgnix-image-") as temporary:
             assert request(port)[2] == b"image-ok"
             metrics = request(admin, "/metrics")[2].decode()
             assert f'rgnix_engine_info{{engine="{engine}"}} 1' in metrics
-            assert 'rgnix_tls_pqc_capable{engine="openssl"} 1' in metrics
             assert 'rgnix_tls_pqc_capable{engine="rustls"} 1' in metrics
+            assert 'rgnix_tls_pqc_capable{engine="openssl"}' not in metrics
             checks.append({"selection": selection or "default", "engine": engine, "http": "PASS", "ready": "PASS", "metrics": "PASS"})
         except Exception:
             print(docker("logs", container), flush=True)

@@ -6,14 +6,16 @@ use super::{
     taint::{TaintScope, TaintTable},
     waf::{CustomRuleSpec, ExclusionSpec},
 };
+#[cfg(feature = "kubernetes")]
+use crate::gateway::security_policy::SECURITY_POLICY_VERSION;
 use crate::{
     gateway::security_policy::{
-        SECURITY_POLICY_API_VERSION, SECURITY_POLICY_GROUP, SECURITY_POLICY_KIND,
-        SECURITY_POLICY_VERSION, Spec as K8sSpec,
+        SECURITY_POLICY_API_VERSION, SECURITY_POLICY_GROUP, SECURITY_POLICY_KIND, Spec as K8sSpec,
     },
     script::RequestData,
 };
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "kubernetes")]
 use kube::{
     Api, Client, ResourceExt,
     api::{Patch, PatchParams},
@@ -21,10 +23,11 @@ use kube::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(feature = "kubernetes")]
+use std::io::Write;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -1825,6 +1828,7 @@ where
     T: Send,
 {
     let exec = || {
+        crate::tls_policy::init_crypto_provider();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1842,6 +1846,7 @@ where
     }
 }
 
+#[cfg(feature = "kubernetes")]
 async fn k8s_api(ns: &str) -> Result<Api<DynamicObject>> {
     crate::tls_policy::init_crypto_provider();
     let ar = ApiResource::from_gvk(&GroupVersionKind::gvk(
@@ -1851,6 +1856,7 @@ async fn k8s_api(ns: &str) -> Result<Api<DynamicObject>> {
     ));
     Ok(Api::namespaced_with(Client::try_default().await?, ns, &ar))
 }
+#[cfg(feature = "kubernetes")]
 fn k8s_get(ns: &str, name: &str) -> Result<DynamicObject> {
     ensure!(
         crate::tenancy::namespace_name(ns) && crate::tenancy::dns_subdomain_name(name),
@@ -1864,6 +1870,7 @@ fn k8s_get(ns: &str, name: &str) -> Result<DynamicObject> {
             .with_context(|| format!("get SecurityPolicy {ns}/{name}"))
     })
 }
+#[cfg(feature = "kubernetes")]
 fn k8s_spec(obj: &DynamicObject) -> Result<K8sSpec> {
     Ok(serde_json::from_value(obj.data["spec"].clone())?)
 }
@@ -1926,6 +1933,12 @@ pub fn inspect_file(path: &Path, gw_path: Option<&Path>) -> Result<Value> {
     }))
 }
 
+#[cfg(not(feature = "kubernetes"))]
+pub fn inspect_k8s(_ns: &str, _name: &str) -> Result<Value> {
+    bail!("Kubernetes SecurityPolicy inspection requires building with `--features kubernetes`")
+}
+
+#[cfg(feature = "kubernetes")]
 pub fn inspect_k8s(ns: &str, name: &str) -> Result<Value> {
     let obj = k8s_get(ns, name)?;
     let spec = k8s_spec(&obj)?;
@@ -1937,6 +1950,7 @@ pub fn inspect_k8s(ns: &str, name: &str) -> Result<Value> {
     }))
 }
 
+#[cfg(feature = "kubernetes")]
 fn encode_prev_spec_annotation(raw_json: &str) -> Option<String> {
     if raw_json.len() <= RAW_K8S_PREV_SPEC_PLAIN_BYTES {
         return Some(raw_json.to_owned());
@@ -1951,6 +1965,7 @@ fn encode_prev_spec_annotation(raw_json: &str) -> Option<String> {
     (encoded.len() <= MAX_K8S_PREV_SPEC_ANNOTATION_BYTES).then_some(encoded)
 }
 
+#[cfg(feature = "kubernetes")]
 fn decode_prev_spec_annotation(raw: &str) -> Result<K8sSpec> {
     use std::io::Read;
     if let Some(b64) = raw.strip_prefix(PREV_SPEC_GZIP_PREFIX) {
@@ -1971,6 +1986,22 @@ fn decode_prev_spec_annotation(raw: &str) -> Result<K8sSpec> {
     serde_json::from_str(raw).context("parse previous-defense-spec")
 }
 
+#[cfg(not(feature = "kubernetes"))]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_k8s(
+    _ns: &str,
+    _name: &str,
+    _spec: &K8sSpec,
+    _guard: &WriteGuard,
+    _exp: Option<&str>,
+    _reason: &str,
+    _dry_run: bool,
+    _allow_down: bool,
+) -> Result<WriteResult> {
+    bail!("Kubernetes SecurityPolicy apply requires building with `--features kubernetes`")
+}
+
+#[cfg(feature = "kubernetes")]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_to_k8s(
     ns: &str,
@@ -2097,6 +2128,22 @@ pub fn apply_to_k8s(
     })
 }
 
+#[cfg(not(feature = "kubernetes"))]
+#[allow(clippy::too_many_arguments)]
+pub fn patch_k8s(
+    _ns: &str,
+    _name: &str,
+    _ops: &[PatchOp],
+    _guard: &WriteGuard,
+    _exp: Option<&str>,
+    _reason: &str,
+    _dry_run: bool,
+    _allow_down: bool,
+) -> Result<WriteResult> {
+    bail!("Kubernetes SecurityPolicy patch requires building with `--features kubernetes`")
+}
+
+#[cfg(feature = "kubernetes")]
 #[allow(clippy::too_many_arguments)]
 pub fn patch_k8s(
     ns: &str,
@@ -2125,6 +2172,19 @@ pub fn patch_k8s(
     apply_to_k8s(ns, name, &next, guard, exp, reason, dry_run, allow_down)
 }
 
+#[cfg(not(feature = "kubernetes"))]
+pub fn rollback_k8s(
+    _ns: &str,
+    _name: &str,
+    _to_sha: Option<&str>,
+    _emergency_observe: bool,
+    _reason: &str,
+    _guard: &WriteGuard,
+) -> Result<WriteResult> {
+    bail!("Kubernetes SecurityPolicy rollback requires building with `--features kubernetes`")
+}
+
+#[cfg(feature = "kubernetes")]
 pub fn rollback_k8s(
     ns: &str,
     name: &str,
@@ -2179,7 +2239,7 @@ pub(crate) enum ExpectedDigest<'a> {
     DeclaredOrEffective(&'a str),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "kubernetes"))]
 pub(crate) fn converged_k8s_policy(
     obj: &DynamicObject,
     expected: ExpectedDigest<'_>,
@@ -2188,6 +2248,7 @@ pub(crate) fn converged_k8s_policy(
     converged_k8s_policy_for_controller(obj, expected, replicas, crate::gateway::CONTROLLER)
 }
 
+#[cfg(feature = "kubernetes")]
 pub(crate) fn converged_k8s_policy_for_controller(
     obj: &DynamicObject,
     expected: ExpectedDigest<'_>,
@@ -2336,6 +2397,19 @@ pub fn wait_k8s_for_controller(
     )
 }
 
+#[cfg(not(feature = "kubernetes"))]
+fn wait_for_policy(
+    _ns: &str,
+    _name: &str,
+    _expected: ExpectedDigest<'_>,
+    _replicas: usize,
+    _timeout_s: u64,
+    _controller_name: &str,
+) -> Result<Value> {
+    bail!("Kubernetes SecurityPolicy wait requires building with `--features kubernetes`")
+}
+
+#[cfg(feature = "kubernetes")]
 fn wait_for_policy(
     ns: &str,
     name: &str,

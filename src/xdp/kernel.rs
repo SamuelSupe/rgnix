@@ -51,6 +51,39 @@ impl Loaded {
             "XDP objects require little-endian Linux"
         );
         let mut loader = EbpfLoader::new();
+        let present_maps = super::artifact::elf_map_names(&candidate.object);
+        if let Some(program) = candidate.builtin_program.as_ref() {
+            loader.override_global("rgnix_builtin_program", program, true);
+        }
+        let map_already_pinned = |name: &str| pins.is_some_and(|dir| dir.join(name).exists());
+        let caps = &candidate.config.map_capacities;
+        if let Some(rate_entries) = caps.rate_entries {
+            for map_name in ["rgnix_keys", "rgnix_keys_pcpu"] {
+                if present_maps.contains(map_name) && !map_already_pinned(map_name) {
+                    loader.map_max_entries(map_name, rate_entries);
+                }
+            }
+        }
+        if let Some(set_entries) = caps.set_entries
+            && present_maps.contains("rgnix_sets")
+        {
+            loader.map_max_entries("rgnix_sets", set_entries);
+        }
+        let ban_entries = caps.dynamic_ban_entries.or_else(|| {
+            (candidate.config.dynamic_bans.max_entries != super::config::DYNAMIC_BAN_CAPACITY)
+                .then_some(candidate.config.dynamic_bans.max_entries)
+        });
+        if let Some(entries) = ban_entries
+            && present_maps.contains("rgnix_dynamic_bans")
+            && !map_already_pinned("rgnix_dynamic_bans")
+        {
+            loader.map_max_entries("rgnix_dynamic_bans", entries);
+        }
+        if let Some(ring_bytes) = caps.event_ring_bytes
+            && present_maps.contains("rgnix_events")
+        {
+            loader.map_max_entries("rgnix_events", ring_bytes);
+        }
         if let Some(path) = pins {
             let owner_pin = if path.join("rgnix_owner.v3").exists() {
                 path.join("rgnix_owner.v3")
@@ -58,7 +91,6 @@ impl Loaded {
                 path.join("rgnix_owner")
             };
             loader.map_pin_path("rgnix_owner", owner_pin);
-            let present_maps = super::artifact::elf_map_names(&candidate.object);
             for name in super::config::PINNED_STATE_MAPS {
                 if present_maps.is_empty() || present_maps.contains(name) {
                     loader.map_pin_path(name, path.join(name));

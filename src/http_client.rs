@@ -155,7 +155,7 @@ pub struct Certificate {
 impl Certificate {
     /// Parses one or more PEM-encoded X.509 certificates.
     pub fn from_pem_bundle(pem: &[u8]) -> Result<Vec<Self>, Error> {
-        let certs = openssl::x509::X509::stack_from_pem(pem)
+        let certs = crate::crypto::parse_pem_certificates(pem)
             .map_err(|e| Error::new(ErrorKind::Builder, format!("invalid PEM bundle: {e}")))?;
         if certs.is_empty() {
             return Err(Error::new(
@@ -163,14 +163,7 @@ impl Certificate {
                 "PEM bundle contains no certificates",
             ));
         }
-        certs
-            .into_iter()
-            .map(|c| {
-                c.to_der()
-                    .map(|der| Self { der })
-                    .map_err(|e| Error::new(ErrorKind::Builder, format!("encode cert DER: {e}")))
-            })
-            .collect()
+        Ok(certs.into_iter().map(|der| Self { der }).collect())
     }
 }
 
@@ -184,30 +177,20 @@ pub struct Identity {
 impl Identity {
     /// Parses a concatenated PEM buffer containing the client certificate chain and private key.
     pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
-        let certs = openssl::x509::X509::stack_from_pem(pem)
+        let cert_chain_der = crate::crypto::parse_pem_certificates(pem)
             .map_err(|e| Error::new(ErrorKind::Builder, format!("invalid identity PEM: {e}")))?;
-        if certs.is_empty() {
+        if cert_chain_der.is_empty() {
             return Err(Error::new(
                 ErrorKind::Builder,
                 "identity PEM contains no certificates",
             ));
         }
-        let mut cert_chain_der = Vec::with_capacity(certs.len());
-        for c in certs {
-            cert_chain_der
-                .push(c.to_der().map_err(|e| {
-                    Error::new(ErrorKind::Builder, format!("encode cert DER: {e}"))
-                })?);
-        }
-        let key = openssl::pkey::PKey::private_key_from_pem(pem).map_err(|e| {
+        let key = crate::crypto::SigningKey::from_pem(pem).map_err(|e| {
             Error::new(ErrorKind::Builder, format!("invalid identity key PEM: {e}"))
-        })?;
-        let key_pkcs8_der = key.private_key_to_pkcs8().map_err(|e| {
-            Error::new(ErrorKind::Builder, format!("encode private key PKCS8: {e}"))
         })?;
         Ok(Self {
             cert_chain_der,
-            key_pkcs8_der,
+            key_pkcs8_der: key.pkcs8_der().to_vec(),
         })
     }
 }
@@ -365,7 +348,7 @@ fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
             .password()
             .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy())
             .unwrap_or_default();
-        let b64 = openssl::base64::encode_block(format!("{user}:{pass}").as_bytes());
+        let b64 = crate::crypto::base64_encode(format!("{user}:{pass}").as_bytes());
         let mut hv = HeaderValue::from_str(&format!("Basic {b64}")).ok()?;
         hv.set_sensitive(true);
         Some(hv)
@@ -1185,7 +1168,7 @@ impl RequestBuilder {
                 Some(p) => format!("{username}:{p}"),
                 None => format!("{username}:"),
             };
-            let b64 = openssl::base64::encode_block(creds.as_bytes());
+            let b64 = crate::crypto::base64_encode(creds.as_bytes());
             match HeaderValue::from_str(&format!("Basic {b64}")) {
                 Ok(mut val) => {
                     val.set_sensitive(true);
@@ -1592,75 +1575,51 @@ mod tests {
     use std::io::Read;
 
     fn generate_ca_and_leaf(cn: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        use openssl::asn1::Asn1Time;
-        use openssl::bn::BigNum;
-        use openssl::hash::MessageDigest;
-        use openssl::pkey::PKey;
-        use openssl::rsa::Rsa;
-        use openssl::x509::extension::{BasicConstraints, KeyUsage, SubjectAlternativeName};
-        use openssl::x509::{X509, X509NameBuilder};
-
-        let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut ca_name = X509NameBuilder::new().unwrap();
-        ca_name.append_entry_by_text("CN", "test-root-ca").unwrap();
-        let ca_name = ca_name.build();
-        let mut ca_b = X509::builder().unwrap();
-        ca_b.set_version(2).unwrap();
-        let s1 = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
-        ca_b.set_serial_number(&s1).unwrap();
-        ca_b.set_subject_name(&ca_name).unwrap();
-        ca_b.set_issuer_name(&ca_name).unwrap();
-        ca_b.set_pubkey(&ca_key).unwrap();
-        let not_before = Asn1Time::days_from_now(0).unwrap();
-        let not_after = Asn1Time::days_from_now(30).unwrap();
-        ca_b.set_not_before(&not_before).unwrap();
-        ca_b.set_not_after(&not_after).unwrap();
-        ca_b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-            .unwrap();
-        ca_b.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
-            .unwrap();
-        ca_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-        let ca_cert = ca_b.build();
-
-        let leaf_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut leaf_name = X509NameBuilder::new().unwrap();
-        leaf_name.append_entry_by_text("CN", cn).unwrap();
-        let leaf_name = leaf_name.build();
-        let mut leaf_b = X509::builder().unwrap();
-        leaf_b.set_version(2).unwrap();
-        let s2 = BigNum::from_u32(2).unwrap().to_asn1_integer().unwrap();
-        leaf_b.set_serial_number(&s2).unwrap();
-        leaf_b.set_subject_name(&leaf_name).unwrap();
-        leaf_b.set_issuer_name(&ca_name).unwrap();
-        leaf_b.set_pubkey(&leaf_key).unwrap();
-        leaf_b.set_not_before(&not_before).unwrap();
-        leaf_b.set_not_after(&not_after).unwrap();
-        leaf_b
-            .append_extension(BasicConstraints::new().critical().build().unwrap())
-            .unwrap();
-        leaf_b
-            .append_extension(
-                KeyUsage::new()
-                    .critical()
-                    .digital_signature()
-                    .key_encipherment()
-                    .build()
-                    .unwrap(),
-            )
-            .unwrap();
-        let san = SubjectAlternativeName::new()
-            .dns(cn)
-            .ip("127.0.0.1")
-            .build(&leaf_b.x509v3_context(Some(&ca_cert), None))
-            .unwrap();
-        leaf_b.append_extension(san).unwrap();
-        leaf_b.sign(&ca_key, MessageDigest::sha256()).unwrap();
-        let leaf_cert = leaf_b.build();
-
+        let now = crate::controls::now_unix_secs();
+        let ca_key = crate::crypto::SigningKey::generate_p256().unwrap();
+        let ca_der = crate::crypto::build_self_signed_cert_der(
+            &crate::crypto::CertBuildParams {
+                common_name: Some("test-root-ca"),
+                dns_sans: &[],
+                ip_sans: &[],
+                uri_sans: &[],
+                not_before_unix: now - 60,
+                not_after_unix: now + 30 * 86_400,
+                is_ca: true,
+                server_auth: false,
+                client_auth: false,
+                acme_identifier_sha256: None,
+                serial: Some(vec![1]),
+            },
+            &ca_key,
+        )
+        .unwrap();
+        let ca_parsed = crate::crypto::parse_x509_der(&ca_der).unwrap();
+        let leaf_key = crate::crypto::SigningKey::generate_p256().unwrap();
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let leaf_der = crate::crypto::build_signed_cert_der(
+            &crate::crypto::CertBuildParams {
+                common_name: Some(cn),
+                dns_sans: &[cn],
+                ip_sans: &[ip],
+                uri_sans: &[],
+                not_before_unix: now - 60,
+                not_after_unix: now + 30 * 86_400,
+                is_ca: false,
+                server_auth: true,
+                client_auth: true,
+                acme_identifier_sha256: None,
+                serial: Some(vec![2]),
+            },
+            &leaf_key,
+            Some(&ca_parsed.subject_der),
+            &ca_key,
+        )
+        .unwrap();
         (
-            ca_cert.to_pem().unwrap(),
-            leaf_cert.to_pem().unwrap(),
-            leaf_key.private_key_to_pem_pkcs8().unwrap(),
+            crate::crypto::encode_cert_pem(&ca_der),
+            crate::crypto::encode_cert_pem(&leaf_der),
+            leaf_key.to_pkcs8_pem(),
         )
     }
 
@@ -1746,15 +1705,15 @@ mod tests {
         crate::tls_policy::init_crypto_provider();
         let (ca_pem, cert_pem, key_pem) = generate_ca_and_leaf("secure.internal");
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            openssl::x509::X509::stack_from_pem(&cert_pem)
+            crate::crypto::parse_pem_certificates(&cert_pem)
                 .unwrap()
                 .into_iter()
-                .map(|c| rustls::pki_types::CertificateDer::from(c.to_der().unwrap()))
+                .map(rustls::pki_types::CertificateDer::from)
                 .collect();
-        let key = openssl::pkey::PKey::private_key_from_pem(&key_pem)
+        let key = crate::crypto::SigningKey::from_pem(&key_pem)
             .unwrap()
-            .private_key_to_pkcs8()
-            .unwrap();
+            .pkcs8_der()
+            .to_vec();
         let mut server_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(

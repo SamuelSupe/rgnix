@@ -4,7 +4,6 @@ use crate::{
     script::Compiler,
 };
 use anyhow::{Context, Result, bail, ensure};
-use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -133,7 +132,7 @@ fn decode_key_material(raw: &str) -> Result<[u8; 32]> {
         }
         return Ok(out);
     }
-    let decoded = openssl::base64::decode_block(trimmed).context("invalid base64 history key")?;
+    let decoded = crate::crypto::base64_decode(trimmed).context("invalid base64 history key")?;
     ensure!(
         decoded.len() == 32,
         "history encryption key must decode to exactly 32 bytes (got {})",
@@ -193,22 +192,19 @@ impl HistoryKeyRing {
             .get(&self.active_key_id)
             .context("active history encryption key missing")?;
         let nonce: [u8; 12] = rand::random();
-        let mut tag = [0u8; 16];
-        let ciphertext = encrypt_aead(
-            Cipher::aes_256_gcm(),
+        let (ciphertext, tag) = crate::crypto::aes_256_gcm_encrypt(
             key,
-            Some(&nonce),
+            &nonce,
             self.active_key_id.as_bytes(),
             plaintext,
-            &mut tag,
         )
         .context("encrypt history journal")?;
         let env = EncryptedEnvelope {
             format: ENCRYPTED_HISTORY_FORMAT.into(),
             key_id: self.active_key_id.clone(),
-            nonce: openssl::base64::encode_block(&nonce),
-            ciphertext: openssl::base64::encode_block(&ciphertext),
-            tag: openssl::base64::encode_block(&tag),
+            nonce: crate::crypto::base64_encode(&nonce),
+            ciphertext: crate::crypto::base64_encode(&ciphertext),
+            tag: crate::crypto::base64_encode(&tag),
         };
         Ok(serde_json::to_vec(&env)?)
     }
@@ -225,23 +221,18 @@ impl HistoryKeyRing {
                 env.key_id
             )
         })?;
-        let nonce = openssl::base64::decode_block(&env.nonce).context("invalid envelope nonce")?;
-        let ciphertext = openssl::base64::decode_block(&env.ciphertext)
-            .context("invalid envelope ciphertext")?;
-        let tag = openssl::base64::decode_block(&env.tag).context("invalid envelope tag")?;
+        let nonce = crate::crypto::base64_decode(&env.nonce).context("invalid envelope nonce")?;
+        let ciphertext =
+            crate::crypto::base64_decode(&env.ciphertext).context("invalid envelope ciphertext")?;
+        let tag = crate::crypto::base64_decode(&env.tag).context("invalid envelope tag")?;
         ensure!(
             nonce.len() == 12 && tag.len() == 16,
             "malformed AES-GCM nonce/tag"
         );
-        decrypt_aead(
-            Cipher::aes_256_gcm(),
-            key,
-            Some(&nonce),
-            env.key_id.as_bytes(),
-            &ciphertext,
-            &tag,
-        )
-        .context("decrypt history journal (wrong key or tampered journal)")
+        let nonce: [u8; 12] = nonce.try_into().unwrap();
+        let tag: [u8; 16] = tag.try_into().unwrap();
+        crate::crypto::aes_256_gcm_decrypt(key, &nonce, env.key_id.as_bytes(), &ciphertext, &tag)
+            .context("decrypt history journal (wrong key or tampered journal)")
     }
 }
 
@@ -1115,8 +1106,7 @@ mod tests {
             .certificate
             .as_ref()
             .expect("TLS host present")
-            .leaf
-            .to_pem()?;
+            .leaf_pem();
         assert_eq!(
             cert_pem, cert2_pem,
             "rollback in reference mode must load live rotated certificate from disk"
@@ -1306,14 +1296,11 @@ mod tests {
                 ctx: &HistoryContext<'_>,
             ) -> Result<Vec<u8>> {
                 let nonce: [u8; 12] = rand::random();
-                let mut tag = [0u8; 16];
-                let ct = encrypt_aead(
-                    Cipher::aes_256_gcm(),
+                let (ct, tag) = crate::crypto::aes_256_gcm_encrypt(
                     &self.key,
-                    Some(&nonce),
+                    &nonce,
                     &Self::aad(ctx),
                     plaintext,
-                    &mut tag,
                 )?;
                 let mut out = Vec::with_capacity(4 + 12 + 16 + ct.len() + self.extra_padding);
                 out.extend_from_slice(&self.magic);
@@ -1332,18 +1319,11 @@ mod tests {
                     encoded.len() >= 32 + self.extra_padding && encoded[..4] == self.magic,
                     "unexpected binary cipher magic"
                 );
-                let nonce = &encoded[4..16];
-                let tag = &encoded[16..32];
+                let nonce: [u8; 12] = encoded[4..16].try_into().unwrap();
+                let tag: [u8; 16] = encoded[16..32].try_into().unwrap();
                 let ct = &encoded[32..encoded.len() - self.extra_padding];
-                decrypt_aead(
-                    Cipher::aes_256_gcm(),
-                    &self.key,
-                    Some(nonce),
-                    &Self::aad(ctx),
-                    ct,
-                    tag,
-                )
-                .context("binary KMS AAD/AEAD verification failed")
+                crate::crypto::aes_256_gcm_decrypt(&self.key, &nonce, &Self::aad(ctx), ct, &tag)
+                    .context("binary KMS AAD/AEAD verification failed")
             }
         }
 

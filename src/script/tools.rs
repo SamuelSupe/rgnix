@@ -1382,7 +1382,11 @@ pub fn diagnose_source(source: &str) -> Vec<Value> {
     let check = match super::syntax::parse_functions(source) {
         Err(err) => Err(err),
         Ok(funcs) => {
+            #[cfg(feature = "xdp")]
             let has = |name: &str| funcs.iter().any(|f| f.name == name);
+            #[cfg(not(feature = "xdp"))]
+            let _ = &funcs;
+            #[cfg(feature = "xdp")]
             if has("on_xdp") && !has("on_request") {
                 crate::xdp::compiler::translate_hook(
                     source,
@@ -1405,6 +1409,10 @@ pub fn diagnose_source(source: &str) -> Vec<Value> {
                 )
                 .map(|_| ())
             } else {
+                codegen::compile(source).map(|_| ())
+            }
+            #[cfg(not(feature = "xdp"))]
+            {
                 codegen::compile(source).map(|_| ())
             }
         }

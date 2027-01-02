@@ -45,7 +45,7 @@ HTTP/1.1 必须有且仅有一个合法、非空的 Host；缺失、重复或非
 | `client_max_body_size SIZE` | H/S/L，1 参数 | 1 MiB，继承；0 为不限制；支持字节/k/m/g（大小写均可）；限制 HTTP 请求体，不限制已完成升级的 WebSocket 累计流量 |
 | `keepalive_timeout TIME` | H/S/L，1 参数 | 75s，继承；0 关闭下游 keepalive；仅调整协议允许复用的连接，不重新开启解析器已禁止的复用；应用到上游空闲连接；不支持第二个 header_timeout 参数；下游非整秒值向上取整 |
 
-TIME 为非负整数，可带 `ms`、`s`、`m`；无单位按秒。`proxy_pass https://group` 的默认 SNI/验证名为 group 名，可用 `proxy_ssl_name` 覆盖。直接 URL 默认使用 URL 主机名验证。CA 和主机名验证始终开启；可以配置 CA 文件或使用 OpenSSL 的 `SSL_CERT_FILE`。
+TIME 为非负整数，可带 `ms`、`s`、`m`；无单位按秒。`proxy_pass https://group` 的默认 SNI/验证名为 group 名，可用 `proxy_ssl_name` 覆盖。直接 URL 默认使用 URL 主机名验证。CA 和主机名验证始终开启；可以配置 CA 文件或使用 `SSL_CERT_FILE` / `SSL_CERT_DIR`（由 `rustls-native-certs` 自动读取）。
 
 在响应头尚未发送时，上游连接、TLS 握手和读写超时返回 504；其他上游传输错误返回 502。已经开始的流式响应无法改写状态码，仍以终止传输处理。
 

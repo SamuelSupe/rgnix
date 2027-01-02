@@ -1,15 +1,21 @@
 //! Non-weakenable Gateway-level platform authentication and upstream TLS baseline
 //! attached via Gateway-targeted `SecurityPolicy.spec.accessBaseline`.
 
+#[cfg(feature = "kubernetes")]
 use super::{
     controller::Resources,
     references::permitted_from_group,
     security_policy::{SECURITY_POLICY_GROUP, SECURITY_POLICY_KIND},
 };
+#[cfg(feature = "kubernetes")]
 use crate::{model::Settings, security::jwt::Jwt, tls_policy::PqcMode};
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "kubernetes")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::time::Duration;
+#[cfg(feature = "kubernetes")]
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,7 +189,13 @@ impl AccessBaselineSpec {
             );
         }
         if let Some(ext) = &self.default_external_auth {
+            #[cfg(feature = "kubernetes")]
             crate::ingress::policy::auth_service_with_scheme(&ext.service)?;
+            #[cfg(not(feature = "kubernetes"))]
+            ensure!(
+                !ext.service.trim().is_empty(),
+                "accessBaseline.defaultExternalAuth.service cannot be empty"
+            );
             if let Some(ns) = &ext.namespace {
                 ensure!(
                     crate::tenancy::namespace_name(ns),
@@ -233,12 +245,14 @@ impl AccessBaselineSpec {
     }
 }
 
+#[cfg(feature = "kubernetes")]
 #[derive(Clone, Debug)]
 struct CompiledException {
     spec: AccessBaselineException,
     expires_at_unix: Option<i64>,
 }
 
+#[cfg(feature = "kubernetes")]
 #[derive(Clone)]
 pub struct CompiledAccessBaseline {
     pub spec: AccessBaselineSpec,
@@ -247,10 +261,12 @@ pub struct CompiledAccessBaseline {
     exceptions: Vec<CompiledException>,
 }
 
+#[cfg(feature = "kubernetes")]
 fn now_unix_secs() -> i64 {
     crate::controls::now_unix_secs()
 }
 
+#[cfg(feature = "kubernetes")]
 impl CompiledAccessBaseline {
     pub(crate) fn compile(
         spec: &AccessBaselineSpec,

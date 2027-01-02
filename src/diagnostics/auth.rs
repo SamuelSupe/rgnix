@@ -217,13 +217,13 @@ impl Credentials {
         if self
             .revoked
             .iter()
-            .any(|rev| openssl::memcmp::eq(rev, &hash))
+            .any(|rev| crate::crypto::constant_time_eq(rev, &hash))
         {
             return None;
         }
         self.entries
             .iter()
-            .find(|(expected, _)| openssl::memcmp::eq(expected, &hash))
+            .find(|(expected, _)| crate::crypto::constant_time_eq(expected, &hash))
             .map(|(_, user)| user.clone())
     }
     pub fn verify(&self, headers: &http::HeaderMap) -> AuthDecision {

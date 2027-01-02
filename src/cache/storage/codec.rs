@@ -45,7 +45,7 @@ mod compact_bytes {
         match std::str::from_utf8(bytes) {
             Ok(s) => Encoded::Utf8(s).serialize(serializer),
             Err(_) => Encoded::B64 {
-                b64: openssl::base64::encode_block(bytes),
+                b64: crate::crypto::base64_encode(bytes),
             }
             .serialize(serializer),
         }
@@ -58,7 +58,7 @@ mod compact_bytes {
                 if b64.is_empty() {
                     return Ok(Vec::new());
                 }
-                openssl::base64::decode_block(&b64).map_err(de::Error::custom)
+                crate::crypto::base64_decode(&b64).map_err(de::Error::custom)
             }
             Decoded::Legacy(v) => Ok(v),
         }

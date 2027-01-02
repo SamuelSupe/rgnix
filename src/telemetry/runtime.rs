@@ -366,7 +366,7 @@ impl Collector for RuntimeCollector {
             .metric_results
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let now = k8s_openapi::chrono::Utc::now().timestamp() as f64;
+        let now = chrono::Utc::now().timestamp() as f64;
         for name in controls.metrics.gates.keys() {
             let result = results.get(name).filter(|r| r.digest == controls.digest);
             let passed = result.is_some_and(|r| r.passed(&controls.digest));

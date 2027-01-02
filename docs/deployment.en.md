@@ -24,7 +24,7 @@ Helm disables `shutdown.enabled` by default. When enabled, `preStop` invokes the
 
 ## Container images
 
-The multi-stage `Dockerfile` uses Rust 1.100.1 and Debian 13 (Trixie, OpenSSL 3.5 LTS). The runtime user is non-root with UID/GID 10101. Rust dependencies use `--locked`. Build environments with enterprise TLS roots can use a BuildKit secret while keeping certificate verification enabled.
+The multi-stage `Dockerfile` uses Rust 1.100.1 and Debian 13 (Trixie) with a pure `rustls + aws-lc-rs` TLS/crypto stack (zero `libssl3` runtime dependency) and build-time embedded CO-RE XDP objects (`RGNIX_XDP_REQUIRE_BUILTIN=1`). The runtime user is non-root with UID/GID 10101. Rust dependencies use `--locked`. For minimal role-specific images, build focused targets with granular Cargo features (`rgnix-proxy`, `rgnix-operator`, `rgnixctl`). Build environments with enterprise TLS roots can use a BuildKit secret while keeping certificate verification enabled.
 
 ```sh
 docker build --secret id=build_ca,src=/path/to/ca-bundle.pem -t rgnix:2.4.0 .

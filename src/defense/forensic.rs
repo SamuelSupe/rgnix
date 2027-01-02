@@ -3,16 +3,19 @@
 use super::{DefenseVerdict, deception::BackendObjectRef, waf::truncate_utf8};
 use crate::script::RequestData;
 use anyhow::{Result, ensure};
+#[cfg(feature = "otlp")]
 use opentelemetry_proto::tonic::{
     common::v1::{AnyValue, KeyValue, any_value::Value},
     logs::v1::{LogRecord, SeverityNumber},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "otlp")]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     borrow::Cow,
     collections::VecDeque,
     sync::{Mutex, OnceLock},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 pub const DEFAULT_FORENSIC_RING_CAPACITY: usize = 512;
@@ -690,6 +693,7 @@ impl ForensicLimiter {
     }
 }
 
+#[cfg(feature = "otlp")]
 pub fn build_forensic_log(
     route_id: &str,
     req: &RequestData,
