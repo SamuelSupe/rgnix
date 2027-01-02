@@ -1,5 +1,5 @@
 site_name: rgnix
-site_description: Install rgnix, route Kubernetes traffic with Gateway API, test changes with mirrored requests, and configure the built-in WAF and active honeypot.
+site_description: Zero-OpenSSL Rust gateway for Kubernetes Gateway API, guardrailed AI Agent traffic mirroring, fast-path WAF & active honeypot, hybrid PQC TLS, and embedded CO-RE XDP.
 site_url: https://samuelsupe.github.io/rgnix/
 repo_name: SamuelSupe/rgnix
 repo_url: https://github.com/SamuelSupe/rgnix
@@ -36,7 +36,7 @@ theme:
     - search.highlight
     - search.suggest
 extra:
-  release: v2.4.0
+  release: v2.5.0
   scope: /rgnix/
 extra_css:
   - assets/manual.css
@@ -111,6 +111,7 @@ nav:
       - Performance & reproduction: performance.md
       - PGO builds: pgo.md
   - Releases:
+      - v2.5.0: releases/v2.5.0.md
       - v2.4.0: releases/v2.4.0.md
       - v2.3.8: releases/v2.3.8.md
       - v2.3.7: releases/v2.3.7.md

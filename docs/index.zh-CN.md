@@ -5,4 +5,4 @@ search:
   exclude: true
 ---
 
-用一个 Rust 二进制文件管理 Kubernetes 流量，通过镜像请求验证变更，并用内置 WAF 拦截攻击。
+零 OpenSSL 依赖的纯 Rust 网关：统一路由 Kubernetes 流量，用镜像请求验证发布，并通过内置 WAF 与主动蜜罐拦截攻击。

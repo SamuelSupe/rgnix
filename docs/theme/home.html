@@ -12,6 +12,10 @@
     <section class="hero">
       <img src="{{ 'assets/gateway.webp' | url }}" alt="" width="1774" height="887" fetchpriority="high">
       <div class="intro md-grid">
+        <a class="hero-pill" href="{{ latest | url }}">
+          <span>{{ config.extra.release }}</span>
+          {{ "零 OpenSSL 纯 rustls · 四目标裁剪 · 零 Clang XDP" if zh else "Zero-OpenSSL rustls · Role-sliced binaries · Zero-clang XDP" }}
+        </a>
         {% if zh %}
           <h1>Agent 原生<br>流量与安全网关</h1>
         {% else %}
@@ -36,6 +40,28 @@
       </a>
     </section>
 
+    {% set stats = [
+      ("19.0 MiB", "精简数据面 rgnix-proxy", "Lean rgnix-proxy binary",
+       "零 OpenSSL · 纯 rustls + aws-lc-rs 单栈", "Zero OpenSSL · pure rustls + aws-lc-rs"),
+      ("100%", "Gateway API v1.6.1 实机通过", "Gateway API v1.6.1 live pass",
+       "93/93 项核心与扩展测试 · 0 失败 0 跳过", "93/93 core & extended suites · 0 skipped"),
+      ("-1.6%", "全量 WAF + 主动蜜罐开销", "Full WAF + honeypot overhead",
+       "~60 ns 预过滤 · 比裸 Envoy 快 2.34×", "~60 ns prefilter · 2.34× faster than Envoy"),
+      ("15 ns/pkt", "内嵌 CO-RE XDP 内核快路径", "Embedded CO-RE XDP fast path",
+       "零运行期 clang · 原生 RTNETLINK 诊断", "Zero runtime clang · native RTNETLINK")
+    ] %}
+    <section class="proof-band" aria-label="{{ '核心实测指标' if zh else 'Key verified metrics' }}">
+      <div class="proof-grid md-grid">
+        {% for metric, label_zh, label, detail_zh, detail in stats %}
+          <div class="proof-item">
+            <div class="proof-value">{{ metric }}</div>
+            <div class="proof-label">{{ label_zh if zh else label }}</div>
+            <div class="proof-detail">{{ detail_zh if zh else detail }}</div>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+
     <dialog id="film" aria-label="{{ film }}">
       <button class="md-icon" type="button" aria-label="{{ '关闭视频' if zh else 'Close video' }}">
         {% include ".icons/octicons/x-24.svg" %}
@@ -52,14 +78,18 @@
     </a>
 
     {% set guides = [
-      ("octicons/terminal-24", "install-binary/", "安装指南", "Installation",
-       "安装 Linux 二进制文件，启动第一个服务。", "Install the Linux binary and start your first server."),
+      ("octicons/terminal-24", "install-binary/", "安装与裁剪二进制", "Install & role binaries",
+       "零 OpenSSL Linux 安装包、独立 .debug.tar.gz 与四目标裁剪构建。", "Zero-OpenSSL Linux packages, .debug.tar.gz symbols, and 4 role binaries."),
       ("octicons/git-branch-24", "gateway-api/", "Gateway API", "Gateway API",
-       "将请求路由到 Kubernetes 集群中的服务。", "Route requests to services in your Kubernetes cluster."),
+       "HTTP/gRPC/TLS/TCP 路由、前后端 mTLS 与多 Gateway Operator。", "HTTP/gRPC/TLS/TCP routing, mTLS, and multi-Gateway Operator."),
       ("material/shield-outline", "waf-honeypot/", "WAF 与主动蜜罐", "WAF & honeypot",
-       "过滤恶意请求，配置蜜罐诱饵。", "Filter malicious requests and configure decoys."),
+       "8 规则集高速 WAF、内置诱饵包、金丝雀绊线与污点 Gossip。", "8-ruleset fast-path WAF, decoy packs, canary tripwires, and taint gossip."),
       ("octicons/cpu-24", "agent-gateway/", "Agent 流量实验", "Agent experiments",
-       "在发布前使用镜像流量验证新版本。", "Verify changes against mirrored traffic before rollout.")
+       "全流量自动染色、硬护栏异步镜像与零依赖 rgnix mcp 工具链。", "Auto-stained guardrailed mirroring, params.json/RGL, and rgnix mcp."),
+      ("octicons/lock-24", "tls-pqc/", "纯 rustls 后量子 TLS", "Pure rustls PQC TLS",
+       "全协议 H1/H2/H3 统一 rustls + aws-lc-rs 与原生 SecP384r1MLKEM1024。", "Unified rustls + aws-lc-rs across H1/H2/H3 with native SecP384r1MLKEM1024."),
+      ("octicons/zap-24", "xdp/", "零 Clang CO-RE XDP", "Zero-clang CO-RE XDP",
+       "内置 8 变体预编译 eBPF（--builtin）、Geneve 解封装与原生 RTNETLINK。", "Embedded 8-variant eBPF (--builtin), Geneve decap, and native RTNETLINK.")
     ] %}
     <nav class="guide-index md-grid" aria-labelledby="guides">
       <div class="guide-heading">

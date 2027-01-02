@@ -14,7 +14,7 @@ The writer preserves other controllers' parent and ancestor entries. It keeps `l
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml
 helm upgrade --install edge oci://ghcr.io/samuelsupe/rgnix/charts/rgnix \
-  --version 2.4.0 -n edge --create-namespace \
+  --version 2.5.0 -n edge --create-namespace \
   --set mode=operator --set gateway.className=rgnix
 kubectl -n edge rollout status deployment/edge
 ```

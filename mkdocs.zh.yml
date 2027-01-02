@@ -1,6 +1,6 @@
 INHERIT: mkdocs.yml
 site_name: rgnix 文档
-site_description: 了解如何安装 rgnix、通过 Gateway API 管理 Kubernetes 流量、用镜像请求验证变更，以及配置内置 WAF 和主动蜜罐。
+site_description: 零 OpenSSL 依赖的纯 Rust 网关，支持 Kubernetes Gateway API、AI Agent 硬护栏镜像实验、高速 WAF 与主动蜜罐、纯 rustls 后量子 TLS 及零 Clang 内置 CO-RE XDP。
 site_url: https://samuelsupe.github.io/rgnix/zh/
 site_dir: dist/docs/zh
 theme:
@@ -62,6 +62,7 @@ nav:
       - 性能与复现: performance.md
       - PGO 构建: pgo.md
   - 版本发布:
+      - v2.5.0: releases/v2.5.0.md
       - v2.4.0: releases/v2.4.0.md
       - v2.3.8: releases/v2.3.8.md
       - v2.3.7: releases/v2.3.7.md

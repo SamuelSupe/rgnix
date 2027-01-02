@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.5.0 — 2027-01-02 · Minor Release
+
+Binary-level architecture overhaul delivering a **single pure `rustls + aws-lc-rs` TLS/crypto stack (zero OpenSSL linkage)**, **zero-`clang` build-time embedded CO-RE XDP & zero-`ip` native Linux RTNETLINK diagnostics**, **4 role-sliced Cargo binary targets** (`rgnix` 36.0 MiB, `rgnix-proxy` 19.0 MiB, `rgnix-operator` 25.5 MiB, `rgnixctl` 31.7 MiB stripped), **stripped release ELF + separate `.debug.tar.gz` symbol archives**, and **hot-path L1i cache hygiene** (`<Prepared>::new` shrunk by **-54.5%** from `55.1 KiB` to `25.1 KiB`) — with 100% backward compatibility (`default = ["full"]`). Read the [v2.5.0 release notes](docs/releases/v2.5.0.md) before upgrading.
+
+- **Single Pure `rustls + aws-lc-rs` TLS & Crypto Stack (Zero OpenSSL):**
+  - Completely remove `openssl` / `openssl-sys` from `Cargo.toml` / `Cargo.lock` (permanently banned in `deny.toml`) and drop `libssl-dev` / `libssl3` from `Dockerfile`, `Dockerfile.release`, CI, and runtime containers (`ldd` links only `libc`, `libm`, and `libgcc_s`).
+  - Add pure `aws-lc-rs` + `rustls-webpki` primitives (`src/crypto.rs`) covering X.509 DER/PEM parsing and generation, PKCS#10 CSRs, RFC 8737 ACME `tls-alpn-01`, PKCS#8/PKCS#1/SEC1 keys, AES-256-GCM, HMAC-SHA256, and Ed25519/ECDSA/RSA verification.
+  - Unify HTTP/1.1, HTTP/2, HTTP/3 (QUIC), upstream HTTPS, mTLS, ACME `tls-alpn-01`, and native `SecP384r1MLKEM1024` (`0x11ed`) on `rustls + aws-lc-rs`; wrap `WebPkiServerVerifier` with `RgnixServerCertVerifier` to preserve strict compatibility with explicitly pinned self-signed `CA:TRUE` (`openssl req -x509`) upstream certificates while rejecting untrusted, expired, hostname-mismatched, or CA-signed `CA:TRUE` leaves.
+- **Zero-`clang` Embedded CO-RE XDP & Native RTNETLINK `xdp doctor`:**
+  - Precompile an 8-variant CO-RE eBPF `.o` matrix (`KEYED_RATES × PER_CPU_RATES × SYNCOOKIE_ENABLED`) at build time (`build.rs`, `src/xdp/builtin_policy.c`, `src/xdp/builtin.rs`), enforced via `RGNIX_XDP_REQUIRE_BUILTIN=1` in Docker and CI.
+  - Add `--builtin` / `policy: "builtin"` declarative XDP rule mode (`rules`, `default_action`, `map_capacities`) injected via `.rodata` (`override_global`) and `EbpfLoader::map_max_entries` with zero runtime `clang`.
+  - Rewrite `rgnix xdp doctor` (`src/xdp/diagnostics.rs`) on native Linux `NETLINK_ROUTE` (`RTM_GETLINK`) + `/sys/class/net`, eliminating the external `iproute2` / `ip` subprocess dependency.
+- **Role-Sliced Cargo Binaries, Stripped Release ELF, Separate Debuginfo & Hot-Path L1i Hygiene:**
+  - Gate heavy subsystems behind granular Cargo features (`default = ["full"]`; `kubernetes`, `wasm-jit`, `xdp`, `otlp`, `cli-tools`, `admin-ui`) and ship 4 binary targets: `rgnix` (`36.03 MiB`, `-27.1%` vs v2.4.0), `rgnix-proxy` (`19.03 MiB`, `-61.5%`), `rgnix-operator` (`25.52 MiB`, `-48.3%`), and `rgnixctl` (`31.71 MiB`, `-35.8%`).
+  - Switch `[profile.release]` to `strip = "symbols"`, add `[profile.profiling]`, archive separate `rgnix-<version>-linux-<arch>.debug.tar.gz` files in `.github/workflows/release.yml`, and lazily initialize logging and `CryptoProvider` in `src/main.rs` / `src/cli.rs`.
+  - Isolate cold configuration, error, and WAF/honeypot branches via `#[cold] #[inline(never)]` and boxed cold futures (`src/proxy/hyper/prepared.rs`, `dispatch.rs`, `inspect.rs`), cutting `<Prepared>::new` from `55.1 KiB` to `25.1 KiB` (`-54.5%`).
+- **OrbStack Linux & Live CI Verification:** `cargo fmt --check`, 4-profile `cargo clippy --locked -- -D warnings`, `815+` lib unit/property tests (`0` failed), `52/52` Z3 proofs, all `10/10` Python E2E integration suites, `61/61` real-kernel Release XDP checks (including zero-`clang` `--builtin` & `PATH=""` zero-`ip` `xdp doctor`), full **13/13 GitHub Actions CI** (`check`, 4-target `msrv`, `security` `cargo-deny`+Trivy, 3-kernel `xdp-matrix`, dual-arch `hyper`, dual-arch `artifact` zero-OpenSSL ELF gate, dual-arch `image` smoke + Trivy), and **100% live Gateway API v1.6.1 Conformance** (`GATEWAY-HTTP,GATEWAY-GRPC`): all **PASS**.
+
 ## 2.4.0 — 2027-01-02 · Minor Release
 
 Full-stack hardening & generalization across 120+ files (resolving all audited P0/P1/P2 findings), RFC 8926 Geneve XDP decapsulation & `15 ns/pkt` kernel fast path, multi-kernel XDP & live Gateway API v1.6.1 Conformance CI, and comprehensive empirical validation against NGINX 1.28.0 and Envoy 1.33.14 — with zero breaking changes and zero new Cargo dependencies (`--locked`). Read the [v2.4.0 release notes](docs/releases/v2.4.0.md) and [v2.4.0 validation report](docs/validation-rgnix-2.4.0-nginx-2027-01-02.md) before upgrading.

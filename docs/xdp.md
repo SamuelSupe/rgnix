@@ -1,6 +1,6 @@
 # RGL XDP packet policies
 
-Available on Linux amd64/arm64. **v2.4.0 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition. When paired with the built-in [Fast-Path WAF & Active Honeypot](waf-honeypot.md) via `--ebpf-ban-socket` (authorized by primary or supplemental GID via `/proc/<pid>/status`), `Gateway`-scoped bans and `DELETE /v1/bans` emergency unbans synchronize directly with the XDP ban map. `--interface` accepts a single NIC, `auto` (default-route NIC discovery), or a comma-separated multi-NIC list.
+Available on Linux amd64/arm64. **v2.5.0 uses XDP ABI 3.** Recompile older objects and use the matching XDP image. For persistent deployments, stop the old agent and detach its link using the old binary before starting the new agent. Schedule this as a node maintenance step because enforcement pauses during the transition. When paired with the built-in [Fast-Path WAF & Active Honeypot](waf-honeypot.md) via `--ebpf-ban-socket` (authorized by primary or supplemental GID via `/proc/<pid>/status`), `Gateway`-scoped bans and `DELETE /v1/bans` emergency unbans synchronize directly with the XDP ban map. `--interface` accepts a single NIC, `auto` (default-route NIC discovery), or a comma-separated multi-NIC list.
 
 `on_xdp()` is an administrator-owned packet hook compiled through RGL → C/Clang → eBPF → Linux verifier/JIT. Packets stay in the kernel. A separate node agent owns one interface while HTTP services and tenant plugins run unprivileged. XDP matches packet IPs and ports, including a supported inner packet when tunnel parsing is enabled.
 
@@ -168,7 +168,7 @@ sudo xdp-loader unload eth0 --id <rgnix-component-id>
 
 ## Kubernetes rollout
 
-Setting Helm `xdp.enabled: true` deploys a separate DaemonSet with minimal capabilities, no API token, release-scoped host bpffs `--pin-dir`, host locks, optional node-local history, `xdp.otlpCaConfigMap`, `xdp.serviceMonitor`, `banSocketGid` inheriting `podSecurityContext.runAsGroup` by default, and convergence-aware probes. Set `xdp.image.tag: "2.4.0"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
+Setting Helm `xdp.enabled: true` deploys a separate DaemonSet with minimal capabilities, no API token, release-scoped host bpffs `--pin-dir`, host locks, optional node-local history, `xdp.otlpCaConfigMap`, `xdp.serviceMonitor`, `banSocketGid` inheriting `podSecurityContext.runAsGroup` by default, and convergence-aware probes. Set `xdp.image.tag: "2.5.0"`, `xdp.policyConfigMap`, interface and node selector. It is disabled by default and never changes the HTTP Deployment's privileges. The ConfigMap must contain the compiled object and JSON, mounted as a whole volume so projected updates are visible.
 
 Use disjoint node labels such as `rgnix.io/xdp-ring=canary|stable` and separate Helm releases/ConfigMaps. Start canaries in observe mode; inspect rule counters and node `/status`, enforce on canaries, then promote the same immutable artifact digest. `maxUnavailable: 1`, `minReadySeconds: 10` and `/readyz` convergence stop progression on rejected updates. A persistent link can cover binary restart intervals; plan explicit detach before node/interface/CNI removal. Node-local history is not replicated across nodes.
 
@@ -176,7 +176,7 @@ See [the standalone DaemonSet example](../examples/xdp-daemonset.yaml). Seccomp 
 
 ## Replay and verification
 
-Run these checks with an ABI 3 object and the v2.4.0 executable before enabling enforcement on target nodes.
+Run these checks with an ABI 3 object (or `--builtin`) and the v2.5.0 executable before enabling enforcement on target nodes.
 
 ```sh
 sudo rgnix xdp test edge.o --config policy.json --packet ethernet.bin --repeat 1000

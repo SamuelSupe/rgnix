@@ -6,9 +6,9 @@ rgnix `v2.x` is Generally Available (GA). Security maintenance follows the suppo
 
 | Release Line | Security Fix Status | Notes |
 | --- | --- | --- |
-| `2.x` (GA) | Active security maintenance | Current `2.N` minor (e.g. `2.4.x`) and previous `2.(N-1)` minor receive security patch releases |
-| `1.x` | Migration window | Upgrade to `2.4.0`; see [Upgrade Guide (2.0)](docs/upgrade-2.0.md) |
-| `< 1.0` | End of life | Unsupported; upgrade to `2.4.0` |
+| `2.x` (GA) | Active security maintenance | Current `2.N` minor (e.g. `2.5.x`) and previous `2.(N-1)` minor receive security patch releases |
+| `1.x` | Migration window | Upgrade to `2.5.0`; see [Upgrade Guide (2.0)](docs/upgrade-2.0.md) |
+| `< 1.0` | End of life | Unsupported; upgrade to `2.5.0` |
 
 ## Reporting a Vulnerability
 
@@ -31,7 +31,7 @@ Report suspected security vulnerabilities privately through GitHub's **Private V
 The following surfaces are security-critical and prioritized as in-scope vulnerabilities:
 
 1. **HTTP/1.1, HTTP/2, HTTP/3 Request Framing & Smuggling**: Host/authority mismatch, duplicate/conflicting `Content-Length`, `Transfer-Encoding` smuggling, header/hop-by-hop stripping, and static file path traversal/symlink escapes.
-2. **TLS, mTLS, & Hybrid Post-Quantum Cryptography**: Cross-SNI TLS 1.2/1.3 session resumption isolation (`SSL_set_session_id_context` + per-generation ticket keys), mTLS session-ticket suppression, `ssl_pqc required` downgrade protection, and upstream `BackendTLSPolicy` CA/SNI/PQC verification.
+2. **TLS, mTLS, & Hybrid Post-Quantum Cryptography**: Unified pure `rustls + aws-lc-rs` stack (zero OpenSSL dynamic linkage), cross-SNI TLS 1.2/1.3 session resumption isolation (per-host/certificate-generation ticket keys and storage invalidation on cert/ACME/CA rotation), mTLS session-ticket suppression, `ssl_pqc required` downgrade protection, native `SecP384r1MLKEM1024` across H1/H2/H3, and upstream `BackendTLSPolicy` CA/SNI/PQC verification.
 3. **Wasm & RGL Plugin Sandbox**: Fuel exhaustion bypass, host memory/allocation budget escapes, cross-request state leakage across pooled Wasm instances, `FastRequestPlan` vs Wasmtime semantic divergence, OCI/HTTPS artifact SSRF (RFC 1918/link-local/CGNAT/NAT64/localhost redirects), cross-origin credential leakage, and Ed25519 signature verification bypass.
 4. **Kubernetes Multi-Tenant Isolation**: Gateway `allowedRoutes.namespaces.selector` fail-closed evaluation, `ReferenceGrant` cross-namespace scoping, `RoutePolicy` & `BackendTLSPolicy` precedence/preemption, controller-owned rollout annotation tampering, and Admin/Admission API TLS & RBAC boundaries.
 5. **External Control Dependencies**: Envoy RateLimitService (RLS) TLS verification and bounded gRPC response framing (`Limited`), external auth cookie/header preservation, and OTLP/metrics cardinality bounds.
